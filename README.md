@@ -1,6 +1,6 @@
 # CalculaR
 
-Calculadora científica nativa para Android (`v3.1.0`) con motor matemático en **Rust** e interfaz táctil en **Kotlin**, rápida, 100 % sin conexión y sin permisos.
+Calculadora científica nativa para Android (`v3.1.1`) con motor matemático en **Rust** e interfaz táctil en **Kotlin**, rápida, 100 % sin conexión y sin permisos.
 
 > [!NOTE]
 > **Aviso:** Este es un **proyecto personal** desarrollado **con ayuda de inteligencia artificial (IA)**. No está afiliado oficialmente con el autor de Schulrechner y se distribuye tal cual, **sin garantía**, bajo la licencia **GNU GPL v3.0**.
@@ -17,7 +17,7 @@ La aplicación original está construida con tecnologías web (HTML/CSS/JS + Cor
 - **Gestos de segunda función + tutorial interactivo:** accede a las funciones secundarias deslizando hacia arriba sobre la tecla, con pulsación larga o mediante `SHIFT`. Incluye un tutorial guiado la primera vez que abres la app (y repetible desde **Ajustes → Tutorial interactivo de gestos**).
 - **Resolutor de ecuaciones:** teclas dedicadas para `x` e `=` con resolución exacta hasta grado 4 (incluyendo radicales y raíces complejas en modo COMP) y resolutor numérico (Brent).
 - **Sistemas de ecuaciones sin ordenar:** resuelve sistemas de 2 a 4 ecuaciones en cualquier orden directamente en la pantalla de CalculaR, sin abrir el teclado del móvil (lineales exactos/numéricos y no lineales en 2 variables).
-- **Pegar y copiar en Texto normal, LaTeX y Typst:** botón **Pegar** en la barra superior y pulsación larga sobre la pantalla para pegar expresiones o sistemas (`\begin{cases}`, `cases(...)`, varias líneas con `=`). Toque rápido en el resultado para copiar texto plano o pulsación larga para elegir formato (**Texto normal**, **LaTeX** o **Typst**).
+- **Pegar y copiar en Texto normal, LaTeX y Typst:** botón **Pegar** en la barra superior y pulsación larga sobre la pantalla para pegar expresiones o sistemas (`\begin{cases}`, `cases(...)`, varias líneas con `=`). Toque rápido en el resultado (o en `Copiar` del historial) para copiar solo el resultado en texto plano, o pulsación larga para elegir **Texto normal** (solo resultado), **LaTeX** o **Typst** (fórmula completa + resultado, en formato multilínea para ecuaciones y sistemas).
 - **3 modos de redondeo claros:** **Automático** (`Norm_2`, predeterminado), **Científico** (`Norm_1`) y **Fijo** (`Fix_0`–`Fix_9`), con descripción y ejemplo dinámico adaptado al separador decimal.
 - **Herramientas científicas y privacidad:** 40 constantes físicas con búsqueda, variables, funciones hiperbólicas, vista previa en vivo, historial visual y **cero permisos de Android**.
 
@@ -77,7 +77,7 @@ CalculaR/
 Al subir un tag `vX.Y.Z`, el workflow [release.yml](.github/workflows/release.yml) ejecuta los tests, compila Rust y el APK, lo firma con los secrets del repositorio (`CALCULAR_KEYSTORE_BASE64`, `CALCULAR_KEYSTORE_PASSWORD`, `CALCULAR_KEY_ALIAS`, `CALCULAR_KEY_PASSWORD`) y publica un Release con el APK, su SHA-256 y las notas de [CHANGELOG.md](CHANGELOG.md).
 
 ```bash
-git tag v3.1.0 && git push origin v3.1.0
+git tag v3.1.1 && git push origin v3.1.1
 ```
 
 > No incluyas archivos `.jks`, `.keystore`, `keystore.properties` ni contraseñas reales en el repositorio.

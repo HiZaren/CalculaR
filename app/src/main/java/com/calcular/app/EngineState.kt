@@ -233,6 +233,8 @@ data class SystemModeResult(
     val status: String = "none",
     val message: String = "",
     val isNonlinear: Boolean = false,
+    val copyLatex: String = "",
+    val copyTypst: String = "",
     val sets: List<SystemSolutionSet> = emptyList()
 ) {
     companion object {
@@ -242,6 +244,8 @@ data class SystemModeResult(
                 status = obj.optString("status", "none"),
                 message = obj.optString("message", ""),
                 isNonlinear = obj.optBoolean("isNonlinear", false),
+                copyLatex = obj.optString("copyLatex", ""),
+                copyTypst = obj.optString("copyTypst", ""),
                 sets = SystemSolutionSet.fromJsonArray(obj.optJSONArray("sets"))
             )
         }
@@ -345,6 +349,8 @@ data class HistoryItem(
     val inputSlot: SlotNode,
     val outputSlot: SlotNode,
     val outputCopyText: String,
+    val outputCopyLatex: String = "",
+    val outputCopyTypst: String = "",
     val isEquation: Boolean = false,
     val solutionNote: String = "",
     val solutions: List<SolutionItem> = emptyList()
@@ -355,12 +361,15 @@ data class HistoryItem(
             val list = ArrayList<HistoryItem>(arr.length())
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
+                val outPlain = o.optString("outputCopyText", "")
                 list.add(
                     HistoryItem(
                         index = o.optInt("index", i),
                         inputSlot = SlotNode.fromJson(o.optJSONObject("inputSlot")),
                         outputSlot = SlotNode.fromJson(o.optJSONObject("outputSlot")),
-                        outputCopyText = o.optString("outputCopyText", ""),
+                        outputCopyText = outPlain,
+                        outputCopyLatex = o.optString("outputCopyLatex", outPlain),
+                        outputCopyTypst = o.optString("outputCopyTypst", outPlain),
                         isEquation = o.optBoolean("isEquation", false),
                         solutionNote = o.optString("solutionNote", ""),
                         solutions = SolutionItem.fromJsonArray(o.optJSONArray("solutions"))

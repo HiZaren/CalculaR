@@ -1589,14 +1589,63 @@ mod tests {
     fn test_latex_and_typst_copy_formatters() {
         let mut eng = CalculatorEngine::new();
 
-        // Fraction 1/3
+        // Fraction 1/3 (plain remains result-only; LaTeX/Typst include full formula = result)
         let st = press(&mut eng, &["key_1", "key_frac", "key_3", "key_equals"]);
-        assert_eq!(st.get("outputCopyLatex").and_then(|v| v.as_str()), Some(r"\frac{1}{3}"));
-        assert_eq!(st.get("outputCopyTypst").and_then(|v| v.as_str()), Some("frac(1, 3)"));
+        assert_eq!(copy_text(&st), "1/3");
+        assert_eq!(
+            st.get("outputCopyLatex").and_then(|v| v.as_str()),
+            Some(r"\frac{1}{3} = \frac{1}{3}")
+        );
+        assert_eq!(
+            st.get("outputCopyTypst").and_then(|v| v.as_str()),
+            Some("frac(1, 3) = frac(1, 3)")
+        );
 
-        // Radical (5+√17)/4 from 2x^2 - 5x + 1 = 0
+        // Sum of fractions: 1/2 + 1/3 = 5/6
+        let st = press(
+            &mut eng,
+            &[
+                "key_1", "key_frac", "key_2", "key_dir2", "key_plus", "key_1", "key_frac",
+                "key_3", "key_equals",
+            ],
+        );
+        assert_eq!(copy_text(&st), "5/6");
+        assert_eq!(
+            st.get("outputCopyLatex").and_then(|v| v.as_str()),
+            Some(r"\frac{1}{2} + \frac{1}{3} = \frac{5}{6}")
+        );
+        assert_eq!(
+            st.get("outputCopyTypst").and_then(|v| v.as_str()),
+            Some("frac(1, 2) + frac(1, 3) = frac(5, 6)")
+        );
+
+        // Unclosed paren: sin(30 -> auto-closed in LaTeX/Typst
+        let st = press(&mut eng, &["key_sin", "key_3", "key_0", "key_equals"]);
+        assert_eq!(copy_text(&st), "1/2");
+        assert_eq!(
+            st.get("outputCopyLatex").and_then(|v| v.as_str()),
+            Some(r"\sin(30) = \frac{1}{2}")
+        );
+        assert_eq!(
+            st.get("outputCopyTypst").and_then(|v| v.as_str()),
+            Some("sin(30) = frac(1, 2)")
+        );
+
+        // Radical (5±√17)/4 from 2x^2 - 5x + 1 = 0 (multiline equation + solutions)
         paste_json(&mut eng, "2x^2 - 5x + 1 = 0");
         let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(
+            st.get("outputCopyLatex").and_then(|v| v.as_str()),
+            Some(
+                "\\begin{aligned}\n2x^{2} - 5x + 1 &= 0 \\\\\nx_{1} &= \\frac{5-\\sqrt{17}}{4} \\\\\nx_{2} &= \\frac{5+\\sqrt{17}}{4}\n\\end{aligned}"
+            )
+        );
+        assert_eq!(
+            st.get("outputCopyTypst").and_then(|v| v.as_str()),
+            Some(
+                "2x^2 - 5x + 1 &= 0 \\\nx_1 &= frac(5 - sqrt(17), 4) \\\nx_2 &= frac(5 + sqrt(17), 4)"
+            )
+        );
         let sols = solutions(&st);
         assert_eq!(sols.len(), 2);
         let l1 = sols[1].get("exactCopyLatex").and_then(|v| v.as_str()).unwrap_or("");
@@ -1604,19 +1653,263 @@ mod tests {
         assert_eq!(l1, r"\frac{5+\sqrt{17}}{4}");
         assert_eq!(t1, "frac(5 + sqrt(17), 4)");
 
+        // S⇔D toggle switches equation solutions in outputCopyLatex/Typst to decimals
+        let st_dec = press(&mut eng, &["key_SD"]);
+        let dec_latex = st_dec.get("outputCopyLatex").and_then(|v| v.as_str()).unwrap_or("");
+        let dec_typst = st_dec.get("outputCopyTypst").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(dec_latex.contains("x_{1} &= 0.219") && !dec_latex.contains("\\sqrt{17}"));
+        assert!(dec_typst.contains("x_1 &= 0.219") && !dec_typst.contains("sqrt(17)"));
+
+        // Implicit `= 0` equation: x^2 - 4
+        paste_json(&mut eng, "x^2 - 4");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(
+            st.get("outputCopyLatex").and_then(|v| v.as_str()),
+            Some("\\begin{aligned}\nx^{2} - 4 &= 0 \\\\\nx_{1} &= -2 \\\\\nx_{2} &= 2\n\\end{aligned}")
+        );
+        assert_eq!(
+            st.get("outputCopyTypst").and_then(|v| v.as_str()),
+            Some("x^2 - 4 &= 0 \\\nx_1 &= -2 \\\nx_2 &= 2")
+        );
+
+        // No-solution equation (degree 0 contradiction: 2 = 3)
+        let st = press(&mut eng, &["key_2", "key_eq_sign", "key_3", "key_equals"]);
+        assert!(solutions(&st).is_empty());
+        assert_eq!(
+            st.get("outputCopyLatex").and_then(|v| v.as_str()),
+            Some("\\begin{aligned}\n&2 = 3 \\\\\n&\\text{Sin solución}\n\\end{aligned}")
+        );
+        assert_eq!(
+            st.get("outputCopyTypst").and_then(|v| v.as_str()),
+            Some("2 = 3 \\\n\"Sin solución\"")
+        );
+
         // Scientific notation 5×10^-3 in Norm_1
         cmd(&mut eng, r#"{"cmd":"set_settings","preferDecimals":true,"roundingMode":"Norm_1"}"#);
         let st = press(&mut eng, &["key_5", "key_pow10", "key_minus", "key_3", "key_equals"]);
-        assert_eq!(st.get("outputCopyLatex").and_then(|v| v.as_str()), Some(r"5\times 10^{-3}"));
-        assert_eq!(st.get("outputCopyTypst").and_then(|v| v.as_str()), Some("5 times 10^(-3)"));
+        assert_eq!(
+            st.get("outputCopyLatex").and_then(|v| v.as_str()),
+            Some(r"5 \times 10^{-3} = 5\times 10^{-3}")
+        );
+        assert_eq!(
+            st.get("outputCopyTypst").and_then(|v| v.as_str()),
+            Some("5 times 10^(-3) = 5 times 10^(-3)")
+        );
 
-        // Complex root 1+2i from x^2 - 2x + 5 = 0
+        // Complex roots 1±2i from x^2 - 2x + 5 = 0
         paste_json(&mut eng, "x^2 - 2x + 5 = 0");
         let st = press(&mut eng, &["key_equals"]);
         let sols = solutions(&st);
         assert_eq!(sols[0].get("exactCopyLatex").and_then(|v| v.as_str()), Some("1+2i"));
         assert_eq!(sols[0].get("exactCopyTypst").and_then(|v| v.as_str()), Some("1 + 2i"));
         assert_eq!(sols[1].get("exactCopyLatex").and_then(|v| v.as_str()), Some("1-2i"));
+        assert_eq!(
+            st.get("outputCopyLatex").and_then(|v| v.as_str()),
+            Some("\\begin{aligned}\nx^{2} - 2x + 5 &= 0 \\\\\nx_{1} &= 1+2i \\\\\nx_{2} &= 1-2i\n\\end{aligned}")
+        );
+        assert_eq!(
+            st.get("outputCopyTypst").and_then(|v| v.as_str()),
+            Some("x^2 - 2x + 5 &= 0 \\\nx_1 &= 1 + 2i \\\nx_2 &= 1 - 2i")
+        );
+
+        // History items carry full formula + result LaTeX/Typst for numeric and equation entries
+        let hist = st.get("history").and_then(|v| v.as_array()).expect("history array");
+        assert!(hist.len() >= 2);
+        let h_first = &hist[0];
+        assert_eq!(
+            h_first.get("outputCopyLatex").and_then(|v| v.as_str()),
+            Some(r"\frac{1}{3} = 0.3333333333")
+        );
+        assert_eq!(
+            h_first.get("outputCopyTypst").and_then(|v| v.as_str()),
+            Some("frac(1, 3) = 0.3333333333")
+        );
+        let h_last = hist.last().unwrap();
+        assert!(
+            h_last
+                .get("outputCopyLatex")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .starts_with("\\begin{aligned}\nx^{2} - 2x + 5 &= 0")
+        );
+        assert!(
+            h_last
+                .get("outputCopyTypst")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .starts_with("x^2 - 2x + 5 &= 0 \\\n")
+        );
+    }
+
+    #[test]
+    fn test_ast_and_comma_decimal_latex_typst_exports() {
+        use crate::ast::{ConstKind, Node, OpKind, Slot, StoKind, VarKind};
+        use crate::format::{slot_to_latex, slot_to_typst};
+
+        // Comma decimal separator active: plain text respects `,`, LaTeX/Typst always use `.`
+        let mut eng = CalculatorEngine::new();
+        cmd(
+            &mut eng,
+            r#"{"cmd":"set_settings","decimalSeparator":",","preferDecimals":true,"roundingMode":"Norm_2"}"#,
+        );
+        let st = press(
+            &mut eng,
+            &[
+                "key_1", "key_comma", "key_5", "key_plus", "key_2", "key_comma", "key_2", "key_5",
+                "key_equals",
+            ],
+        );
+        assert_eq!(copy_text(&st), "3,75");
+        assert_eq!(
+            st.get("outputCopyLatex").and_then(|v| v.as_str()),
+            Some("1.5 + 2.25 = 3.75")
+        );
+        assert_eq!(
+            st.get("outputCopyTypst").and_then(|v| v.as_str()),
+            Some("1.5 + 2.25 = 3.75")
+        );
+
+        // Complex AST constructs: nthroot, pow, logn, deriv, integ, pi, physical constants, Ans, trailing Sto stripped
+        let slot = Slot::from_nodes(vec![
+            Node::Const(ConstKind::Pi),
+            Node::Var(VarKind::X),
+            Node::Op(OpKind::Plus),
+            Node::NthRoot {
+                index: Slot::from_nodes(vec![Node::Digit('3')]),
+                body: Slot::from_nodes(vec![Node::Digit('8')]),
+            },
+            Node::Op(OpKind::Plus),
+            Node::Pow {
+                base: Slot::from_nodes(vec![Node::Var(VarKind::X), Node::Op(OpKind::Plus), Node::Digit('1')]),
+                exp: Slot::from_nodes(vec![Node::Digit('2')]),
+            },
+            Node::Op(OpKind::Plus),
+            Node::LogN {
+                base: Slot::from_nodes(vec![Node::Digit('2')]),
+                arg: Slot::from_nodes(vec![Node::Digit('8')]),
+            },
+            Node::Op(OpKind::Plus),
+            Node::Deriv {
+                expr: Slot::from_nodes(vec![Node::Pow {
+                    base: Slot::from_nodes(vec![Node::Var(VarKind::X)]),
+                    exp: Slot::from_nodes(vec![Node::Digit('2')]),
+                }]),
+                at: Slot::from_nodes(vec![Node::Digit('3')]),
+            },
+            Node::Op(OpKind::Plus),
+            Node::Integ {
+                expr: Slot::from_nodes(vec![Node::Var(VarKind::X), Node::Op(OpKind::Plus), Node::Digit('1')]),
+                lower: Slot::from_nodes(vec![Node::Digit('0')]),
+                upper: Slot::from_nodes(vec![Node::Digit('1')]),
+            },
+            Node::Op(OpKind::Plus),
+            Node::Const(ConstKind::Physical(1)),  // mp
+            Node::Op(OpKind::Plus),
+            Node::Const(ConstKind::Physical(14)), // λcp
+            Node::Op(OpKind::Plus),
+            Node::Const(ConstKind::Physical(9)),  // ħ
+            Node::Op(OpKind::Plus),
+            Node::Const(ConstKind::Physical(40)), // atm
+            Node::Op(OpKind::Plus),
+            Node::Var(VarKind::Ans),
+            Node::Sto(StoKind::StoVar(VarKind::A)),
+        ]);
+
+        let lx = slot_to_latex(&slot);
+        let ty = slot_to_typst(&slot);
+
+        assert!(lx.contains(r"\pi x"), "latex: {}", lx);
+        assert!(lx.contains(r"\sqrt[3]{8}"), "latex: {}", lx);
+        assert!(lx.contains(r"{x + 1}^{2}"), "latex: {}", lx);
+        assert!(lx.contains(r"\log_{2}(8)"), "latex: {}", lx);
+        assert!(lx.contains(r"\left.\frac{d}{dx}\left(x^{2}\right)\right|_{x=3}"), "latex: {}", lx);
+        assert!(lx.contains(r"\int_{0}^{1} (x + 1) \, dx"), "latex: {}", lx);
+        assert!(lx.contains(r"m_{p}"), "latex: {}", lx);
+        assert!(lx.contains(r"\lambda_{cp}"), "latex: {}", lx);
+        assert!(lx.contains(r"\hbar"), "latex: {}", lx);
+        assert!(lx.contains(r"\mathrm{atm}"), "latex: {}", lx);
+        assert!(lx.contains(r"\mathrm{Ans}"), "latex: {}", lx);
+        assert!(!lx.contains("→A"), "latex should strip trailing Sto: {}", lx);
+
+        assert!(ty.contains("pi x"), "typst: {}", ty);
+        assert!(ty.contains("root(3, 8)"), "typst: {}", ty);
+        assert!(ty.contains("(x + 1)^2"), "typst: {}", ty);
+        assert!(ty.contains("log_2(8)"), "typst: {}", ty);
+        assert!(ty.contains("frac(dif, dif x)(x^2) |_(x = 3)"), "typst: {}", ty);
+        assert!(ty.contains("integral_0^1 (x + 1) dif x"), "typst: {}", ty);
+        assert!(ty.contains("m_p"), "typst: {}", ty);
+        assert!(ty.contains("lambda_(\"cp\")"), "typst: {}", ty);
+        assert!(ty.contains("planck.reduce"), "typst: {}", ty);
+        assert!(ty.contains("\"atm\""), "typst: {}", ty);
+        assert!(ty.contains("\"Ans\""), "typst: {}", ty);
+        assert!(!ty.contains("→A"), "typst should strip trailing Sto: {}", ty);
+    }
+
+    #[test]
+    fn test_system_latex_and_typst_copy_exports() {
+        let mut eng = CalculatorEngine::new();
+
+        // 2x2 linear system: 2x + y = 5, y = x - 1 -> x = 2, y = 1
+        cmd(&mut eng, r#"{"cmd":"enter_system_mode"}"#);
+        press(&mut eng, &["key_2", "key_uservar_X", "key_plus", "key_uservar_Y", "key_eq_sign", "key_5"]);
+        parse_json(&eng.set_cursor(2000, 0)).unwrap();
+        press(&mut eng, &["key_uservar_Y", "key_eq_sign", "key_uservar_X", "key_minus", "key_1"]);
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(sys_status(&st), "unique");
+        let res = st.get("system").and_then(|s| s.get("result")).expect("sys result");
+        assert_eq!(
+            res.get("copyLatex").and_then(|v| v.as_str()),
+            Some("\\begin{aligned}\n&\\begin{cases}\n2x + y = 5 \\\\\ny = x - 1\n\\end{cases} \\\\\n&x = 2 \\\\\n&y = 1\n\\end{aligned}")
+        );
+        assert_eq!(
+            res.get("copyTypst").and_then(|v| v.as_str()),
+            Some("cases(\n  2x + y = 5,\n  y = x - 1,\n) \\\nx = 2 \\\ny = 1")
+        );
+
+        // Nonlinear system with multiple solution sets: x^2 + y^2 = 5, x - y = 1
+        paste_json(&mut eng, "x^2 + y^2 = 5\nx - y = 1");
+        let st = cmd(&mut eng, r#"{"cmd":"system_solve"}"#);
+        assert_eq!(sys_status(&st), "multiple");
+        let res = st.get("system").and_then(|s| s.get("result")).expect("sys result");
+        let nl_latex = res.get("copyLatex").and_then(|v| v.as_str()).unwrap_or("");
+        let nl_typst = res.get("copyTypst").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(nl_latex.contains(r"\text{Solución 1: }"), "latex: {}", nl_latex);
+        assert!(nl_latex.contains(r"\text{Solución 2: }"), "latex: {}", nl_latex);
+        assert!(nl_typst.contains("\"Solución 1: \""), "typst: {}", nl_typst);
+        assert!(nl_typst.contains("\"Solución 2: \""), "typst: {}", nl_typst);
+
+        // Inconsistent system: x + y = 1, x + y = 2
+        paste_json(&mut eng, "x + y = 1\nx + y = 2");
+        let st = cmd(&mut eng, r#"{"cmd":"system_solve"}"#);
+        assert_eq!(sys_status(&st), "inconsistent");
+        let res = st.get("system").and_then(|s| s.get("result")).expect("sys result");
+        let inc_latex = res.get("copyLatex").and_then(|v| v.as_str()).unwrap_or("");
+        let inc_typst = res.get("copyTypst").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(inc_latex.contains("\\text{"), "latex: {}", inc_latex);
+        assert!(inc_typst.contains("\""), "typst: {}", inc_typst);
+
+        // Comma decimal separator with system: 1,5x + y = 4, x - y = 1 -> dot decimal in LaTeX/Typst
+        cmd(&mut eng, r#"{"cmd":"set_settings","decimalSeparator":","}"#);
+        paste_json(&mut eng, "1,5x + y = 4\nx - y = 1");
+        let st = cmd(&mut eng, r#"{"cmd":"system_solve"}"#);
+        assert_eq!(sys_status(&st), "unique");
+        let res = st.get("system").and_then(|s| s.get("result")).expect("sys result");
+        let dec_latex = res.get("copyLatex").and_then(|v| v.as_str()).unwrap_or("");
+        let dec_typst = res.get("copyTypst").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(dec_latex.contains("1.5x + y = 4"), "latex: {}", dec_latex);
+        assert!(dec_typst.contains("cases(\n  1.5x + y = 4,"), "typst: {}", dec_typst);
+
+        // Fractional system + S⇔D toggle updates copyLatex/Typst
+        paste_json(&mut eng, "3x + y = 1\nx - y = 0");
+        let st = cmd(&mut eng, r#"{"cmd":"system_solve"}"#);
+        assert_eq!(sys_status(&st), "unique");
+        let exact_lx = st.get("system").and_then(|s| s.get("result")).and_then(|r| r.get("copyLatex")).and_then(|v| v.as_str()).unwrap_or("");
+        assert!(exact_lx.contains(r"\frac{1}{4}"), "exact latex: {}", exact_lx);
+        let st = cmd(&mut eng, r#"{"cmd":"system_toggle_sd"}"#);
+        let dec_lx = st.get("system").and_then(|s| s.get("result")).and_then(|r| r.get("copyLatex")).and_then(|v| v.as_str()).unwrap_or("");
+        let dec_ty = st.get("system").and_then(|s| s.get("result")).and_then(|r| r.get("copyTypst")).and_then(|v| v.as_str()).unwrap_or("");
+        assert!(dec_lx.contains("x = 0.25"), "dec latex: {}", dec_lx);
+        assert!(dec_ty.contains("x = 0.25"), "dec typst: {}", dec_ty);
     }
 
     #[test]

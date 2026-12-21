@@ -9,7 +9,9 @@ use crate::ast::{
 use crate::complex::{AngleMode, Complex, MathError};
 use crate::eval::{evaluate_root, EvalEnv, UserVars};
 use crate::format::{
-    format_complex, format_complex_inline, FormatMode, FormattedOutput, RoundingMode,
+    format_complex, format_complex_inline, format_equation_copy_latex, format_equation_copy_typst,
+    format_numeric_copy_latex, format_numeric_copy_typst, FormatMode, FormattedOutput,
+    RoundingMode,
 };
 use crate::json::{parse_json, JsonValue, JsonWriter};
 use crate::paste::{parse_clipboard_text, ParsedPaste};
@@ -1266,49 +1268,104 @@ impl CalculatorEngine {
         let mut active_solution_note = String::new();
         let mut is_fraction_output = false;
 
-        let (active_input_slot, active_output, has_result, cursor_visible, cursor_slot_id, cursor_offset) =
-            if self.view_mode == ViewMode::ResultView {
-                if let Some(entry) = self.history.get(self.history_index) {
-                    match &entry.kind {
-                        HistoryKind::Numeric(val) => {
-                            let out = format_complex(
-                                *val,
-                                self.format_mode,
-                                self.rounding_mode,
-                                &self.decimal_separator,
-                            );
-                            is_fraction_output = out.is_fraction;
-                            (entry.input.clone(), out, true, false, 0, 0)
-                        }
-                        HistoryKind::Equation { solutions, note } => {
-                            let use_exact = self.format_mode == FormatMode::Fraction;
-                            let summary = format_equation_summary(
-                                solutions,
-                                note,
-                                use_exact,
-                                self.rounding_mode,
-                                &self.decimal_separator,
-                            );
-                            active_solutions = solutions.clone();
-                            active_solution_note = note.clone();
-                            is_fraction_output = use_exact;
-                            (entry.input.clone(), summary, true, false, 0, 0)
-                        }
+        let (
+            active_input_slot,
+            active_output,
+            has_result,
+            cursor_visible,
+            cursor_slot_id,
+            cursor_offset,
+            output_copy_latex,
+            output_copy_typst,
+        ) = if self.view_mode == ViewMode::ResultView {
+            if let Some(entry) = self.history.get(self.history_index) {
+                match &entry.kind {
+                    HistoryKind::Numeric(val) => {
+                        let out = format_complex(
+                            *val,
+                            self.format_mode,
+                            self.rounding_mode,
+                            &self.decimal_separator,
+                        );
+                        let export_out =
+                            format_complex(*val, self.format_mode, self.rounding_mode, ".");
+                        let copy_latex = format_numeric_copy_latex(&entry.input, &export_out);
+                        let copy_typst = format_numeric_copy_typst(&entry.input, &export_out);
+                        is_fraction_output = out.is_fraction;
+                        (
+                            entry.input.clone(),
+                            out,
+                            true,
+                            false,
+                            0,
+                            0,
+                            copy_latex,
+                            copy_typst,
+                        )
                     }
-                } else {
-                    (Slot::empty(), FormattedOutput::empty(), false, false, 0, 0)
+                    HistoryKind::Equation { solutions, note } => {
+                        let use_exact = self.format_mode == FormatMode::Fraction;
+                        let summary = format_equation_summary(
+                            solutions,
+                            note,
+                            use_exact,
+                            self.rounding_mode,
+                            &self.decimal_separator,
+                        );
+                        let copy_latex = format_equation_copy_latex(
+                            &entry.input,
+                            solutions,
+                            note,
+                            use_exact,
+                            self.rounding_mode,
+                        );
+                        let copy_typst = format_equation_copy_typst(
+                            &entry.input,
+                            solutions,
+                            note,
+                            use_exact,
+                            self.rounding_mode,
+                        );
+                        active_solutions = solutions.clone();
+                        active_solution_note = note.clone();
+                        is_fraction_output = use_exact;
+                        (
+                            entry.input.clone(),
+                            summary,
+                            true,
+                            false,
+                            0,
+                            0,
+                            copy_latex,
+                            copy_typst,
+                        )
+                    }
                 }
             } else {
-                let vis = !is_error;
                 (
-                    self.doc.root.clone(),
+                    Slot::empty(),
                     FormattedOutput::empty(),
                     false,
-                    vis,
-                    self.doc.cursor_slot_id(),
-                    self.doc.cursor.offset,
+                    false,
+                    0,
+                    0,
+                    String::new(),
+                    String::new(),
                 )
-            };
+            }
+        } else {
+            let vis = !is_error;
+            (
+                self.doc.root.clone(),
+                FormattedOutput::empty(),
+                false,
+                vis,
+                self.doc.cursor_slot_id(),
+                self.doc.cursor.offset,
+                String::new(),
+                String::new(),
+            )
+        };
 
         let is_equation_mode = if self.system.active {
             true
@@ -1328,9 +1385,6 @@ impl CalculatorEngine {
         };
         let has_preview = preview.is_some();
         let preview_out = preview.unwrap_or_else(FormattedOutput::empty);
-
-        let output_copy_latex = active_output.latex_text();
-        let output_copy_typst = active_output.typst_text();
 
         let serialized_history = self.export_serialized_history();
 
@@ -1449,9 +1503,17 @@ impl CalculatorEngine {
                                     self.rounding_mode,
                                     &self.decimal_separator,
                                 );
+                                let export_out =
+                                    format_complex(*val, default_fmt, self.rounding_mode, ".");
+                                let copy_latex =
+                                    format_numeric_copy_latex(&entry.input, &export_out);
+                                let copy_typst =
+                                    format_numeric_copy_typst(&entry.input, &export_out);
                                 w.push_key("outputSlot", fh);
                                 out.write_slot_json(w);
                                 w.field_str("outputCopyText", &out.copy_text, fh);
+                                w.field_str("outputCopyLatex", &copy_latex, fh);
+                                w.field_str("outputCopyTypst", &copy_typst, fh);
                                 w.field_bool("isEquation", false, fh);
                                 w.field_str("solutionNote", "", fh);
                                 w.push_key("solutions", fh);
@@ -1465,9 +1527,25 @@ impl CalculatorEngine {
                                     self.rounding_mode,
                                     &self.decimal_separator,
                                 );
+                                let copy_latex = format_equation_copy_latex(
+                                    &entry.input,
+                                    solutions,
+                                    note,
+                                    use_exact,
+                                    self.rounding_mode,
+                                );
+                                let copy_typst = format_equation_copy_typst(
+                                    &entry.input,
+                                    solutions,
+                                    note,
+                                    use_exact,
+                                    self.rounding_mode,
+                                );
                                 w.push_key("outputSlot", fh);
                                 summary.write_slot_json(w);
                                 w.field_str("outputCopyText", &summary.copy_text, fh);
+                                w.field_str("outputCopyLatex", &copy_latex, fh);
+                                w.field_str("outputCopyTypst", &copy_typst, fh);
                                 w.field_bool("isEquation", true, fh);
                                 w.field_str("solutionNote", note, fh);
                                 w.push_key("solutions", fh);
@@ -1531,12 +1609,22 @@ impl CalculatorEngine {
                 });
                 w.push_key("result", fs);
                 if let Some(ref sys_res) = self.system.result {
-                    sys_res.write_json(w, self.rounding_mode, &self.decimal_separator);
+                    let eq_slots: Vec<Slot> =
+                        self.system.equations.iter().map(|d| d.root.clone()).collect();
+                    sys_res.write_json(
+                        w,
+                        &eq_slots,
+                        self.system.use_exact,
+                        self.rounding_mode,
+                        &self.decimal_separator,
+                    );
                 } else {
                     w.obj(|w, fr| {
                         w.field_str("status", "none", fr);
                         w.field_str("message", "", fr);
                         w.field_bool("isNonlinear", false, fr);
+                        w.field_str("copyLatex", "", fr);
+                        w.field_str("copyTypst", "", fr);
                         w.push_key("sets", fr);
                         w.arr(|_| {});
                     });

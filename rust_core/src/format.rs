@@ -2,8 +2,11 @@
 //! `ENG` (with `Pow10` superscripts), sexagesimal (`° ′ ″`), complex output
 //! (with `newline` for multi-line decimal complex), and clean `outputCopyText`.
 
+use crate::ast::{ConstKind, FuncKind, Node, OpKind, Slot, VarKind};
 use crate::complex::Complex;
+use crate::constants::get_physical_const;
 use crate::json::JsonWriter;
+use crate::solver::{SolvedRoot, SystemSolveOutput};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoundingMode {
@@ -98,17 +101,38 @@ impl FormattedOutput {
 
     pub fn latex_text(&self) -> String {
         if self.nodes.is_empty() {
-            return self.copy_text.clone();
+            return normalize_decimal_commas(&self.copy_text);
         }
         output_nodes_to_latex(&self.nodes)
     }
 
     pub fn typst_text(&self) -> String {
         if self.nodes.is_empty() {
-            return self.copy_text.clone();
+            return normalize_decimal_commas(&self.copy_text);
         }
         output_nodes_to_typst(&self.nodes)
     }
+}
+
+/// Converts decimal commas between ASCII digits into decimal dots (e.g. `1,5` -> `1.5`),
+/// while preserving list separators like `", "`.
+pub fn normalize_decimal_commas(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if ch == ','
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit()
+        {
+            out.push('.');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 pub fn output_nodes_to_latex(nodes: &[OutputNode]) -> String {
@@ -116,7 +140,8 @@ pub fn output_nodes_to_latex(nodes: &[OutputNode]) -> String {
     for node in nodes {
         match node {
             OutputNode::Text(t) => {
-                for ch in t.chars() {
+                let norm = normalize_decimal_commas(t);
+                for ch in norm.chars() {
                     match ch {
                         '°' => out.push_str("^{\\circ}"),
                         '′' => out.push('\''),
@@ -170,7 +195,8 @@ pub fn output_nodes_to_typst(nodes: &[OutputNode]) -> String {
             );
         match node {
             OutputNode::Text(t) => {
-                for ch in t.chars() {
+                let norm = normalize_decimal_commas(t);
+                for ch in norm.chars() {
                     match ch {
                         '−' => out.push('-'),
                         '×' => out.push_str(" times "),
@@ -227,6 +253,988 @@ pub fn output_nodes_to_typst(nodes: &[OutputNode]) -> String {
         }
     }
     out.trim().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Full AST Formula, Equation & System Exporters (LaTeX & Typst, always `.`)
+// ---------------------------------------------------------------------------
+
+fn strip_trailing_sto(nodes: &[Node]) -> &[Node] {
+    let mut end = nodes.len();
+    while end > 0 && matches!(nodes[end - 1], Node::Sto(_)) {
+        end -= 1;
+    }
+    &nodes[..end]
+}
+
+fn node_is_atom(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::Digit(_)
+            | Node::DecimalPoint
+            | Node::RParen
+            | Node::Factorial
+            | Node::Degree
+            | Node::Const(_)
+            | Node::Var(_)
+            | Node::Frac { .. }
+            | Node::Sqrt { .. }
+            | Node::NthRoot { .. }
+            | Node::Pow { .. }
+            | Node::Pow10 { .. }
+            | Node::LogN { .. }
+            | Node::Deriv { .. }
+            | Node::Integ { .. }
+    )
+}
+
+fn is_wrapped_in_parens(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+        return false;
+    }
+    let mut depth = 0i32;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 && i + 1 < bytes.len() {
+                return false;
+            }
+        }
+    }
+    depth == 0
+}
+
+fn slot_has_top_level_add_sub(slot: &Slot) -> bool {
+    let mut paren_depth: usize = 0;
+    let mut prev_is_atom = false;
+    for node in &slot.nodes {
+        match node {
+            Node::LParen | Node::Func(_) => {
+                paren_depth += 1;
+                prev_is_atom = false;
+            }
+            Node::RParen => {
+                paren_depth = paren_depth.saturating_sub(1);
+                prev_is_atom = true;
+            }
+            Node::Op(OpKind::Plus | OpKind::Minus) if paren_depth == 0 && prev_is_atom => {
+                return true;
+            }
+            _ => {
+                prev_is_atom = node_is_atom(node);
+            }
+        }
+    }
+    false
+}
+
+fn ends_with_latex_command(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes[bytes.len() - 1].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut i = bytes.len();
+    while i > 0 && bytes[i - 1].is_ascii_alphabetic() {
+        i -= 1;
+    }
+    i > 0 && bytes[i - 1] == b'\\'
+}
+
+fn push_latex_piece(out: &mut String, piece: &str) {
+    if let Some(first) = piece.chars().next() {
+        if first.is_ascii_alphabetic() && ends_with_latex_command(out) {
+            out.push(' ');
+        }
+    }
+    out.push_str(piece);
+}
+
+fn latex_symbol_part(s: &str) -> &str {
+    match s {
+        "μ" => "\\mu",
+        "ħ" => "\\hbar",
+        "α" => "\\alpha",
+        "λ" => "\\lambda",
+        "γ" => "\\gamma",
+        "σ" => "\\sigma",
+        "ε" => "\\varepsilon",
+        "Φ" => "\\Phi",
+        "∞" => "\\infty",
+        "atm" => "\\mathrm{atm}",
+        other => other,
+    }
+}
+
+fn is_simple_latex_base(b: &str) -> bool {
+    if b.len() == 1 {
+        let ch = b.chars().next().unwrap();
+        return ch.is_ascii_alphanumeric();
+    }
+    b == "\\pi" || is_wrapped_in_parens(b)
+}
+
+pub fn slot_to_latex(slot: &Slot) -> String {
+    nodes_to_latex(strip_trailing_sto(&slot.nodes))
+}
+
+fn nodes_to_latex(nodes: &[Node]) -> String {
+    let mut out = String::new();
+    let mut open_parens: usize = 0;
+    let mut prev_is_atom = false;
+
+    for node in nodes {
+        match node {
+            Node::Digit(c) => {
+                out.push(*c);
+                prev_is_atom = true;
+            }
+            Node::DecimalPoint => {
+                out.push('.');
+                prev_is_atom = true;
+            }
+            Node::Op(OpKind::Plus) => {
+                if prev_is_atom {
+                    out.push_str(" + ");
+                } else {
+                    out.push('+');
+                }
+                prev_is_atom = false;
+            }
+            Node::Op(OpKind::Minus) => {
+                if prev_is_atom {
+                    out.push_str(" - ");
+                } else {
+                    out.push('-');
+                }
+                prev_is_atom = false;
+            }
+            Node::Op(OpKind::Mul) => {
+                out.push_str(" \\times ");
+                prev_is_atom = false;
+            }
+            Node::Op(OpKind::Div) => {
+                out.push_str(" \\div ");
+                prev_is_atom = false;
+            }
+            Node::Eq => {
+                while open_parens > 0 {
+                    out.push(')');
+                    open_parens -= 1;
+                }
+                out.push_str(" = ");
+                prev_is_atom = false;
+            }
+            Node::LParen => {
+                out.push('(');
+                open_parens += 1;
+                prev_is_atom = false;
+            }
+            Node::RParen => {
+                out.push(')');
+                open_parens = open_parens.saturating_sub(1);
+                prev_is_atom = true;
+            }
+            Node::Factorial => {
+                out.push('!');
+                prev_is_atom = true;
+            }
+            Node::Degree => {
+                out.push_str("^{\\circ}");
+                prev_is_atom = true;
+            }
+            Node::Func(f) => {
+                let s = match f {
+                    FuncKind::Sin => "\\sin(",
+                    FuncKind::Cos => "\\cos(",
+                    FuncKind::Tan => "\\tan(",
+                    FuncKind::Asin => "\\arcsin(",
+                    FuncKind::Acos => "\\arccos(",
+                    FuncKind::Atan => "\\arctan(",
+                    FuncKind::Sinh => "\\sinh(",
+                    FuncKind::Cosh => "\\cosh(",
+                    FuncKind::Tanh => "\\tanh(",
+                    FuncKind::Asinh => "\\sinh^{-1}(",
+                    FuncKind::Acosh => "\\cosh^{-1}(",
+                    FuncKind::Atanh => "\\tanh^{-1}(",
+                    FuncKind::Log => "\\log(",
+                    FuncKind::Ln => "\\ln(",
+                };
+                out.push_str(s);
+                open_parens += 1;
+                prev_is_atom = false;
+            }
+            Node::Const(c) => {
+                match c {
+                    ConstKind::Pi => out.push_str("\\pi"),
+                    ConstKind::EulerE => push_latex_piece(&mut out, "e"),
+                    ConstKind::Percent => out.push_str("\\%"),
+                    ConstKind::Physical(n) => {
+                        if let Some(pc) = get_physical_const(*n) {
+                            let base = latex_symbol_part(pc.text);
+                            if pc.sub.is_empty() {
+                                push_latex_piece(&mut out, base);
+                            } else {
+                                let sub = latex_symbol_part(pc.sub);
+                                let piece = format!("{}_{{{}}}", base, sub);
+                                push_latex_piece(&mut out, &piece);
+                            }
+                        } else {
+                            out.push('?');
+                        }
+                    }
+                }
+                prev_is_atom = true;
+            }
+            Node::Var(v) => {
+                let piece = match v {
+                    VarKind::Ans => "\\mathrm{Ans}",
+                    other => other.display_str(),
+                };
+                push_latex_piece(&mut out, piece);
+                prev_is_atom = true;
+            }
+            Node::Sto(_) => {
+                prev_is_atom = false;
+            }
+            Node::Frac { num, den } => {
+                out.push_str("\\frac{");
+                out.push_str(&slot_to_latex(num));
+                out.push_str("}{");
+                out.push_str(&slot_to_latex(den));
+                out.push('}');
+                prev_is_atom = true;
+            }
+            Node::Sqrt { body } => {
+                out.push_str("\\sqrt{");
+                out.push_str(&slot_to_latex(body));
+                out.push('}');
+                prev_is_atom = true;
+            }
+            Node::NthRoot { index, body } => {
+                out.push_str("\\sqrt[");
+                out.push_str(&slot_to_latex(index));
+                out.push_str("]{");
+                out.push_str(&slot_to_latex(body));
+                out.push('}');
+                prev_is_atom = true;
+            }
+            Node::Pow { base, exp } => {
+                let b = slot_to_latex(base);
+                let e = slot_to_latex(exp);
+                let piece = if is_simple_latex_base(&b) {
+                    format!("{}^{{{}}}", b, e)
+                } else {
+                    format!("{{{}}}^{{{}}}", b, e)
+                };
+                push_latex_piece(&mut out, &piece);
+                prev_is_atom = true;
+            }
+            Node::Pow10 { exp } => {
+                let e = slot_to_latex(exp);
+                if prev_is_atom {
+                    out.push_str(" \\times 10^{");
+                } else {
+                    out.push_str("10^{");
+                }
+                out.push_str(&e);
+                out.push('}');
+                prev_is_atom = true;
+            }
+            Node::LogN { base, arg } => {
+                out.push_str("\\log_{");
+                out.push_str(&slot_to_latex(base));
+                out.push_str("}(");
+                out.push_str(&slot_to_latex(arg));
+                out.push(')');
+                prev_is_atom = true;
+            }
+            Node::Deriv { expr, at } => {
+                out.push_str("\\left.\\frac{d}{dx}\\left(");
+                out.push_str(&slot_to_latex(expr));
+                out.push_str("\\right)\\right|_{x=");
+                out.push_str(&slot_to_latex(at));
+                out.push('}');
+                prev_is_atom = true;
+            }
+            Node::Integ { expr, lower, upper } => {
+                let e = slot_to_latex(expr);
+                let l = slot_to_latex(lower);
+                let u = slot_to_latex(upper);
+                let e_wrapped = if slot_has_top_level_add_sub(expr) {
+                    format!("({})", e)
+                } else {
+                    e
+                };
+                out.push_str("\\int_{");
+                out.push_str(&l);
+                out.push_str("}^{");
+                out.push_str(&u);
+                out.push_str("} ");
+                out.push_str(&e_wrapped);
+                out.push_str(" \\, dx");
+                prev_is_atom = true;
+            }
+        }
+    }
+
+    while open_parens > 0 {
+        out.push(')');
+        open_parens -= 1;
+    }
+
+    out.trim().to_string()
+}
+
+fn ends_with_typst_symbol(s: &str) -> bool {
+    const SYMS: &[&str] = &[
+        "planck.reduce",
+        "infinity",
+        "epsilon",
+        "lambda",
+        "alpha",
+        "gamma",
+        "sigma",
+        "Phi",
+        "pi",
+        "mu",
+    ];
+    SYMS.iter().any(|sym| {
+        if let Some(prefix) = s.strip_suffix(sym) {
+            prefix
+                .chars()
+                .last()
+                .map(|c| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(true)
+        } else {
+            false
+        }
+    })
+}
+
+fn is_typst_symbol_or_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "pi" | "mu" | "alpha" | "lambda" | "gamma" | "sigma" | "epsilon" | "Phi" | "infinity" | "planck.reduce"
+    )
+}
+
+fn push_typst_piece(out: &mut String, piece: &str, is_word: bool) {
+    if let (Some(prev), Some(first)) = (out.chars().last(), piece.chars().next()) {
+        let need_space = if is_word && prev.is_ascii_alphanumeric() {
+            true
+        } else if first.is_ascii_alphanumeric() && ends_with_typst_symbol(out) {
+            true
+        } else if first.is_ascii_alphabetic() && prev.is_ascii_alphabetic() {
+            true
+        } else {
+            false
+        };
+        if need_space {
+            out.push(' ');
+        }
+    }
+    out.push_str(piece);
+}
+
+fn typst_symbol_part(s: &str) -> &str {
+    match s {
+        "μ" => "mu",
+        "ħ" => "planck.reduce",
+        "α" => "alpha",
+        "λ" => "lambda",
+        "γ" => "gamma",
+        "σ" => "sigma",
+        "ε" => "epsilon",
+        "Φ" => "Phi",
+        "∞" => "infinity",
+        "atm" => "\"atm\"",
+        other => other,
+    }
+}
+
+fn is_simple_typst_base(b: &str) -> bool {
+    if b.is_empty() {
+        return true;
+    }
+    if b.len() == 1 {
+        return b.chars().next().unwrap().is_ascii_alphanumeric();
+    }
+    if b.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return true;
+    }
+    is_typst_symbol_or_keyword(b) || is_wrapped_in_parens(b)
+}
+
+fn is_simple_typst_script(s: &str) -> bool {
+    s.len() == 1 && s.chars().next().unwrap().is_ascii_alphanumeric()
+}
+
+fn format_typst_script(s: &str, allow_symbol: bool) -> String {
+    if is_simple_typst_script(s) || (allow_symbol && is_typst_symbol_or_keyword(s)) {
+        s.to_string()
+    } else {
+        format!("({})", s)
+    }
+}
+
+pub fn slot_to_typst(slot: &Slot) -> String {
+    nodes_to_typst(strip_trailing_sto(&slot.nodes))
+}
+
+fn nodes_to_typst(nodes: &[Node]) -> String {
+    let mut out = String::new();
+    let mut open_parens: usize = 0;
+    let mut prev_is_atom = false;
+
+    for node in nodes {
+        match node {
+            Node::Digit(c) => {
+                if ends_with_typst_symbol(&out) {
+                    out.push(' ');
+                }
+                out.push(*c);
+                prev_is_atom = true;
+            }
+            Node::DecimalPoint => {
+                out.push('.');
+                prev_is_atom = true;
+            }
+            Node::Op(OpKind::Plus) => {
+                if prev_is_atom {
+                    out.push_str(" + ");
+                } else {
+                    out.push('+');
+                }
+                prev_is_atom = false;
+            }
+            Node::Op(OpKind::Minus) => {
+                if prev_is_atom {
+                    out.push_str(" - ");
+                } else {
+                    out.push('-');
+                }
+                prev_is_atom = false;
+            }
+            Node::Op(OpKind::Mul) => {
+                out.push_str(" times ");
+                prev_is_atom = false;
+            }
+            Node::Op(OpKind::Div) => {
+                out.push_str(" div ");
+                prev_is_atom = false;
+            }
+            Node::Eq => {
+                while open_parens > 0 {
+                    out.push(')');
+                    open_parens -= 1;
+                }
+                out.push_str(" = ");
+                prev_is_atom = false;
+            }
+            Node::LParen => {
+                out.push('(');
+                open_parens += 1;
+                prev_is_atom = false;
+            }
+            Node::RParen => {
+                out.push(')');
+                open_parens = open_parens.saturating_sub(1);
+                prev_is_atom = true;
+            }
+            Node::Factorial => {
+                out.push('!');
+                prev_is_atom = true;
+            }
+            Node::Degree => {
+                out.push('°');
+                prev_is_atom = true;
+            }
+            Node::Func(f) => {
+                let s = match f {
+                    FuncKind::Sin => "sin(",
+                    FuncKind::Cos => "cos(",
+                    FuncKind::Tan => "tan(",
+                    FuncKind::Asin => "arcsin(",
+                    FuncKind::Acos => "arccos(",
+                    FuncKind::Atan => "arctan(",
+                    FuncKind::Sinh => "sinh(",
+                    FuncKind::Cosh => "cosh(",
+                    FuncKind::Tanh => "tanh(",
+                    FuncKind::Asinh => "sinh^(-1)(",
+                    FuncKind::Acosh => "cosh^(-1)(",
+                    FuncKind::Atanh => "tanh^(-1)(",
+                    FuncKind::Log => "log(",
+                    FuncKind::Ln => "ln(",
+                };
+                push_typst_piece(&mut out, s, true);
+                open_parens += 1;
+                prev_is_atom = false;
+            }
+            Node::Const(c) => {
+                match c {
+                    ConstKind::Pi => push_typst_piece(&mut out, "pi", true),
+                    ConstKind::EulerE => push_typst_piece(&mut out, "e", false),
+                    ConstKind::Percent => out.push('%'),
+                    ConstKind::Physical(n) => {
+                        if let Some(pc) = get_physical_const(*n) {
+                            let base = typst_symbol_part(pc.text);
+                            if pc.sub.is_empty() {
+                                let is_word = base.len() > 1 && base.chars().next().map(|ch| ch.is_ascii_alphabetic()).unwrap_or(false);
+                                push_typst_piece(&mut out, base, is_word);
+                            } else {
+                                let piece = if pc.sub == "μ" {
+                                    format!("{}_mu", base)
+                                } else if pc.sub == "∞" {
+                                    format!("{}_infinity", base)
+                                } else if pc.sub.len() == 1 && pc.sub.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+                                    format!("{}_{}", base, pc.sub)
+                                } else {
+                                    format!("{}_(\"{}\")", base, pc.sub)
+                                };
+                                push_typst_piece(&mut out, &piece, true);
+                            }
+                        } else {
+                            out.push('?');
+                        }
+                    }
+                }
+                prev_is_atom = true;
+            }
+            Node::Var(v) => {
+                match v {
+                    VarKind::Ans => push_typst_piece(&mut out, "\"Ans\"", false),
+                    other => push_typst_piece(&mut out, other.display_str(), false),
+                }
+                prev_is_atom = true;
+            }
+            Node::Sto(_) => {
+                prev_is_atom = false;
+            }
+            Node::Frac { num, den } => {
+                let piece = format!("frac({}, {})", slot_to_typst(num), slot_to_typst(den));
+                push_typst_piece(&mut out, &piece, true);
+                prev_is_atom = true;
+            }
+            Node::Sqrt { body } => {
+                let piece = format!("sqrt({})", slot_to_typst(body));
+                push_typst_piece(&mut out, &piece, true);
+                prev_is_atom = true;
+            }
+            Node::NthRoot { index, body } => {
+                let piece = format!("root({}, {})", slot_to_typst(index), slot_to_typst(body));
+                push_typst_piece(&mut out, &piece, true);
+                prev_is_atom = true;
+            }
+            Node::Pow { base, exp } => {
+                let b = slot_to_typst(base);
+                let e = slot_to_typst(exp);
+                let b_fmt = if is_simple_typst_base(&b) {
+                    b.clone()
+                } else {
+                    format!("({})", b)
+                };
+                let e_fmt = format_typst_script(&e, false);
+                let piece = format!("{}^{}", b_fmt, e_fmt);
+                let is_word = is_typst_symbol_or_keyword(&b);
+                push_typst_piece(&mut out, &piece, is_word);
+                prev_is_atom = true;
+            }
+            Node::Pow10 { exp } => {
+                let e = slot_to_typst(exp);
+                let e_fmt = if e.len() == 1 && e.chars().all(|c| c.is_ascii_digit()) {
+                    e
+                } else {
+                    format!("({})", e)
+                };
+                if prev_is_atom {
+                    out.push_str(" times 10^");
+                } else {
+                    out.push_str("10^");
+                }
+                out.push_str(&e_fmt);
+                prev_is_atom = true;
+            }
+            Node::LogN { base, arg } => {
+                let b = slot_to_typst(base);
+                let a = slot_to_typst(arg);
+                let b_fmt = format_typst_script(&b, false);
+                let piece = format!("log_{}({})", b_fmt, a);
+                push_typst_piece(&mut out, &piece, true);
+                prev_is_atom = true;
+            }
+            Node::Deriv { expr, at } => {
+                let piece = format!(
+                    "frac(dif, dif x)({}) |_(x = {})",
+                    slot_to_typst(expr),
+                    slot_to_typst(at)
+                );
+                push_typst_piece(&mut out, &piece, true);
+                prev_is_atom = true;
+            }
+            Node::Integ { expr, lower, upper } => {
+                let l = format_typst_script(&slot_to_typst(lower), true);
+                let u = format_typst_script(&slot_to_typst(upper), true);
+                let e = slot_to_typst(expr);
+                let e_wrapped = if slot_has_top_level_add_sub(expr) {
+                    format!("({})", e)
+                } else {
+                    e
+                };
+                let piece = format!("integral_{}^{} {} dif x", l, u, e_wrapped);
+                push_typst_piece(&mut out, &piece, true);
+                prev_is_atom = true;
+            }
+        }
+    }
+
+    while open_parens > 0 {
+        out.push(')');
+        open_parens -= 1;
+    }
+
+    out.trim().to_string()
+}
+
+pub fn format_root_label_latex(label: &str) -> String {
+    match label {
+        "x₁" => "x_{1}".to_string(),
+        "x₂" => "x_{2}".to_string(),
+        "x₃" => "x_{3}".to_string(),
+        "x₄" => "x_{4}".to_string(),
+        "x₅" => "x_{5}".to_string(),
+        "x₆" => "x_{6}".to_string(),
+        other => {
+            if let Some(rest) = other.strip_prefix('x') {
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    return format!("x_{{{}}}", rest);
+                }
+            }
+            other.to_string()
+        }
+    }
+}
+
+pub fn format_root_label_typst(label: &str) -> String {
+    match label {
+        "x₁" => "x_1".to_string(),
+        "x₂" => "x_2".to_string(),
+        "x₃" => "x_3".to_string(),
+        "x₄" => "x_4".to_string(),
+        "x₅" => "x_5".to_string(),
+        "x₆" => "x_6".to_string(),
+        other => {
+            if let Some(rest) = other.strip_prefix('x') {
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    return if rest.len() == 1 {
+                        format!("x_{}", rest)
+                    } else {
+                        format!("x_({})", rest)
+                    };
+                }
+            }
+            other.to_string()
+        }
+    }
+}
+
+fn split_equation_sides(slot: &Slot) -> (Slot, Slot) {
+    let nodes = strip_trailing_sto(&slot.nodes);
+    if let Some(pos) = nodes.iter().position(|n| matches!(n, Node::Eq)) {
+        (
+            Slot::from_nodes(nodes[..pos].to_vec()),
+            Slot::from_nodes(nodes[pos + 1..].to_vec()),
+        )
+    } else {
+        (
+            Slot::from_nodes(nodes.to_vec()),
+            Slot::from_nodes(vec![Node::Digit('0')]),
+        )
+    }
+}
+
+fn escape_latex_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\textbackslash{}"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '%' => out.push_str("\\%"),
+            '&' => out.push_str("\\&"),
+            '#' => out.push_str("\\#"),
+            '_' => out.push_str("\\_"),
+            '$' => out.push_str("\\$"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn escape_typst_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub fn format_numeric_copy_latex(input: &Slot, output: &FormattedOutput) -> String {
+    let expr = slot_to_latex(input);
+    let res = output.latex_text();
+    if expr.is_empty() {
+        res
+    } else if res.is_empty() {
+        expr
+    } else {
+        format!("{} = {}", expr, res)
+    }
+}
+
+pub fn format_numeric_copy_typst(input: &Slot, output: &FormattedOutput) -> String {
+    let expr = slot_to_typst(input);
+    let res = output.typst_text();
+    if expr.is_empty() {
+        res
+    } else if res.is_empty() {
+        expr
+    } else {
+        format!("{} = {}", expr, res)
+    }
+}
+
+pub fn format_equation_copy_latex(
+    input: &Slot,
+    roots: &[SolvedRoot],
+    note: &str,
+    use_exact: bool,
+    rounding: RoundingMode,
+) -> String {
+    let (lhs_slot, rhs_slot) = split_equation_sides(input);
+    let lhs = slot_to_latex(&lhs_slot);
+    let rhs = slot_to_latex(&rhs_slot);
+
+    if roots.is_empty() {
+        let msg = if note.is_empty() { "Sin solución" } else { note };
+        return format!(
+            "\\begin{{aligned}}\n&{} = {} \\\\\n&\\text{{{}}}\n\\end{{aligned}}",
+            lhs,
+            rhs,
+            escape_latex_text(msg)
+        );
+    }
+
+    let mut lines = Vec::with_capacity(roots.len() + 1);
+    lines.push(format!("{} &= {}", lhs, rhs));
+    for r in roots {
+        let fmt = if use_exact {
+            r.format_exact(rounding, ".")
+        } else {
+            r.format_decimal(rounding, ".")
+        };
+        lines.push(format!(
+            "{} &= {}",
+            format_root_label_latex(&r.label),
+            fmt.latex_text()
+        ));
+    }
+    format!("\\begin{{aligned}}\n{}\n\\end{{aligned}}", lines.join(" \\\\\n"))
+}
+
+pub fn format_equation_copy_typst(
+    input: &Slot,
+    roots: &[SolvedRoot],
+    note: &str,
+    use_exact: bool,
+    rounding: RoundingMode,
+) -> String {
+    let (lhs_slot, rhs_slot) = split_equation_sides(input);
+    let lhs = slot_to_typst(&lhs_slot);
+    let rhs = slot_to_typst(&rhs_slot);
+
+    if roots.is_empty() {
+        let msg = if note.is_empty() { "Sin solución" } else { note };
+        return format!("{} = {} \\\n\"{}\"", lhs, rhs, escape_typst_string(msg));
+    }
+
+    let mut lines = Vec::with_capacity(roots.len() + 1);
+    lines.push(format!("{} &= {}", lhs, rhs));
+    for r in roots {
+        let fmt = if use_exact {
+            r.format_exact(rounding, ".")
+        } else {
+            r.format_decimal(rounding, ".")
+        };
+        lines.push(format!(
+            "{} &= {}",
+            format_root_label_typst(&r.label),
+            fmt.typst_text()
+        ));
+    }
+    lines.join(" \\\n")
+}
+
+pub fn format_system_copy_latex(
+    equations: &[Slot],
+    res: &SystemSolveOutput,
+    use_exact: bool,
+    rounding: RoundingMode,
+) -> String {
+    if res.status == "none" || res.status == "error" {
+        return String::new();
+    }
+    let eq_lines: Vec<String> = equations
+        .iter()
+        .filter(|eq| !strip_trailing_sto(&eq.nodes).is_empty())
+        .map(|eq| {
+            let (lhs, rhs) = split_equation_sides(eq);
+            format!("{} = {}", slot_to_latex(&lhs), slot_to_latex(&rhs))
+        })
+        .collect();
+    if eq_lines.is_empty() {
+        return String::new();
+    }
+
+    let cases = format!("\\begin{{cases}}\n{}\n\\end{{cases}}", eq_lines.join(" \\\\\n"));
+    let mut lines = vec![format!("&{}", cases)];
+
+    if res.sets.len() == 1 {
+        for root in &res.sets[0].values {
+            let fmt = if use_exact {
+                root.format_exact(rounding, ".")
+            } else {
+                root.format_decimal(rounding, ".")
+            };
+            lines.push(format!(
+                "&{} = {}",
+                format_root_label_latex(&root.label),
+                fmt.latex_text()
+            ));
+        }
+    } else if res.sets.len() > 1 {
+        for (idx, set) in res.sets.iter().enumerate() {
+            let parts: Vec<String> = set
+                .values
+                .iter()
+                .map(|root| {
+                    let fmt = if use_exact {
+                        root.format_exact(rounding, ".")
+                    } else {
+                        root.format_decimal(rounding, ".")
+                    };
+                    format!(
+                        "{} = {}",
+                        format_root_label_latex(&root.label),
+                        fmt.latex_text()
+                    )
+                })
+                .collect();
+            lines.push(format!(
+                "&\\text{{Solución {}: }} {}",
+                idx + 1,
+                parts.join(",\\; ")
+            ));
+        }
+    } else {
+        let fallback = if res.status == "infinite" {
+            "Infinitas soluciones"
+        } else {
+            "Sin solución"
+        };
+        let msg = if res.message.is_empty() {
+            fallback
+        } else {
+            res.message.as_str()
+        };
+        lines.push(format!("&\\text{{{}}}", escape_latex_text(msg)));
+    }
+
+    format!("\\begin{{aligned}}\n{}\n\\end{{aligned}}", lines.join(" \\\\\n"))
+}
+
+pub fn format_system_copy_typst(
+    equations: &[Slot],
+    res: &SystemSolveOutput,
+    use_exact: bool,
+    rounding: RoundingMode,
+) -> String {
+    if res.status == "none" || res.status == "error" {
+        return String::new();
+    }
+    let eq_lines: Vec<String> = equations
+        .iter()
+        .filter(|eq| !strip_trailing_sto(&eq.nodes).is_empty())
+        .map(|eq| {
+            let (lhs, rhs) = split_equation_sides(eq);
+            format!("{} = {}", slot_to_typst(&lhs), slot_to_typst(&rhs))
+        })
+        .collect();
+    if eq_lines.is_empty() {
+        return String::new();
+    }
+
+    let cases_inner: Vec<String> = eq_lines.iter().map(|l| format!("  {},", l)).collect();
+    let cases = format!("cases(\n{}\n)", cases_inner.join("\n"));
+    let mut lines = vec![cases];
+
+    if res.sets.len() == 1 {
+        for root in &res.sets[0].values {
+            let fmt = if use_exact {
+                root.format_exact(rounding, ".")
+            } else {
+                root.format_decimal(rounding, ".")
+            };
+            lines.push(format!(
+                "{} = {}",
+                format_root_label_typst(&root.label),
+                fmt.typst_text()
+            ));
+        }
+    } else if res.sets.len() > 1 {
+        for (idx, set) in res.sets.iter().enumerate() {
+            let parts: Vec<String> = set
+                .values
+                .iter()
+                .map(|root| {
+                    let fmt = if use_exact {
+                        root.format_exact(rounding, ".")
+                    } else {
+                        root.format_decimal(rounding, ".")
+                    };
+                    format!(
+                        "{} = {}",
+                        format_root_label_typst(&root.label),
+                        fmt.typst_text()
+                    )
+                })
+                .collect();
+            lines.push(format!(
+                "\"Solución {}: \" {}",
+                idx + 1,
+                parts.join(", quad ")
+            ));
+        }
+    } else {
+        let fallback = if res.status == "infinite" {
+            "Infinitas soluciones"
+        } else {
+            "Sin solución"
+        };
+        let msg = if res.message.is_empty() {
+            fallback
+        } else {
+            res.message.as_str()
+        };
+        lines.push(format!("\"{}\"", escape_typst_string(msg)));
+    }
+
+    lines.join(" \\\n")
 }
 
 pub fn write_output_nodes_slot(w: &mut JsonWriter, nodes: &[OutputNode]) {

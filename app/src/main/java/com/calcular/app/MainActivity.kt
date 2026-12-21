@@ -421,6 +421,10 @@ class MainActivity : Activity() {
                 applyState(engine.selectHistory(idx, enterEdit = false))
             }
             onCopyText = { text -> copyToClipboard(text) }
+            onLongPressCopy = { plain, latex, typst ->
+                dismissPasteBubble()
+                copyFormatOverlay.show(plain, latex, typst)
+            }
             onClearHistory = {
                 applyState(engine.clearHistory())
                 showToast("Historial borrado")
@@ -596,7 +600,7 @@ class MainActivity : Activity() {
         ),
         TutorialOverlayView.StepTarget(
             title = "Pegar y copiar en LaTeX y Typst",
-            body = "Pulsa el icono de pegar (o mantén pulsada la pantalla) para pegar números, ecuaciones o sistemas en Texto, LaTeX o Typst. Mantén pulsado un resultado para copiarlo en esos formatos.",
+            body = "Pulsa el icono de pegar (o mantén pulsada la pantalla) para pegar números, ecuaciones o sistemas en Texto, LaTeX o Typst. Mantén pulsado un resultado o «Copiar» en el historial para copiar la fórmula completa y el resultado en LaTeX o Typst.",
             cornerRadiusDp = 12f,
             padDp = 6f,
             rectProvider = { TutorialOverlayView.rectOf(pasteBtn, tutorialOverlay) }
@@ -993,7 +997,8 @@ class MainActivity : Activity() {
         if (text.isEmpty()) return
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText("CalculaR", text))
-        val preview = if (text.length > 26) text.take(26) + "…" else text
+        val singleLine = text.replace(Regex("\\s+"), " ").trim()
+        val preview = if (singleLine.length > 26) singleLine.take(26) + "…" else singleLine
         val msg = if (labelPrefix != null) "Copiado ($labelPrefix): $preview" else "Copiado: $preview"
         showToast(msg)
     }

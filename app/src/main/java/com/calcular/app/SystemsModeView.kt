@@ -348,7 +348,7 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
                     val values = res.sets[0].values
                     for (j in values.indices) {
                         resultBody.addView(
-                            createSolutionValueRow(values[j], showExact),
+                            createSolutionValueRow(values[j], showExact, res.copyLatex, res.copyTypst),
                             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                                 if (j < values.lastIndex) bottomMargin = dpInt(4f)
                             }
@@ -373,7 +373,7 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
                         })
                         for (vIdx in set.values.indices) {
                             groupCard.addView(
-                                createSolutionValueRow(set.values[vIdx], showExact, nested = true),
+                                createSolutionValueRow(set.values[vIdx], showExact, res.copyLatex, res.copyTypst, nested = true),
                                 LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                                     if (vIdx < set.values.lastIndex) bottomMargin = dpInt(3f)
                                 }
@@ -393,13 +393,17 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
             "inconsistent" -> {
                 val msg = res.message.ifEmpty { "Sin solución" }
                 setBadge(msg, Theme.ERROR_TEXT, Theme.ERROR_BG, Theme.ERROR_BORDER)
-                resultBody.addView(makeBanner(msg, Theme.ERROR_TEXT, Theme.ERROR_BG, Theme.ERROR_BORDER))
+                val banner = makeBanner(msg, Theme.ERROR_TEXT, Theme.ERROR_BG, Theme.ERROR_BORDER)
+                attachBannerLongPress(banner, msg, res.copyLatex, res.copyTypst)
+                resultBody.addView(banner)
             }
 
             "infinite" -> {
                 val msg = res.message.ifEmpty { "Infinitas soluciones (sistema indeterminado)" }
                 setBadge("Indeterminado", Theme.SHIFT_GOLD, Theme.SHIFT_BG, Theme.SHIFT_BORDER)
-                resultBody.addView(makeBanner(msg, Theme.SHIFT_GOLD, Theme.SHIFT_BG, Theme.SHIFT_BORDER))
+                val banner = makeBanner(msg, Theme.SHIFT_GOLD, Theme.SHIFT_BG, Theme.SHIFT_BORDER)
+                attachBannerLongPress(banner, msg, res.copyLatex, res.copyTypst)
+                resultBody.addView(banner)
             }
 
             else -> {
@@ -410,17 +414,34 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
         }
     }
 
+    private fun attachBannerLongPress(banner: View, plain: String, latex: String, typst: String) {
+        if (latex.isEmpty() && typst.isEmpty()) return
+        banner.isClickable = true
+        banner.isLongClickable = true
+        banner.setOnLongClickListener {
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            onLongPressCopy?.invoke(plain, latex, typst)
+            true
+        }
+    }
+
     private fun setBadge(text: String, fg: Int, bg: Int, border: Int) {
         resultBadge.text = text
         resultBadge.setTextColor(fg)
         resultBadge.background = Theme.roundedDrawable(bg, dp(7f), dpInt(1f), border)
     }
 
-    private fun createSolutionValueRow(sol: SolutionItem, showExact: Boolean, nested: Boolean = false): View {
+    private fun createSolutionValueRow(
+        sol: SolutionItem,
+        showExact: Boolean,
+        fullLatex: String,
+        fullTypst: String,
+        nested: Boolean = false
+    ): View {
         val slot = if (showExact && sol.exactSlot.nodes.isNotEmpty()) sol.exactSlot else sol.decimalSlot
         val plain = sol.plain(showExact)
-        val latex = sol.latex(showExact)
-        val typst = sol.typst(showExact)
+        val latex = fullLatex.ifEmpty { sol.latex(showExact) }
+        val typst = fullTypst.ifEmpty { sol.typst(showExact) }
 
         val row = LinearLayout(context).apply {
             orientation = HORIZONTAL

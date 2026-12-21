@@ -881,6 +881,7 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
 
     var onSelectHistory: ((index: Int) -> Unit)? = null
     var onCopyText: ((String) -> Unit)? = null
+    var onLongPressCopy: ((plain: String, latex: String, typst: String) -> Unit)? = null
     var onClearHistory: (() -> Unit)? = null
 
     private val listContainer: LinearLayout
@@ -1069,7 +1070,7 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
                 gravity = Gravity.CENTER_VERTICAL
             }
             if (item.outputCopyText.isNotEmpty()) {
-                bottomRow.addView(makeCopyChip(item.outputCopyText), LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomRow.addView(makeCopyChip(item), LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                     rightMargin = dpInt(10f)
                 })
             }
@@ -1081,7 +1082,7 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
                 gravity = Gravity.CENTER_VERTICAL
             }
             if (item.outputCopyText.isNotEmpty()) {
-                bottomRow.addView(makeCopyChip(item.outputCopyText), LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomRow.addView(makeCopyChip(item), LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                     rightMargin = dpInt(10f)
                 })
             }
@@ -1106,25 +1107,35 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
         return card
     }
 
-    private fun makeCopyChip(copyText: String): TextView = TextView(context).apply {
+    private fun makeCopyChip(item: HistoryItem): TextView = TextView(context).apply {
+        val plain = item.outputCopyText
+        val latex = item.outputCopyLatex.ifEmpty { plain }
+        val typst = item.outputCopyTypst.ifEmpty { plain }
         text = "Copiar"
         typeface = AppFonts.sansSemiBold
         setTextColor(Theme.ACCENT_PURPLE)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         setPadding(dpInt(10f), dpInt(5f), dpInt(10f), dpInt(5f))
         background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(8f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
+        isClickable = true
+        isLongClickable = true
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            onCopyText?.invoke(copyText)
+            onCopyText?.invoke(plain)
+        }
+        setOnLongClickListener {
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            onLongPressCopy?.invoke(plain, latex, typst)
+            true
         }
     }
 }
 
 /**
- * Spanish Settings bottom sheet (Ajustes) for CalculaR v3.1.0:
+ * Spanish Settings bottom sheet (Ajustes) for CalculaR v3.1.1:
  * Decimal separator, Prefer decimals toggle, Angle mode, Calculation mode,
  * clear Rounding modes (Automático / Científico / Fijo 0–9) with dynamic examples,
- * Tutorial replay row, and About CalculaR v3.1.0.
+ * Tutorial replay row, and About CalculaR v3.1.1.
  */
 class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
 
@@ -1274,7 +1285,7 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             bottomMargin = dpInt(10f)
         })
 
-        // 7. About CalculaR v3.1.0 card
+        // 7. About CalculaR v3.1.1 card
         body.addView(buildAboutCard(), LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             topMargin = dpInt(2f)
             bottomMargin = dpInt(6f)
@@ -1466,7 +1477,7 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
         }
 
         val title = TextView(context).apply {
-            text = "Acerca de CalculaR v3.1.0"
+            text = "Acerca de CalculaR v3.1.1"
             typeface = AppFonts.sansBold
             setTextColor(Theme.ACCENT_PURPLE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -1582,7 +1593,7 @@ class CopyFormatOverlayView(context: Context) : FrameLayout(context) {
             gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(context).apply {
-            text = "Copiar resultado como…"
+            text = "Copiar como…"
             typeface = AppFonts.sansBold
             setTextColor(Theme.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
@@ -1603,15 +1614,15 @@ class CopyFormatOverlayView(context: Context) : FrameLayout(context) {
         latexPreview = makePreviewView()
         typstPreview = makePreviewView()
 
-        card.addView(makeOptionRow("Texto normal", "Formato plano", plainPreview) {
+        card.addView(makeOptionRow("Texto normal", "Solo resultado (formato plano)", plainPreview) {
             onCopyFormat?.invoke("Texto", currentPlain)
             close()
         }, optionParams())
-        card.addView(makeOptionRow("LaTeX", "Para documentos .tex / Overleaf", latexPreview) {
+        card.addView(makeOptionRow("LaTeX", "Fórmula y resultado (.tex / Overleaf)", latexPreview) {
             onCopyFormat?.invoke("LaTeX", currentLatex)
             close()
         }, optionParams())
-        card.addView(makeOptionRow("Typst", "Para documentos .typ", typstPreview) {
+        card.addView(makeOptionRow("Typst", "Fórmula y resultado (.typ)", typstPreview) {
             onCopyFormat?.invoke("Typst", currentTypst)
             close()
         }, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
@@ -1664,7 +1675,7 @@ class CopyFormatOverlayView(context: Context) : FrameLayout(context) {
         typeface = AppFonts.monoMedium
         setTextColor(Theme.ACCENT_PURPLE)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-        maxLines = 2
+        maxLines = 6
         ellipsize = TextUtils.TruncateAt.END
     }
 

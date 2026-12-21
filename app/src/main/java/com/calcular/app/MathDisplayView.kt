@@ -924,6 +924,8 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
     private var lastSolutions: List<SolutionItem> = emptyList()
     private var lastNote: String = ""
     private var lastIsExact: Boolean = true
+    private var lastOutputLatex: String = ""
+    private var lastOutputTypst: String = ""
 
     init {
         orientation = VERTICAL
@@ -980,6 +982,8 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
         if (!state.hasEquationOutput) {
             lastSolutions = emptyList()
             lastNote = ""
+            lastOutputLatex = ""
+            lastOutputTypst = ""
             rowsContainer.removeAllViews()
             return
         }
@@ -987,13 +991,17 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
         val showExact = state.isFractionOutput
         val changed = state.solutions != lastSolutions ||
             state.solutionNote != lastNote ||
-            showExact != lastIsExact
+            showExact != lastIsExact ||
+            state.outputCopyLatex != lastOutputLatex ||
+            state.outputCopyTypst != lastOutputTypst
         if (!changed) return
 
         val solutionsChanged = state.solutions != lastSolutions || state.solutionNote != lastNote
         lastSolutions = state.solutions
         lastNote = state.solutionNote
         lastIsExact = showExact
+        lastOutputLatex = state.outputCopyLatex
+        lastOutputTypst = state.outputCopyTypst
 
         val hasComplex = state.solutions.any { it.isComplex } ||
             state.solutionNote.contains("complej", ignoreCase = true)
@@ -1055,13 +1063,26 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
                     strokeWidthPx = dpInt(1f),
                     strokeColor = if (isNoSolution) Theme.ERROR_BORDER else Theme.CARD_BORDER
                 )
+                if (state.outputCopyLatex.isNotEmpty() || state.outputCopyTypst.isNotEmpty()) {
+                    isClickable = true
+                    isLongClickable = true
+                    setOnLongClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        onLongPressCopy?.invoke(
+                            state.solutionNote,
+                            state.outputCopyLatex,
+                            state.outputCopyTypst
+                        )
+                        true
+                    }
+                }
             }
             rowsContainer.addView(statusCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         } else {
             for (idx in state.solutions.indices) {
                 val sol = state.solutions[idx]
                 rowsContainer.addView(
-                    createSolutionRow(idx, sol, showExact),
+                    createSolutionRow(idx, sol, showExact, state.outputCopyLatex, state.outputCopyTypst),
                     LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                         if (idx < state.solutions.lastIndex) bottomMargin = dpInt(5f)
                     }
@@ -1074,11 +1095,17 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
         }
     }
 
-    private fun createSolutionRow(index: Int, sol: SolutionItem, showExact: Boolean): View {
+    private fun createSolutionRow(
+        index: Int,
+        sol: SolutionItem,
+        showExact: Boolean,
+        fullLatex: String,
+        fullTypst: String
+    ): View {
         val slotToShow = if (showExact && sol.exactSlot.nodes.isNotEmpty()) sol.exactSlot else sol.decimalSlot
         val copyText = sol.plain(showExact)
-        val copyLatex = sol.latex(showExact)
-        val copyTypst = sol.typst(showExact)
+        val copyLatex = fullLatex.ifEmpty { sol.latex(showExact) }
+        val copyTypst = fullTypst.ifEmpty { sol.typst(showExact) }
 
         val row = LinearLayout(context).apply {
             orientation = HORIZONTAL

@@ -9,7 +9,10 @@ use std::f64::consts::PI;
 use crate::ast::{Node, Slot, VarKind};
 use crate::complex::{Complex, MathError};
 use crate::eval::{compile_nodes, eval_expr, eval_expr_vars, parse_text_expr, EvalEnv, Expr};
-use crate::format::{format_complex_inline, FormatMode, FormattedOutput, OutputNode, RoundingMode};
+use crate::format::{
+    format_complex_inline, format_system_copy_latex, format_system_copy_typst, FormatMode,
+    FormattedOutput, OutputNode, RoundingMode,
+};
 use crate::json::{JsonValue, JsonWriter};
 
 // ---------------------------------------------------------------------------
@@ -608,10 +611,12 @@ impl SolvedRoot {
     pub fn write_json(&self, w: &mut JsonWriter, rounding: RoundingMode, decimal_sep: &str) {
         let exact = self.format_exact(rounding, decimal_sep);
         let decimal = self.format_decimal(rounding, decimal_sep);
-        let exact_latex = exact.latex_text();
-        let exact_typst = exact.typst_text();
-        let dec_latex = decimal.latex_text();
-        let dec_typst = decimal.typst_text();
+        let exact_export = self.format_exact(rounding, ".");
+        let decimal_export = self.format_decimal(rounding, ".");
+        let exact_latex = exact_export.latex_text();
+        let exact_typst = exact_export.typst_text();
+        let dec_latex = decimal_export.latex_text();
+        let dec_typst = decimal_export.typst_text();
         w.obj(|w, first| {
             w.field_str("label", &self.label, first);
             w.push_key("exactSlot", first);
@@ -2939,11 +2944,22 @@ impl SystemSolveOutput {
         }
     }
 
-    pub fn write_json(&self, w: &mut JsonWriter, rounding: RoundingMode, decimal_sep: &str) {
+    pub fn write_json(
+        &self,
+        w: &mut JsonWriter,
+        equations: &[Slot],
+        use_exact: bool,
+        rounding: RoundingMode,
+        decimal_sep: &str,
+    ) {
+        let copy_latex = format_system_copy_latex(equations, self, use_exact, rounding);
+        let copy_typst = format_system_copy_typst(equations, self, use_exact, rounding);
         w.obj(|w, first| {
             w.field_str("status", &self.status, first);
             w.field_str("message", &self.message, first);
             w.field_bool("isNonlinear", self.is_nonlinear, first);
+            w.field_str("copyLatex", &copy_latex, first);
+            w.field_str("copyTypst", &copy_typst, first);
             w.push_key("sets", first);
             w.arr(|w| {
                 for (i, set) in self.sets.iter().enumerate() {
