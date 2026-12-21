@@ -10,7 +10,7 @@ CalculaR es una calculadora científica para Android que aprovecha los gestos y 
 
 ## Por qué CalculaR
 
-- **Escribe como en el papel.** Pantalla matemática 2D: fracciones, raíces, potencias, integrales, derivadas y sumatorios. Toca o arrastra el cursor directamente sobre la expresión.
+- **Escribe como en la calculadora.** Pantalla matemática 2D: fracciones, raíces, potencias, integrales, derivadas y sumatorios. Toca o arrastra el cursor directamente sobre la expresión.
 - **Gestos en lugar de menús.** Desliza hacia arriba sobre una tecla (o pulsación larga, o `SHIFT`) para acceder a su segunda función. Un tutorial interactivo te lo enseña la primera vez (repetible en **Ajustes → Tutorial interactivo de gestos**).
 - **Resuelve ecuaciones.** Pulsa `x` e `=`: soluciones exactas hasta grado 4 (con radicales y raíces complejas en modo COMP) y resolución numérica para el resto.
 - **Resuelve sistemas de ecuaciones.** De 2 a 4 ecuaciones, en cualquier orden, sin abrir el teclado del móvil: lineales (exactos o numéricos) y no lineales de 2 variables.
