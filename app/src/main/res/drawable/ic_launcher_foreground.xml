@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Italic x ascending diagonal (luminous lavender-purple accent stroke) -->
+    <path android:pathData="M28.11,64.66 Q29.16,63.89 29.68,63.48 Q30.19,63.07 30.69,62.63 Q31.19,62.19 31.67,61.72 Q32.16,61.25 32.63,60.75 Q33.10,60.26 33.57,59.74 Q34.03,59.21 34.48,58.67 Q34.94,58.13 35.38,57.57 Q35.83,57.01 36.26,56.44 Q36.70,55.87 37.13,55.29 Q37.56,54.70 37.99,54.11 Q38.41,53.52 38.83,52.93 Q39.25,52.34 39.69,51.73 Q40.13,51.12 40.58,50.50 Q41.03,49.89 41.50,49.28 Q41.97,48.66 42.46,48.05 Q42.95,47.44 43.46,46.84 Q43.97,46.24 44.50,45.65 Q45.03,45.06 45.58,44.49 Q46.14,43.92 46.72,43.37 Q47.30,42.82 47.90,42.30 Q48.51,41.77 49.15,41.28 Q49.78,40.79 50.45,40.33 Q51.11,39.87 51.81,39.46 L52.51,39.06 A2.50,2.50 0 0 1 55.09,43.34 Q54.04,44.11 53.52,44.52 Q53.01,44.93 52.51,45.37 Q52.01,45.81 51.53,46.28 Q51.04,46.75 50.57,47.25 Q50.10,47.74 49.63,48.26 Q49.17,48.79 48.72,49.33 Q48.26,49.87 47.82,50.43 Q47.37,50.99 46.94,51.56 Q46.50,52.13 46.07,52.71 Q45.64,53.30 45.21,53.89 Q44.79,54.48 44.37,55.07 Q43.95,55.66 43.51,56.27 Q43.07,56.88 42.62,57.50 Q42.17,58.11 41.70,58.72 Q41.23,59.34 40.74,59.95 Q40.25,60.56 39.74,61.16 Q39.23,61.76 38.70,62.35 Q38.17,62.94 37.62,63.51 Q37.06,64.08 36.48,64.63 Q35.90,65.18 35.30,65.70 Q34.69,66.23 34.05,66.72 Q33.42,67.21 32.75,67.67 Q32.09,68.13 31.39,68.54 L30.69,68.94 A2.50,2.50 0 0 1 28.11,64.66 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="29.4"
+                android:startY="66.8"
+                android:endX="53.8"
+                android:endY="41.2"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF9E72FF" />
+                <item android:offset="0.48" android:color="#FFCEB0FF" />
+                <item android:offset="1.0" android:color="#FFF2E8FF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle sculpted depth shadow at the ribbon crossing -->
+    <path android:pathData="M35.26,57.89 Q35.77,57.19 36.07,56.77 Q36.36,56.36 36.69,55.90 Q37.02,55.44 37.38,54.94 Q37.73,54.44 38.10,53.92 Q38.48,53.39 38.85,52.86 Q39.23,52.32 39.61,51.79 Q39.99,51.25 40.37,50.73 Q40.74,50.20 41.10,49.70 Q41.45,49.20 41.79,48.73 Q42.12,48.26 42.43,47.84 Q42.73,47.42 42.99,47.05 L43.26,46.69 A2.90,2.90 0 0 1 47.94,50.11 Q47.43,50.81 47.13,51.23 Q46.84,51.64 46.51,52.10 Q46.18,52.56 45.82,53.06 Q45.47,53.56 45.10,54.08 Q44.72,54.61 44.35,55.14 Q43.97,55.68 43.59,56.21 Q43.21,56.75 42.83,57.27 Q42.46,57.80 42.10,58.30 Q41.75,58.80 41.41,59.27 Q41.08,59.74 40.77,60.16 Q40.47,60.58 40.21,60.95 L39.94,61.31 A2.90,2.90 0 0 1 35.26,57.89 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="37.6"
+                android:startY="59.6"
+                android:endX="45.6"
+                android:endY="48.4"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#000A0714" />
+                <item android:offset="0.3" android:color="#850A0714" />
+                <item android:offset="0.5" android:color="#AD0A0714" />
+                <item android:offset="0.7" android:color="#850A0714" />
+                <item android:offset="1.0" android:color="#000A0714" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Italic x descending calligraphic S-stroke (crisp porcelain white to soft lavender) -->
+    <path android:pathData="M28.06,38.92 Q29.69,38.26 30.55,38.10 Q31.42,37.94 32.32,37.99 Q33.21,38.04 34.08,38.29 Q34.94,38.55 35.74,38.99 Q36.54,39.43 37.25,40.02 Q37.97,40.60 38.62,41.32 Q39.27,42.03 39.88,42.87 Q40.48,43.71 41.04,44.67 Q41.60,45.63 42.14,46.72 Q42.67,47.80 43.19,49.02 Q43.70,50.25 44.19,51.60 Q44.68,52.96 45.12,54.21 Q45.56,55.45 45.99,56.53 Q46.41,57.61 46.83,58.54 Q47.25,59.47 47.66,60.23 Q48.06,61.00 48.45,61.60 Q48.83,62.21 49.19,62.66 Q49.55,63.10 49.86,63.40 Q50.17,63.70 50.43,63.88 Q50.69,64.06 50.91,64.16 Q51.13,64.25 51.35,64.29 Q51.57,64.33 51.84,64.32 Q52.12,64.30 52.49,64.21 L52.86,64.12 A2.73,2.73 0 0 1 55.14,69.08 Q53.51,69.74 52.65,69.90 Q51.78,70.06 50.88,70.01 Q49.99,69.96 49.12,69.71 Q48.26,69.45 47.46,69.01 Q46.66,68.57 45.95,67.98 Q45.23,67.40 44.58,66.68 Q43.93,65.97 43.32,65.13 Q42.72,64.29 42.16,63.33 Q41.60,62.37 41.06,61.28 Q40.53,60.20 40.01,58.98 Q39.50,57.75 39.01,56.40 Q38.52,55.04 38.08,53.79 Q37.64,52.55 37.21,51.47 Q36.79,50.39 36.37,49.46 Q35.95,48.53 35.54,47.77 Q35.14,47.00 34.75,46.40 Q34.37,45.79 34.01,45.34 Q33.65,44.90 33.34,44.60 Q33.03,44.30 32.77,44.12 Q32.51,43.94 32.29,43.84 Q32.07,43.75 31.85,43.71 Q31.63,43.67 31.36,43.68 Q31.08,43.70 30.71,43.79 L30.34,43.88 A2.73,2.73 0 0 1 28.06,38.92 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="29.2"
+                android:startY="39.5"
+                android:endX="54.0"
+                android:endY="68.0"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFFFFFFF" />
+                <item android:offset="0.62" android:color="#FFF7F0FF" />
+                <item android:offset="1.0" android:color="#FFE5D4FF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Equals sign top bar (luminous violet gradient) -->
+    <path android:pathData="M63.30,44.90 L78.10,44.90 A2.90,2.90 0 0 1 78.10,50.70 L63.30,50.70 A2.90,2.90 0 0 1 63.30,44.90 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="60.4"
+                android:startY="44.9"
+                android:endX="81.0"
+                android:endY="63.1"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFCCA8FF" />
+                <item android:offset="0.46" android:color="#FF9D6CFF" />
+                <item android:offset="1.0" android:color="#FF7C3AED" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Equals sign bottom bar (luminous violet gradient) -->
+    <path android:pathData="M63.30,57.30 L78.10,57.30 A2.90,2.90 0 0 1 78.10,63.10 L63.30,63.10 A2.90,2.90 0 0 1 63.30,57.30 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="60.4"
+                android:startY="44.9"
+                android:endX="81.0"
+                android:endY="63.1"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFCCA8FF" />
+                <item android:offset="0.46" android:color="#FF9D6CFF" />
+                <item android:offset="1.0" android:color="#FF7C3AED" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

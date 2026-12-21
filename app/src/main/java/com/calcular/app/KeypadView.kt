@@ -1,0 +1,1380 @@
+package com.calcular.app
+
+import android.animation.ValueAnimator
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Shader
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * CalculaR v3.1 Touch-First, Ultra-Clean Scientific Keypad:
+ * - Slim Touch Utility Strip (normal: Sistemas | Variables | Constantes | hyp | ENG | [i])
+ *   switching seamlessly to System Utility Strip (Salir | x | y | z | w | + Ec.)
+ * - Spacious 3×5 Scientific Pad (dedicated pure `x` key, dedicated `=` eq. key)
+ * - Extra-Tall 4×5 Numeric & Operator Pad with dynamic `=` / `Resolver` hero button
+ * - SHIFT morphing, direct long-press (~380ms), AND swipe-up gesture on every secondary key (plus ENG)
+ */
+class KeypadView(context: Context) : LinearLayout(context) {
+
+    var onKeyPress: ((String) -> Unit)? = null
+    var onOpenSystems: (() -> Unit)? = null
+    var onExitSystems: (() -> Unit)? = null
+    var onAddSystemEq: (() -> Unit)? = null
+    var onOpenVariables: (() -> Unit)? = null
+    var onOpenConstants: (() -> Unit)? = null
+    var onToggleHyp: (() -> Unit)? = null
+    var onToggleEng: ((dir: Int) -> Unit)? = null
+    var onSecondaryGestureTriggered: ((String) -> Unit)? = null
+
+    private val allKeys = ArrayList<CalcKeyView>(36)
+    private val keyMap = HashMap<String, CalcKeyView>(36)
+    private lateinit var commaKey: CalcKeyView
+    private lateinit var equalsKey: CalcKeyView
+
+    private lateinit var normalStrip: LinearLayout
+    private lateinit var systemStrip: LinearLayout
+    private lateinit var systemsPill: UtilityPillView
+    private lateinit var addEqPill: UtilityPillView
+    private lateinit var hypPill: UtilityPillView
+    private lateinit var engPill: UtilityPillView
+    private lateinit var imagPill: UtilityPillView
+
+    private var currentIndicators = Indicators()
+
+    private val density = context.resources.displayMetrics.density
+    private fun dpInt(v: Float): Int = (v * density).toInt()
+
+    init {
+        orientation = VERTICAL
+        clipChildren = false
+        clipToPadding = false
+        val padH = dpInt(10f)
+        val padTop = dpInt(4f)
+        val padBot = dpInt(6f)
+        setPadding(padH, padTop, padH, padBot)
+
+        buildUtilityStrip()
+        addSpacer(dpInt(7f))
+        buildScientificPad()
+        addSpacer(dpInt(8f))
+        buildNumericPad()
+    }
+
+    fun getKeyView(code: String): View? = keyMap[code]
+
+    fun getSystemsPillView(): View = systemsPill
+
+    fun updateState(state: EngineState) {
+        val ind = state.indicators
+        currentIndicators = ind
+        commaKey.dynamicPrimaryOverride = ind.decimalSeparator
+        equalsKey.isEquationMode = state.isEquationMode
+
+        val inSys = state.system.active
+        normalStrip.visibility = if (inSys) GONE else VISIBLE
+        systemStrip.visibility = if (inSys) VISIBLE else GONE
+        if (inSys) {
+            val canAdd = state.system.equations.size < 4
+            addEqPill.isEnabled = canAdd
+            addEqPill.alpha = if (canAdd) 1f else 0.42f
+        }
+
+        engPill.isShiftMorphed = ind.shift
+        imagPill.visibility = if (ind.cmplx) VISIBLE else GONE
+
+        for (k in allKeys) {
+            k.updateIndicators(ind)
+        }
+    }
+
+    fun setHypOpen(open: Boolean) {
+        hypPill.isToggledActive = open
+    }
+
+    private fun addSpacer(heightPx: Int) {
+        addView(View(context), LayoutParams(LayoutParams.MATCH_PARENT, heightPx))
+    }
+
+    private fun buildUtilityStrip() {
+        val host = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+
+        // 1. Normal Utility Strip
+        normalStrip = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
+        val gap = dpInt(5f)
+
+        systemsPill = UtilityPillView(
+            context = context,
+            primaryLabel = "Sistemas",
+            onTap = { onOpenSystems?.invoke() }
+        )
+        val variablesPill = UtilityPillView(
+            context = context,
+            primaryLabel = "Variables",
+            onTap = { onOpenVariables?.invoke() }
+        )
+        val constantsPill = UtilityPillView(
+            context = context,
+            primaryLabel = "Constantes",
+            onTap = { onOpenConstants?.invoke() }
+        )
+        hypPill = UtilityPillView(
+            context = context,
+            primaryLabel = "hyp",
+            onTap = { onToggleHyp?.invoke() }
+        )
+        engPill = UtilityPillView(
+            context = context,
+            primaryLabel = "ENG",
+            shiftLabel = "←",
+            onTap = {
+                val dir = if (currentIndicators.shift) -1 else 1
+                onToggleEng?.invoke(dir)
+            },
+            onLongPress = {
+                onToggleEng?.invoke(-1)
+            }
+        )
+        imagPill = UtilityPillView(
+            context = context,
+            primaryLabel = "i",
+            isComplexAccent = true,
+            onTap = { onKeyPress?.invoke("key_i") }
+        ).apply {
+            visibility = GONE
+        }
+
+        normalStrip.addView(systemsPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.18f).apply { rightMargin = gap })
+        normalStrip.addView(variablesPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.18f).apply { rightMargin = gap })
+        normalStrip.addView(constantsPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.32f).apply { rightMargin = gap })
+        normalStrip.addView(hypPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.80f).apply { rightMargin = gap })
+        normalStrip.addView(engPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.88f))
+        normalStrip.addView(imagPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.66f).apply { leftMargin = gap })
+
+        // 2. System Mode Utility Strip: Salir | x | y | z | w | + Ec.
+        systemStrip = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            visibility = GONE
+        }
+        val exitPill = UtilityPillView(
+            context = context,
+            primaryLabel = "Salir",
+            onTap = { onExitSystems?.invoke() }
+        )
+        val xPill = UtilityPillView(
+            context = context,
+            primaryLabel = "x",
+            isPurpleVarAccent = true,
+            onTap = { onKeyPress?.invoke("key_uservar_X") }
+        )
+        val yPill = UtilityPillView(
+            context = context,
+            primaryLabel = "y",
+            isPurpleVarAccent = true,
+            onTap = { onKeyPress?.invoke("key_uservar_Y") }
+        )
+        val zPill = UtilityPillView(
+            context = context,
+            primaryLabel = "z",
+            isPurpleVarAccent = true,
+            onTap = { onKeyPress?.invoke("key_uservar_Z") }
+        )
+        val wPill = UtilityPillView(
+            context = context,
+            primaryLabel = "w",
+            isPurpleVarAccent = true,
+            onTap = { onKeyPress?.invoke("key_uservar_W") }
+        )
+        addEqPill = UtilityPillView(
+            context = context,
+            primaryLabel = "+ Ec.",
+            isPurpleVarAccent = true,
+            onTap = { onAddSystemEq?.invoke() }
+        )
+
+        systemStrip.addView(exitPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.05f).apply { rightMargin = gap })
+        systemStrip.addView(xPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.85f).apply { rightMargin = gap })
+        systemStrip.addView(yPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.85f).apply { rightMargin = gap })
+        systemStrip.addView(zPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.85f).apply { rightMargin = gap })
+        systemStrip.addView(wPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.85f).apply { rightMargin = gap })
+        systemStrip.addView(addEqPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.05f))
+
+        host.addView(normalStrip, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        host.addView(systemStrip, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
+        addView(host, LayoutParams(LayoutParams.MATCH_PARENT, 0, 0.68f))
+    }
+
+    private fun buildScientificPad() {
+        val rows = listOf(
+            listOf(
+                KeySpec("key_shift", KeyStyle.SHIFT, "SHIFT"),
+                KeySpec("key_uservar_X", KeyStyle.VAR_X, "x"),
+                KeySpec("key_eq_sign", KeyStyle.EQ_SIGN, "=", subtitle = "ec."),
+                KeySpec(
+                    code = "key_sqrt",
+                    style = KeyStyle.SCI,
+                    primaryLabel = "√□",
+                    primaryGlyph = CustomGlyph.SQRT_BOX,
+                    shiftCode = "key_sqrt3",
+                    shiftLabel = "³√□",
+                    shiftGlyph = CustomGlyph.CBRT_BOX
+                ),
+                KeySpec(
+                    code = "key_pow2",
+                    style = KeyStyle.SCI,
+                    primaryLabel = "x²",
+                    shiftCode = "key_pow3",
+                    shiftLabel = "x³"
+                )
+            ),
+            listOf(
+                KeySpec(
+                    code = "key_pown",
+                    style = KeyStyle.SCI,
+                    primaryLabel = "x^□",
+                    primaryGlyph = CustomGlyph.POW_BOX,
+                    shiftCode = "key_sqrtn",
+                    shiftLabel = "ⁿ√□",
+                    shiftGlyph = CustomGlyph.NTHROOT_BOX
+                ),
+                KeySpec(
+                    code = "key_pow_minus1",
+                    style = KeyStyle.SCI,
+                    primaryLabel = "x⁻¹",
+                    shiftCode = "key_faculty",
+                    shiftLabel = "x!"
+                ),
+                KeySpec(
+                    code = "key_integ",
+                    style = KeyStyle.SCI,
+                    primaryLabel = "∫□",
+                    primaryGlyph = CustomGlyph.INTEGRAL_BOX,
+                    shiftCode = "key_deriv",
+                    shiftLabel = "d/dx"
+                ),
+                KeySpec(
+                    code = "key_ln",
+                    style = KeyStyle.SCI,
+                    primaryLabel = "ln",
+                    shiftCode = "key_epow",
+                    shiftLabel = "e^□",
+                    shiftGlyph = CustomGlyph.EXP_BOX
+                ),
+                KeySpec(
+                    code = "key_log",
+                    style = KeyStyle.SCI,
+                    primaryLabel = "log",
+                    shiftCode = "key_logn",
+                    shiftLabel = "log□",
+                    shiftGlyph = CustomGlyph.LOG_BASE_BOX
+                )
+            ),
+            listOf(
+                KeySpec(
+                    code = "key_sin",
+                    style = KeyStyle.SCI,
+                    primaryLabel = "sin",
+                    shiftCode = "key_sin_minus1",
+                    shiftLabel = "sin⁻¹"
+                ),
+                KeySpec(
+                    code = "key_cos",
+                    style = KeyStyle.SCI,
+                    primaryLabel = "cos",
+                    shiftCode = "key_cos_minus1",
+                    shiftLabel = "cos⁻¹"
+                ),
+                KeySpec(
+                    code = "key_tan",
+                    style = KeyStyle.SCI,
+                    primaryLabel = "tan",
+                    shiftCode = "key_tan_minus1",
+                    shiftLabel = "tan⁻¹"
+                ),
+                KeySpec(
+                    code = "key_lparen",
+                    style = KeyStyle.SCI,
+                    primaryLabel = "(",
+                    shiftCode = "key_perc",
+                    shiftLabel = "%"
+                ),
+                KeySpec(
+                    code = "key_rparen",
+                    style = KeyStyle.SCI,
+                    primaryLabel = ")",
+                    shiftCode = "key_deg",
+                    shiftLabel = "° ′ ″"
+                )
+            )
+        )
+
+        val container = LinearLayout(context).apply {
+            orientation = VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
+        val gap = dpInt(6f)
+        for (r in rows.indices) {
+            val rowLayout = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                clipChildren = false
+            }
+            val row = rows[r]
+            for (c in row.indices) {
+                rowLayout.addView(
+                    makeKey(row[c]),
+                    weightedKeyParams(marginEnd = if (c < row.lastIndex) gap else 0)
+                )
+            }
+            val lp = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                if (r < rows.lastIndex) bottomMargin = gap
+            }
+            container.addView(rowLayout, lp)
+        }
+        addView(container, LayoutParams(LayoutParams.MATCH_PARENT, 0, 3.60f))
+    }
+
+    private fun buildNumericPad() {
+        val rows = listOf(
+            listOf(
+                KeySpec("key_7", KeyStyle.NUM, "7"),
+                KeySpec("key_8", KeyStyle.NUM, "8"),
+                KeySpec("key_9", KeyStyle.NUM, "9"),
+                KeySpec("key_del", KeyStyle.ACTION, "DEL", repeatable = true),
+                KeySpec("key_ac", KeyStyle.ACTION, "AC")
+            ),
+            listOf(
+                KeySpec("key_4", KeyStyle.NUM, "4"),
+                KeySpec("key_5", KeyStyle.NUM, "5"),
+                KeySpec("key_6", KeyStyle.NUM, "6"),
+                KeySpec("key_x", KeyStyle.OP, "×"),
+                KeySpec(
+                    code = "key_frac",
+                    style = KeyStyle.OP,
+                    primaryLabel = "□/□",
+                    primaryGlyph = CustomGlyph.FRAC_BOX,
+                    shiftCode = "key_div",
+                    shiftLabel = "÷"
+                )
+            ),
+            listOf(
+                KeySpec("key_1", KeyStyle.NUM, "1"),
+                KeySpec("key_2", KeyStyle.NUM, "2"),
+                KeySpec("key_3", KeyStyle.NUM, "3"),
+                KeySpec("key_plus", KeyStyle.OP, "+"),
+                KeySpec("key_minus", KeyStyle.OP, "−")
+            ),
+            listOf(
+                KeySpec("key_0", KeyStyle.NUM, "0"),
+                KeySpec("key_comma", KeyStyle.NUM, "."),
+                KeySpec(
+                    code = "key_pow10",
+                    style = KeyStyle.NUM_SCI,
+                    primaryLabel = "×10ˣ",
+                    primaryGlyph = CustomGlyph.POW10_X,
+                    shiftCode = "key_pi",
+                    shiftLabel = "π"
+                ),
+                KeySpec(
+                    code = "key_Ans",
+                    style = KeyStyle.NUM_ANS,
+                    primaryLabel = "Ans",
+                    shiftCode = "key_e",
+                    shiftLabel = "e"
+                ),
+                KeySpec("key_equals", KeyStyle.EQUALS, "=")
+            )
+        )
+
+        val container = LinearLayout(context).apply {
+            orientation = VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
+        val gap = dpInt(6.5f)
+        for (r in rows.indices) {
+            val rowLayout = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                clipChildren = false
+            }
+            val row = rows[r]
+            for (c in row.indices) {
+                val view = makeKey(row[c])
+                when (row[c].code) {
+                    "key_comma" -> commaKey = view
+                    "key_equals" -> equalsKey = view
+                }
+                rowLayout.addView(
+                    view,
+                    weightedKeyParams(marginEnd = if (c < row.lastIndex) gap else 0)
+                )
+            }
+            val lp = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                if (r < rows.lastIndex) bottomMargin = gap
+            }
+            container.addView(rowLayout, lp)
+        }
+        addView(container, LayoutParams(LayoutParams.MATCH_PARENT, 0, 4.92f))
+    }
+
+    private fun makeKey(spec: KeySpec): CalcKeyView {
+        val key = CalcKeyView(
+            context = context,
+            spec = spec,
+            onTrigger = { code -> onKeyPress?.invoke(code) },
+            onSecondaryTriggered = { secCode -> onSecondaryGestureTriggered?.invoke(secCode) }
+        )
+        allKeys.add(key)
+        keyMap[spec.code] = key
+        return key
+    }
+
+    private fun weightedKeyParams(marginStart: Int = 0, marginEnd: Int = 0): LayoutParams {
+        return LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
+            leftMargin = marginStart
+            rightMargin = marginEnd
+        }
+    }
+}
+
+enum class KeyStyle {
+    SHIFT, VAR_X, EQ_SIGN, SCI, NUM, NUM_SCI, NUM_ANS, OP, ACTION, EQUALS
+}
+
+enum class CustomGlyph {
+    NONE, FRAC_BOX, SQRT_BOX, CBRT_BOX, NTHROOT_BOX, POW_BOX, EXP_BOX, LOG_BASE_BOX, POW10_X, INTEGRAL_BOX
+}
+
+data class KeySpec(
+    val code: String,
+    val style: KeyStyle,
+    val primaryLabel: String,
+    val primaryGlyph: CustomGlyph = CustomGlyph.NONE,
+    val subtitle: String? = null,
+    val shiftCode: String? = null,
+    val shiftLabel: String? = null,
+    val shiftGlyph: CustomGlyph = CustomGlyph.NONE,
+    val repeatable: Boolean = false
+)
+
+/**
+ * Slim Canvas-drawn pill button for the Touch Utility Strip above the scientific keypad.
+ * Supports auto-scaling labels, 120 Hz scale feedback, SHIFT morph, active highlight,
+ * direct long-press (~380ms), and swipe-up secondary gesture with gold preview (for ENG <-).
+ */
+private class UtilityPillView(
+    context: Context,
+    private val primaryLabel: String,
+    private val shiftLabel: String? = null,
+    private val isComplexAccent: Boolean = false,
+    private val isPurpleVarAccent: Boolean = false,
+    private val onTap: () -> Unit,
+    private val onLongPress: (() -> Unit)? = null
+) : View(context) {
+
+    var isToggledActive: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
+    var isShiftMorphed: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
+    private var isKeyPressed = false
+    private var hasLongPressed = false
+    private var isSwipedUp = false
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var flashAlpha = 0f
+    private var flashAnimator: ValueAnimator? = null
+
+    private val density = context.resources.displayMetrics.density
+    private fun dp(v: Float): Float = v * density
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1f)
+    }
+    private val pressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Theme.KEY_PRESS_OVERLAY
+    }
+    private val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Theme.SHIFT_FLASH_OVERLAY
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+    }
+    private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.RIGHT
+        typeface = AppFonts.sansBold
+        color = Theme.SHIFT_GOLD
+    }
+    private val rectF = RectF()
+
+    private val longPressRunnable = Runnable {
+        if (isKeyPressed && !isSwipedUp && onLongPress != null) {
+            hasLongPressed = true
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            triggerGoldFlash()
+            onLongPress.invoke()
+        }
+    }
+
+    init {
+        isClickable = true
+        isFocusable = true
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(longPressRunnable)
+        flashAnimator?.cancel()
+        super.onDetachedFromWindow()
+    }
+
+    private fun triggerGoldFlash() {
+        flashAnimator?.cancel()
+        flashAlpha = 1f
+        flashAnimator = ValueAnimator.ofFloat(1f, 0f).apply {
+            duration = 240L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener {
+                flashAlpha = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val slop = dp(12f)
+        val canSwipeUp = onLongPress != null && shiftLabel != null && !isShiftMorphed && !hasLongPressed
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                isKeyPressed = true
+                hasLongPressed = false
+                isSwipedUp = false
+                downRawX = event.rawX
+                downRawY = event.rawY
+                animate().scaleX(0.95f).scaleY(0.95f).translationY(0f).setDuration(55L).start()
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                invalidate()
+                if (onLongPress != null) {
+                    postDelayed(longPressRunnable, 380L)
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (!isKeyPressed) return true
+                val dyUp = downRawY - event.rawY
+                val dxAbs = abs(event.rawX - downRawX)
+
+                if (canSwipeUp) {
+                    if (!isSwipedUp && dyUp >= dp(18f) && dyUp > 0.75f * dxAbs) {
+                        isSwipedUp = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        removeCallbacks(longPressRunnable)
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        animate().scaleX(0.97f).scaleY(0.97f).translationY(-dp(3f)).setDuration(75L).start()
+                        invalidate()
+                    } else if (isSwipedUp && dyUp < dp(10f)) {
+                        isSwipedUp = false
+                        animate().scaleX(0.95f).scaleY(0.95f).translationY(0f).setDuration(75L).start()
+                        invalidate()
+                    }
+                }
+
+                val inside = if (isSwipedUp) {
+                    dxAbs <= max(width.toFloat(), dp(64f)) && event.y <= height + dp(24f)
+                } else {
+                    val topSlop = if (canSwipeUp && dyUp > dp(4f)) dp(56f) else slop
+                    event.x >= -slop && event.x <= width + slop &&
+                        event.y >= -topSlop && event.y <= height + slop
+                }
+                if (!inside) {
+                    cancelPress()
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_UP -> {
+                removeCallbacks(longPressRunnable)
+                val fireSwipeSecondary = isKeyPressed && isSwipedUp && !hasLongPressed
+                val shouldTap = isKeyPressed && !hasLongPressed && !isSwipedUp
+                cancelPress()
+                if (fireSwipeSecondary) {
+                    triggerGoldFlash()
+                    onLongPress?.invoke()
+                } else if (shouldTap) {
+                    onTap()
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                cancelPress()
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    private fun cancelPress() {
+        removeCallbacks(longPressRunnable)
+        if (isKeyPressed || isSwipedUp) {
+            isKeyPressed = false
+            isSwipedUp = false
+            animate().scaleX(1f).scaleY(1f).translationY(0f).setDuration(105L).start()
+            invalidate()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val inset = dp(0.6f)
+        rectF.set(inset, inset, w - inset, h - inset)
+        val radius = h * 0.48f
+
+        val morphGold = (isShiftMorphed || isSwipedUp) && shiftLabel != null
+        val (fill, rim, fg) = when {
+            isComplexAccent -> Triple(Theme.CMPLX_BG, Theme.CMPLX_BORDER, Theme.CMPLX_CYAN)
+            isPurpleVarAccent -> Triple(Theme.X_KEY_BG, Theme.X_KEY_RIM, Theme.X_KEY_TEXT)
+            morphGold -> Triple(Theme.SHIFT_BG, Theme.SHIFT_GOLD, Theme.SHIFT_GOLD)
+            isToggledActive -> Triple(Theme.UTIL_PILL_ACTIVE_BG, Theme.UTIL_PILL_ACTIVE_RIM, Theme.ACCENT_PURPLE)
+            else -> Triple(Theme.UTIL_PILL_BG, Theme.UTIL_PILL_RIM, Theme.UTIL_PILL_TEXT)
+        }
+
+        bgPaint.color = fill
+        canvas.drawRoundRect(rectF, radius, radius, bgPaint)
+
+        if (isSwipedUp) {
+            flashPaint.alpha = 52
+            canvas.drawRoundRect(rectF, radius, radius, flashPaint)
+        } else if (flashAlpha > 0.01f) {
+            flashPaint.alpha = (flashAlpha * 110f).toInt()
+            canvas.drawRoundRect(rectF, radius, radius, flashPaint)
+        }
+
+        rimPaint.color = if (isSwipedUp || flashAlpha > 0.1f) Theme.SHIFT_GOLD else rim
+        rimPaint.strokeWidth = when {
+            isSwipedUp -> dp(1.4f)
+            morphGold || isToggledActive || isComplexAccent || isPurpleVarAccent || flashAlpha > 0.1f -> dp(1.15f)
+            else -> dp(0.85f)
+        }
+        canvas.drawRoundRect(rectF, radius, radius, rimPaint)
+
+        if (isKeyPressed && !isSwipedUp) {
+            canvas.drawRoundRect(rectF, radius, radius, pressPaint)
+        }
+
+        val label = if (morphGold) "$shiftLabel $primaryLabel" else primaryLabel
+        val baseSize = when {
+            isComplexAccent -> min(dp(15f), h * 0.50f)
+            isPurpleVarAccent && label.length == 1 -> min(dp(14.5f), h * 0.48f)
+            else -> min(dp(11.8f), h * 0.37f)
+        }
+        textPaint.textSize = baseSize
+        textPaint.typeface = if (isComplexAccent || (isPurpleVarAccent && label.length == 1)) AppFonts.monoItalic else AppFonts.sansSemiBold
+        textPaint.color = fg
+
+        val maxW = w - dp(12f)
+        val tw = textPaint.measureText(label)
+        if (tw > maxW && maxW > 0f) {
+            textPaint.textSize = baseSize * (maxW / tw)
+        }
+        val fm = textPaint.fontMetrics
+        val baseline = h * 0.5f - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(label, w * 0.5f, baseline, textPaint)
+
+        if (!morphGold && shiftLabel != null) {
+            hintPaint.textSize = min(dp(8.5f), h * 0.25f)
+            hintPaint.alpha = 200
+            val hfm = hintPaint.fontMetrics
+            val hy = h * 0.28f - (hfm.ascent + hfm.descent) * 0.5f
+            canvas.drawText(shiftLabel, w - dp(6f), hy, hintPaint)
+        }
+    }
+}
+
+/**
+ * Single lightweight Canvas-drawn calculator key with zero nested views,
+ * smooth 120 Hz scale press animation, crisp vector math glyphs,
+ * SHIFT gold morphing, direct long-press (~380ms) & swipe-up secondary invocation + gold flash,
+ * and dynamic `=` / `Resolver` hero state.
+ */
+class CalcKeyView(
+    context: Context,
+    val spec: KeySpec,
+    private val onTrigger: (String) -> Unit,
+    private val onSecondaryTriggered: ((String) -> Unit)? = null
+) : View(context) {
+
+    var dynamicPrimaryOverride: String? = null
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
+    var isEquationMode: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
+    private var indicators = Indicators()
+    private var isKeyPressed = false
+    private var hasRepeated = false
+    private var hasLongPressed = false
+    private var isSwipedUp = false
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var longPressFlashAlpha = 0f
+    private var flashAnimator: ValueAnimator? = null
+
+    private val density = context.resources.displayMetrics.density
+    private fun dp(v: Float): Float = v * density
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1.0f)
+    }
+    private val topSheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1.0f)
+        color = 0x16FFFFFF
+    }
+    private val pressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Theme.KEY_PRESS_OVERLAY
+    }
+    private val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Theme.SHIFT_FLASH_OVERLAY
+    }
+    private val mainTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = AppFonts.sansSemiBold
+    }
+    private val hintTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = AppFonts.sansSemiBold
+    }
+    private val glyphStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val glyphFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val rectF = RectF()
+    private val scratchRect = RectF()
+    private val scratchPath = Path()
+    private var equalsGradient: LinearGradient? = null
+    private var resolverGradient: LinearGradient? = null
+
+    private val repeatRunnable = object : Runnable {
+        override fun run() {
+            if (isKeyPressed && spec.repeatable) {
+                hasRepeated = true
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                onTrigger(spec.code)
+                postDelayed(this, 75L)
+            }
+        }
+    }
+
+    private val longPressRunnable = Runnable {
+        val secCode = spec.shiftCode
+        if (isKeyPressed && !isSwipedUp && secCode != null) {
+            hasLongPressed = true
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            triggerGoldFlash()
+            dispatchSecondary(secCode)
+        }
+    }
+
+    init {
+        isClickable = true
+        isFocusable = true
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(repeatRunnable)
+        removeCallbacks(longPressRunnable)
+        flashAnimator?.cancel()
+        super.onDetachedFromWindow()
+    }
+
+    fun updateIndicators(newIndicators: Indicators) {
+        if (indicators != newIndicators) {
+            indicators = newIndicators
+            invalidate()
+        }
+    }
+
+    private fun dispatchSecondary(secCode: String) {
+        // If SHIFT is already toggled on, send primary code so Rust maps & clears SHIFT;
+        // otherwise invoke secondary key directly!
+        if (indicators.shift) {
+            onTrigger(spec.code)
+        } else {
+            onTrigger(secCode)
+        }
+        onSecondaryTriggered?.invoke(secCode)
+    }
+
+    private fun triggerGoldFlash() {
+        flashAnimator?.cancel()
+        longPressFlashAlpha = 1f
+        flashAnimator = ValueAnimator.ofFloat(1f, 0f).apply {
+            duration = 250L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener {
+                longPressFlashAlpha = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (spec.style == KeyStyle.EQUALS && w > 0 && h > 0) {
+            equalsGradient = LinearGradient(
+                0f, 0f, w.toFloat(), h.toFloat(),
+                Theme.EQUALS_START, Theme.EQUALS_END, Shader.TileMode.CLAMP
+            )
+            resolverGradient = LinearGradient(
+                0f, 0f, w.toFloat(), h.toFloat(),
+                Theme.RESOLVER_START, Theme.RESOLVER_END, Shader.TileMode.CLAMP
+            )
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val slop = dp(14f)
+        val canSwipeUp = spec.shiftCode != null && !indicators.shift && !hasLongPressed
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                isKeyPressed = true
+                hasRepeated = false
+                hasLongPressed = false
+                isSwipedUp = false
+                downRawX = event.rawX
+                downRawY = event.rawY
+                animate().scaleX(0.94f).scaleY(0.94f).translationY(0f).setDuration(55L).start()
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                invalidate()
+                if (spec.repeatable) {
+                    postDelayed(repeatRunnable, 360L)
+                } else if (spec.shiftCode != null) {
+                    postDelayed(longPressRunnable, 380L)
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (!isKeyPressed) return true
+                val dyUp = downRawY - event.rawY
+                val dxAbs = abs(event.rawX - downRawX)
+
+                if (canSwipeUp) {
+                    if (!isSwipedUp && dyUp >= dp(18f) && dyUp > 0.75f * dxAbs) {
+                        isSwipedUp = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        removeCallbacks(longPressRunnable)
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        animate().scaleX(0.97f).scaleY(0.97f).translationY(-dp(3f)).setDuration(75L).start()
+                        invalidate()
+                    } else if (isSwipedUp && dyUp < dp(10f)) {
+                        isSwipedUp = false
+                        animate().scaleX(0.94f).scaleY(0.94f).translationY(0f).setDuration(75L).start()
+                        invalidate()
+                    }
+                }
+
+                val inside = if (isSwipedUp) {
+                    dxAbs <= max(width.toFloat(), dp(64f)) && event.y <= height + dp(24f)
+                } else {
+                    val topSlop = if (canSwipeUp && dyUp > dp(4f)) dp(56f) else slop
+                    event.x >= -slop && event.x <= width + slop &&
+                        event.y >= -topSlop && event.y <= height + slop
+                }
+                if (!inside) {
+                    cancelPress()
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_UP -> {
+                removeCallbacks(repeatRunnable)
+                removeCallbacks(longPressRunnable)
+                val fireSwipeSecondary = isKeyPressed && isSwipedUp && !hasLongPressed
+                val shouldFirePrimary = isKeyPressed && !hasRepeated && !hasLongPressed && !isSwipedUp
+                cancelPress()
+                if (fireSwipeSecondary) {
+                    spec.shiftCode?.let { secCode ->
+                        triggerGoldFlash()
+                        dispatchSecondary(secCode)
+                    }
+                } else if (shouldFirePrimary) {
+                    onTrigger(spec.code)
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                cancelPress()
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    private fun cancelPress() {
+        removeCallbacks(repeatRunnable)
+        removeCallbacks(longPressRunnable)
+        if (isKeyPressed || isSwipedUp) {
+            isKeyPressed = false
+            isSwipedUp = false
+            animate().scaleX(1f).scaleY(1f).translationY(0f).setDuration(110L).start()
+            invalidate()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val shiftOn = indicators.shift
+        val hasSecondaryVisual = spec.shiftLabel != null || spec.shiftGlyph != CustomGlyph.NONE
+        val morphShift = (shiftOn || isSwipedUp) && hasSecondaryVisual
+        val activeShiftToggle = spec.style == KeyStyle.SHIFT && shiftOn
+        val dimmed = shiftOn && !morphShift && !activeShiftToggle &&
+            spec.code != "key_equals" && spec.code != "key_ac" && spec.code != "key_del"
+
+        val radius = when (spec.style) {
+            KeyStyle.SHIFT, KeyStyle.VAR_X, KeyStyle.EQ_SIGN, KeyStyle.SCI -> dp(12.5f)
+            else -> dp(14f)
+        }
+        rectF.set(dp(0.6f), dp(0.6f), w - dp(0.6f), h - dp(0.6f))
+
+        // 1. Background & rim
+        if (spec.style == KeyStyle.EQUALS) {
+            bgPaint.shader = if (isEquationMode) resolverGradient else equalsGradient
+            canvas.drawRoundRect(rectF, radius, radius, bgPaint)
+            bgPaint.shader = null
+            if (isEquationMode) {
+                rimPaint.color = 0x77E6D6FF
+                rimPaint.strokeWidth = dp(1.1f)
+                canvas.drawRoundRect(rectF, radius, radius, rimPaint)
+            }
+        } else {
+            bgPaint.shader = null
+            val (fillColor, rimColor) = when {
+                activeShiftToggle -> Pair(Theme.SHIFT_BG, Theme.SHIFT_GOLD)
+                isSwipedUp -> Pair(Theme.SHIFT_BG, Theme.SHIFT_GOLD)
+                morphShift -> Pair(Theme.SHIFT_BG, Theme.SHIFT_BORDER)
+                else -> when (spec.style) {
+                    KeyStyle.SHIFT -> Pair(Theme.SCI_KEY, Theme.SCI_KEY_RIM)
+                    KeyStyle.VAR_X -> Pair(Theme.X_KEY_BG, Theme.X_KEY_RIM)
+                    KeyStyle.EQ_SIGN -> Pair(Theme.EQ_KEY_BG, Theme.EQ_KEY_RIM)
+                    KeyStyle.SCI -> Pair(Theme.SCI_KEY, Theme.SCI_KEY_RIM)
+                    KeyStyle.NUM, KeyStyle.NUM_SCI, KeyStyle.NUM_ANS -> Pair(Theme.NUM_KEY, Theme.NUM_KEY_RIM)
+                    KeyStyle.OP -> Pair(Theme.OP_KEY, Theme.OP_KEY_RIM)
+                    KeyStyle.ACTION -> Pair(Theme.ACTION_KEY, Theme.ACTION_KEY_RIM)
+                    KeyStyle.EQUALS -> Pair(Theme.EQUALS_END, Color.TRANSPARENT)
+                }
+            }
+            bgPaint.color = fillColor
+            canvas.drawRoundRect(rectF, radius, radius, bgPaint)
+
+            if (isSwipedUp) {
+                flashPaint.alpha = 56
+                canvas.drawRoundRect(rectF, radius, radius, flashPaint)
+            } else if (longPressFlashAlpha > 0.01f) {
+                flashPaint.alpha = (longPressFlashAlpha * 120f).toInt()
+                canvas.drawRoundRect(rectF, radius, radius, flashPaint)
+            }
+
+            rimPaint.color = if (isSwipedUp || longPressFlashAlpha > 0.1f) Theme.SHIFT_GOLD else rimColor
+            rimPaint.strokeWidth = when {
+                isSwipedUp -> dp(1.55f)
+                morphShift || activeShiftToggle || longPressFlashAlpha > 0.1f -> dp(1.3f)
+                spec.style == KeyStyle.VAR_X -> dp(1.2f)
+                else -> dp(0.9f)
+            }
+            canvas.drawRoundRect(rectF, radius, radius, rimPaint)
+
+            canvas.drawLine(
+                rectF.left + radius * 0.7f,
+                rectF.top + dp(0.8f),
+                rectF.right - radius * 0.7f,
+                rectF.top + dp(0.8f),
+                topSheenPaint
+            )
+        }
+
+        if (isKeyPressed && !isSwipedUp) {
+            canvas.drawRoundRect(rectF, radius, radius, pressPaint)
+        }
+
+        val contentAlpha = if (dimmed) 104 else 255
+
+        // 2. Content: Morphed SHIFT / Swipe-Up Preview state vs Normal state
+        if (morphShift) {
+            drawTopMutedSubLabel(canvas, w, h, dynamicPrimaryOverride ?: spec.primaryLabel)
+            val mainY = h * 0.62f
+            if (spec.shiftGlyph != CustomGlyph.NONE) {
+                drawCustomGlyph(canvas, spec.shiftGlyph, w * 0.5f, mainY, h, Theme.SHIFT_GOLD, 255)
+            } else {
+                val sLabel = spec.shiftLabel ?: ""
+                drawMainLabel(canvas, sLabel, w * 0.5f, mainY, h, Theme.SHIFT_GOLD, 255, isCompact = sLabel.length >= 4)
+            }
+        } else {
+            val hasShiftHint = drawShiftHint(canvas, w, h, contentAlpha)
+            val centerY = when {
+                spec.subtitle != null -> h * 0.43f
+                hasShiftHint && spec.style != KeyStyle.EQUALS -> h * 0.61f
+                else -> h * 0.51f
+            }
+            val mainColor = when (spec.style) {
+                KeyStyle.EQUALS -> Color.WHITE
+                KeyStyle.SHIFT -> Theme.SHIFT_GOLD
+                KeyStyle.VAR_X -> Theme.X_KEY_TEXT
+                KeyStyle.EQ_SIGN -> Theme.EQ_KEY_TEXT
+                KeyStyle.ACTION -> Theme.ACTION_TEXT
+                KeyStyle.OP -> 0xFFDFCCFF.toInt()
+                KeyStyle.NUM_ANS -> Theme.ACCENT_PURPLE
+                else -> Theme.TEXT_PRIMARY
+            }
+
+            if (spec.primaryGlyph != CustomGlyph.NONE) {
+                drawCustomGlyph(canvas, spec.primaryGlyph, w * 0.5f, centerY, h, mainColor, contentAlpha)
+            } else if (spec.style == KeyStyle.EQUALS && isEquationMode) {
+                drawMainLabel(canvas, "Resolver", w * 0.5f, h * 0.51f, h, Color.WHITE, 255, isResolver = true)
+            } else {
+                val label = dynamicPrimaryOverride ?: spec.primaryLabel
+                val isLarge = spec.style == KeyStyle.NUM || spec.style == KeyStyle.OP ||
+                    spec.style == KeyStyle.EQUALS || spec.style == KeyStyle.VAR_X || spec.style == KeyStyle.EQ_SIGN
+                val isCompact = spec.style == KeyStyle.SHIFT || label.length >= 4
+                drawMainLabel(
+                    canvas = canvas,
+                    label = label,
+                    cx = w * 0.5f,
+                    cy = centerY,
+                    h = h,
+                    color = mainColor,
+                    alpha = contentAlpha,
+                    isLarge = isLarge,
+                    isCompact = isCompact
+                )
+            }
+
+            spec.subtitle?.let { sub ->
+                drawBottomSubtitle(canvas, w, h, sub, contentAlpha)
+            }
+        }
+    }
+
+    private fun drawTopMutedSubLabel(canvas: Canvas, w: Float, h: Float, label: String) {
+        if (label.isEmpty() || label == "□/□") return
+        hintTextPaint.textSize = min(dp(9.6f), h * 0.19f)
+        hintTextPaint.color = Theme.TEXT_MUTED
+        hintTextPaint.alpha = 185
+        hintTextPaint.textAlign = Paint.Align.CENTER
+        val fm = hintTextPaint.fontMetrics
+        val y = h * 0.24f - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(label, w * 0.5f, y, hintTextPaint)
+    }
+
+    private fun drawShiftHint(canvas: Canvas, w: Float, h: Float, contentAlpha: Int): Boolean {
+        val hint = spec.shiftLabel ?: return false
+        hintTextPaint.textSize = min(dp(9.8f), h * 0.20f)
+        hintTextPaint.color = Theme.SHIFT_GOLD
+        hintTextPaint.alpha = (contentAlpha * 0.82f).toInt()
+        hintTextPaint.textAlign = Paint.Align.CENTER
+        val fm = hintTextPaint.fontMetrics
+        val y = h * 0.23f - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(hint, w * 0.5f, y, hintTextPaint)
+        return true
+    }
+
+    private fun drawBottomSubtitle(canvas: Canvas, w: Float, h: Float, subtitle: String, contentAlpha: Int) {
+        hintTextPaint.textSize = min(dp(9.5f), h * 0.19f)
+        hintTextPaint.color = Theme.TEXT_MUTED
+        hintTextPaint.alpha = (contentAlpha * 0.88f).toInt()
+        hintTextPaint.textAlign = Paint.Align.CENTER
+        val fm = hintTextPaint.fontMetrics
+        val y = h * 0.78f - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(subtitle, w * 0.5f, y, hintTextPaint)
+    }
+
+    private fun drawMainLabel(
+        canvas: Canvas,
+        label: String,
+        cx: Float,
+        cy: Float,
+        h: Float,
+        color: Int,
+        alpha: Int,
+        isLarge: Boolean = false,
+        isCompact: Boolean = false,
+        isResolver: Boolean = false
+    ) {
+        val size = when {
+            isResolver -> min(dp(14.5f), h * 0.27f)
+            spec.style == KeyStyle.EQUALS -> min(dp(27f), h * 0.50f)
+            spec.style == KeyStyle.VAR_X -> min(dp(22.5f), h * 0.44f)
+            spec.style == KeyStyle.EQ_SIGN -> min(dp(22f), h * 0.43f)
+            spec.style == KeyStyle.OP -> min(dp(23.5f), h * 0.44f)
+            isLarge -> min(dp(21.5f), h * 0.41f)
+            spec.style == KeyStyle.SHIFT -> min(dp(12f), h * 0.25f)
+            isCompact -> min(dp(14f), h * 0.29f)
+            else -> min(dp(16f), h * 0.34f)
+        }
+        mainTextPaint.textSize = size
+        mainTextPaint.typeface = when {
+            isResolver -> AppFonts.sansBold
+            spec.style == KeyStyle.VAR_X -> AppFonts.monoItalic
+            spec.style == KeyStyle.EQ_SIGN -> AppFonts.sansBold
+            spec.style == KeyStyle.NUM || spec.style == KeyStyle.OP || spec.style == KeyStyle.EQUALS -> AppFonts.sansSemiBold
+            spec.style == KeyStyle.SHIFT -> AppFonts.sansBold
+            else -> AppFonts.sansMedium
+        }
+        mainTextPaint.color = color
+        mainTextPaint.alpha = alpha
+
+        val maxW = width - dp(10f)
+        val tw = mainTextPaint.measureText(label)
+        if (tw > maxW && maxW > 0f) {
+            mainTextPaint.textSize = size * (maxW / tw)
+        }
+        val fm = mainTextPaint.fontMetrics
+        val baseline = cy - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(label, cx, baseline, mainTextPaint)
+    }
+
+    private fun drawCustomGlyph(
+        canvas: Canvas,
+        glyph: CustomGlyph,
+        cx: Float,
+        cy: Float,
+        h: Float,
+        color: Int,
+        alpha: Int
+    ) {
+        val unit = min(dp(17f), h * 0.34f)
+        glyphStrokePaint.color = color
+        glyphStrokePaint.alpha = alpha
+        glyphStrokePaint.strokeWidth = maxOf(dp(1.4f), unit * 0.095f)
+        glyphFillPaint.color = color
+        glyphFillPaint.alpha = (alpha * 0.20f).toInt()
+
+        when (glyph) {
+            CustomGlyph.FRAC_BOX -> {
+                val boxW = unit * 0.58f
+                val boxH = unit * 0.44f
+                val barW = unit * 1.15f
+                val gap = unit * 0.22f
+                val cr = unit * 0.12f
+
+                scratchRect.set(cx - boxW * 0.5f, cy - gap - boxH, cx + boxW * 0.5f, cy - gap)
+                canvas.drawRoundRect(scratchRect, cr, cr, glyphFillPaint)
+                canvas.drawRoundRect(scratchRect, cr, cr, glyphStrokePaint)
+
+                canvas.drawLine(cx - barW * 0.5f, cy, cx + barW * 0.5f, cy, glyphStrokePaint)
+
+                scratchRect.set(cx - boxW * 0.5f, cy + gap, cx + boxW * 0.5f, cy + gap + boxH)
+                canvas.drawRoundRect(scratchRect, cr, cr, glyphFillPaint)
+                canvas.drawRoundRect(scratchRect, cr, cr, glyphStrokePaint)
+            }
+
+            CustomGlyph.SQRT_BOX, CustomGlyph.CBRT_BOX, CustomGlyph.NTHROOT_BOX -> {
+                val boxW = unit * 0.56f
+                val boxH = unit * 0.56f
+                val hookW = unit * 0.58f
+                val idxExtra = if (glyph != CustomGlyph.SQRT_BOX) unit * 0.28f else 0f
+                val totalW = idxExtra + hookW + boxW + unit * 0.14f
+                val startX = cx - totalW * 0.5f + idxExtra
+                val topY = cy - unit * 0.46f
+                val botY = cy + unit * 0.44f
+
+                if (glyph != CustomGlyph.SQRT_BOX) {
+                    val idxLabel = if (glyph == CustomGlyph.CBRT_BOX) "3" else "n"
+                    mainTextPaint.textSize = unit * 0.56f
+                    mainTextPaint.typeface = AppFonts.sansBold
+                    mainTextPaint.color = color
+                    mainTextPaint.alpha = alpha
+                    canvas.drawText(idxLabel, startX - unit * 0.04f, cy - unit * 0.10f, mainTextPaint)
+                }
+
+                scratchPath.reset()
+                scratchPath.moveTo(startX, cy + unit * 0.04f)
+                scratchPath.lineTo(startX + hookW * 0.20f, cy - unit * 0.02f)
+                scratchPath.lineTo(startX + hookW * 0.46f, botY)
+                scratchPath.lineTo(startX + hookW, topY)
+                scratchPath.lineTo(startX + hookW + boxW + unit * 0.14f, topY)
+                canvas.drawPath(scratchPath, glyphStrokePaint)
+
+                val bx = startX + hookW + unit * 0.08f
+                val by = topY + unit * 0.24f
+                scratchRect.set(bx, by, bx + boxW, by + boxH)
+                canvas.drawRoundRect(scratchRect, unit * 0.12f, unit * 0.12f, glyphFillPaint)
+                canvas.drawRoundRect(scratchRect, unit * 0.12f, unit * 0.12f, glyphStrokePaint)
+            }
+
+            CustomGlyph.POW_BOX, CustomGlyph.EXP_BOX -> {
+                val baseChar = if (glyph == CustomGlyph.EXP_BOX) "e" else "x"
+                mainTextPaint.textSize = unit * 1.05f
+                mainTextPaint.typeface = AppFonts.monoItalic
+                mainTextPaint.color = color
+                mainTextPaint.alpha = alpha
+                val bw = mainTextPaint.measureText(baseChar)
+                val boxSize = unit * 0.48f
+                val totalW = bw + unit * 0.10f + boxSize
+                val baseX = cx - totalW * 0.5f + bw * 0.5f
+                val fm = mainTextPaint.fontMetrics
+                canvas.drawText(baseChar, baseX, cy + unit * 0.14f - (fm.ascent + fm.descent) * 0.5f, mainTextPaint)
+
+                val bx = cx - totalW * 0.5f + bw + unit * 0.10f
+                val by = cy - unit * 0.50f
+                scratchRect.set(bx, by, bx + boxSize, by + boxSize)
+                canvas.drawRoundRect(scratchRect, unit * 0.12f, unit * 0.12f, glyphFillPaint)
+                canvas.drawRoundRect(scratchRect, unit * 0.12f, unit * 0.12f, glyphStrokePaint)
+            }
+
+            CustomGlyph.LOG_BASE_BOX -> {
+                mainTextPaint.textSize = unit * 0.82f
+                mainTextPaint.typeface = AppFonts.sansMedium
+                mainTextPaint.color = color
+                mainTextPaint.alpha = alpha
+                val lw = mainTextPaint.measureText("log")
+                val subBox = unit * 0.36f
+                val argBox = unit * 0.48f
+                val totalW = lw + unit * 0.06f + subBox + unit * 0.12f + argBox
+                val startX = cx - totalW * 0.5f
+                val fm = mainTextPaint.fontMetrics
+                val baseY = cy - (fm.ascent + fm.descent) * 0.5f
+                canvas.drawText("log", startX + lw * 0.5f, baseY, mainTextPaint)
+
+                val sx = startX + lw + unit * 0.04f
+                val sy = cy + unit * 0.06f
+                scratchRect.set(sx, sy, sx + subBox, sy + subBox)
+                canvas.drawRoundRect(scratchRect, unit * 0.10f, unit * 0.10f, glyphFillPaint)
+                canvas.drawRoundRect(scratchRect, unit * 0.10f, unit * 0.10f, glyphStrokePaint)
+
+                val ax = sx + subBox + unit * 0.12f
+                val ay = cy - argBox * 0.52f
+                scratchRect.set(ax, ay, ax + argBox, ay + argBox)
+                canvas.drawRoundRect(scratchRect, unit * 0.10f, unit * 0.10f, glyphFillPaint)
+                canvas.drawRoundRect(scratchRect, unit * 0.10f, unit * 0.10f, glyphStrokePaint)
+            }
+
+            CustomGlyph.POW10_X -> {
+                val baseSize = min(dp(15.5f), h * 0.30f)
+                val supSize = baseSize * 0.68f
+                mainTextPaint.textSize = baseSize
+                mainTextPaint.typeface = AppFonts.sansSemiBold
+                mainTextPaint.color = color
+                mainTextPaint.alpha = alpha
+                val mainStr = "×10"
+                val mw = mainTextPaint.measureText(mainStr)
+
+                mainTextPaint.textSize = supSize
+                mainTextPaint.typeface = AppFonts.monoItalic
+                val sw = mainTextPaint.measureText("x")
+                val totalW = mw + dp(1.5f) + sw
+                val startX = cx - totalW * 0.5f
+
+                mainTextPaint.textSize = baseSize
+                mainTextPaint.typeface = AppFonts.sansSemiBold
+                val fm = mainTextPaint.fontMetrics
+                val baseline = cy + baseSize * 0.08f - (fm.ascent + fm.descent) * 0.5f
+                canvas.drawText(mainStr, startX + mw * 0.5f, baseline, mainTextPaint)
+
+                mainTextPaint.textSize = supSize
+                mainTextPaint.typeface = AppFonts.monoItalic
+                mainTextPaint.color = Theme.ACCENT_PURPLE
+                mainTextPaint.alpha = alpha
+                canvas.drawText("x", startX + mw + dp(1.5f) + sw * 0.5f, baseline - baseSize * 0.42f, mainTextPaint)
+            }
+
+            CustomGlyph.INTEGRAL_BOX -> {
+                val symW = unit * 0.42f
+                val boxSize = unit * 0.50f
+                val totalW = symW + unit * 0.16f + boxSize
+                val sx = cx - totalW * 0.5f
+                val topY = cy - unit * 0.52f
+                val botY = cy + unit * 0.52f
+
+                scratchPath.reset()
+                scratchPath.moveTo(sx + symW * 0.90f, topY + unit * 0.06f)
+                scratchPath.cubicTo(
+                    sx + symW * 0.55f, topY - unit * 0.04f,
+                    sx + symW * 0.55f, cy,
+                    sx + symW * 0.48f, cy
+                )
+                scratchPath.cubicTo(
+                    sx + symW * 0.40f, botY,
+                    sx + symW * 0.40f, botY + unit * 0.04f,
+                    sx + symW * 0.10f, botY - unit * 0.06f
+                )
+                canvas.drawPath(scratchPath, glyphStrokePaint)
+
+                val bx = sx + symW + unit * 0.16f
+                val by = cy - boxSize * 0.5f
+                scratchRect.set(bx, by, bx + boxSize, by + boxSize)
+                canvas.drawRoundRect(scratchRect, unit * 0.12f, unit * 0.12f, glyphFillPaint)
+                canvas.drawRoundRect(scratchRect, unit * 0.12f, unit * 0.12f, glyphStrokePaint)
+            }
+
+            CustomGlyph.NONE -> Unit
+        }
+    }
+}

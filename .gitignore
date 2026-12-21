@@ -1,0 +1,25 @@
+# Build outputs & native binaries
+rust_core/target/
+app/build/
+build/
+.gradle/
+.kotlin/
+app/src/main/jniLibs/
+*.so
+*.apk
+*.aab
+*.ap_
+
+# Local configuration & signing secrets
+local.properties
+keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+
+# IDE & OS files
+.idea/
+*.iml
+.DS_Store
+Thumbs.db

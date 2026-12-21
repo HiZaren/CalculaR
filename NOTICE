@@ -1,0 +1,57 @@
+# CalculaR — Avisos de modificación y licencia
+
+    Copyright (C) 2026 HiZaren
+
+    CalculaR es un proyecto personal desarrollado con ayuda de inteligencia artificial (IA).
+    Es una obra modificada y reescrita a partir de la idea y flujo de trabajo de Schulrechner
+    (reescrita de forma nativa con motor matemático en Rust e interfaz en Kotlin, eliminando
+    WebView/Cordova y math.js). Entre los cambios principales (2026) se incluyen:
+
+    - Motor matemático nativo en Rust (`rust_core/`) sin dependencias externas, enlazado vía JNI.
+    - Interfaz nativa táctil en Kotlin (`app/`) usando únicamente Android SDK y Kotlin stdlib.
+    - Superíndice real para `×10^□`, edición táctil 2D con cursor desplazable y gestos
+      de segunda función (deslizar hacia arriba, pulsación larga y SHIFT).
+    - Resolutor de ecuaciones (exacto hasta grado 4 con raíces complejas y numérico) y
+      sistemas de 2 a 4 ecuaciones sin ordenar usando el teclado propio de la app.
+    - Pegado y copiado en texto plano, LaTeX y Typst.
+    - Tutorial interactivo de gestos y modos de redondeo en español.
+
+    This program is free software: you can redistribute it and/or modify it under the terms
+    of the GNU General Public License as published by the Free Software Foundation, either
+    version 3 of the License, or (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+    without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+    See the GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License along with this program.
+    If not, see <https://www.gnu.org/licenses/>.
+
+# Proyecto original (Copyright)
+
+    Schulrechner
+    https://github.com/CardiJey/schulrechner
+    https://f-droid.org/packages/io.cardijey.schulrechner/
+
+    Copyright (C) 2026 Joris Yidong Scholl <joris.scholl@posteo.de>
+
+    This program is free software: you can redistribute it and/or modify it under the terms
+    of the GNU General Public License as published by the Free Software Foundation, either
+    version 3 of the License, or (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+    without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+    See the GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License along with this program.
+    If not, see <https://www.gnu.org/licenses/>.
+
+# Recursos de terceros incluidos
+
+Las fuentes incluidas en `app/src/main/assets/fonts/` se distribuyen bajo la licencia
+SIL Open Font License 1.1 (OFL-1.1):
+
+- **JetBrains Mono** — Copyright (c) JetBrains s.r.o.
+  https://github.com/JetBrains/JetBrainsMono
+- **Plus Jakarta Sans** — Copyright (c) Tokotype Foundry
+  https://github.com/tokotype/PlusJakartaSans
