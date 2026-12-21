@@ -1,9 +1,54 @@
 # CalculaR
 
-Calculadora científica nativa para Android (`v3.1.1`) con motor matemático en **Rust** e interfaz táctil en **Kotlin**, rápida, 100 % sin conexión y sin permisos.
+**La potencia de una calculadora científica, con la comodidad de una pantalla táctil.**
+CalculaR es una calculadora científica para Android que aprovecha los gestos y la capacidad de un móvil moderno: escribes las matemáticas como en el papel, resuelves ecuaciones y sistemas de ecuaciones directamente, y copias el resultado en **LaTeX** o **Typst** para tus apuntes, trabajos o artículos.
+
+100 % sin conexión · sin anuncios · sin permisos de Android · software libre (GPL v3).
 
 > [!NOTE]
-> **Aviso:** Este es un **proyecto personal** desarrollado **con ayuda de inteligencia artificial (IA)**. No está afiliado oficialmente con el autor de Schulrechner y se distribuye tal cual, **sin garantía**, bajo la licencia **GNU GPL v3.0**.
+> Proyecto personal desarrollado con ayuda de inteligencia artificial, sin afiliación oficial con el autor de Schulrechner y distribuido tal cual, **sin garantía**.
+
+## Por qué CalculaR
+
+- **Escribe como en el papel.** Pantalla matemática 2D: fracciones, raíces, potencias, integrales, derivadas y sumatorios. Toca o arrastra el cursor directamente sobre la expresión.
+- **Gestos en lugar de menús.** Desliza hacia arriba sobre una tecla (o pulsación larga, o `SHIFT`) para acceder a su segunda función. Un tutorial interactivo te lo enseña la primera vez (repetible en **Ajustes → Tutorial interactivo de gestos**).
+- **Resuelve ecuaciones.** Pulsa `x` e `=`: soluciones exactas hasta grado 4 (con radicales y raíces complejas en modo COMP) y resolución numérica para el resto.
+- **Resuelve sistemas de ecuaciones.** De 2 a 4 ecuaciones, en cualquier orden, sin abrir el teclado del móvil: lineales (exactos o numéricos) y no lineales de 2 variables.
+- **Copia tus cálculos donde los necesites.** Resultado como texto normal, **LaTeX** o **Typst**, y pega expresiones o sistemas escritos en cualquiera de esos formatos.
+- **Herramientas científicas.** 40 constantes físicas con búsqueda, variables, funciones hiperbólicas, vista previa en vivo e historial visual.
+- **Redondeo a tu gusto.** Automático (`Norm_2`), Científico (`Norm_1`) o Fijo (`Fix_0`–`Fix_9`).
+
+## Instalación
+
+1. Descarga el último APK desde [Releases](https://github.com/HiZaren/CalculaR/releases/latest).
+2. Ábrelo en tu móvil (puede que tengas que permitir instalar apps de esta fuente).
+3. Opcional: comprueba la integridad con el SHA-256 publicado en cada release.
+
+Requiere Android con arquitectura ARM (arm64-v8a o armeabi-v7a).
+
+## Cómo se usa
+
+### Resolver una ecuación
+Escribe `x^2 - 5x + 6 = 0` usando las teclas `x` e `=` y obtén `x = 2` y `x = 3`.
+
+### Resolver un sistema
+Introduce las ecuaciones en cualquier orden, por ejemplo:
+
+```text
+2x + y = 5
+x - y = 1
+```
+
+y obtén `x = 2`, `y = 1`. También puedes **pegar** un sistema ya escrito en LaTeX (`\begin{cases} ... \end{cases}`), en Typst (`cases(...)`) o en varias líneas con `=`.
+
+### Copiar a LaTeX o Typst
+- **Toque rápido** sobre el resultado (o en `Copiar` del historial): copia solo el resultado en texto plano.
+- **Pulsación larga**: elige **Texto normal** (solo resultado), **LaTeX** o **Typst** (fórmula completa + resultado, en formato multilínea para ecuaciones y sistemas).
+
+Por ejemplo, una fracción se copia como `\frac{a}{b}` en LaTeX y como `frac(a, b)` en Typst, listo para pegar en tu documento.
+
+### Pegar expresiones
+Usa el botón **Pegar** de la barra superior o una pulsación larga sobre la pantalla.
 
 ## Origen y atribución (Schulrechner)
 
@@ -11,17 +56,9 @@ CalculaR parte de la idea, experiencia y flujo de calculadora escolar de **[Schu
 
 La aplicación original está construida con tecnologías web (HTML/CSS/JS + Cordova + `math.js`). En CalculaR se ha reescrito completamente para Android con un motor nativo en **Rust** (vía JNI, sin crates externos) y una interfaz nativa en **Kotlin** (sin WebView, sin AndroidX y sin Compose), añadiendo funciones de resolución algebraica y numérica, sistemas táctiles, soporte de LaTeX/Typst y gestos. Al tratarse de un proyecto derivado/inspirado en un software GPL-3.0, CalculaR mantiene la misma licencia **GNU GPL v3.0**.
 
-## Características principales
+## Para desarrolladores
 
-- **Pantalla matemática 2D y cursor táctil:** fracciones, raíces, potencias, superíndices reales en `×10^□`, integrales, derivadas y sumatorios; toca o arrastra el cursor directamente sobre la expresión.
-- **Gestos de segunda función + tutorial interactivo:** accede a las funciones secundarias deslizando hacia arriba sobre la tecla, con pulsación larga o mediante `SHIFT`. Incluye un tutorial guiado la primera vez que abres la app (y repetible desde **Ajustes → Tutorial interactivo de gestos**).
-- **Resolutor de ecuaciones:** teclas dedicadas para `x` e `=` con resolución exacta hasta grado 4 (incluyendo radicales y raíces complejas en modo COMP) y resolutor numérico (Brent).
-- **Sistemas de ecuaciones sin ordenar:** resuelve sistemas de 2 a 4 ecuaciones en cualquier orden directamente en la pantalla de CalculaR, sin abrir el teclado del móvil (lineales exactos/numéricos y no lineales en 2 variables).
-- **Pegar y copiar en Texto normal, LaTeX y Typst:** botón **Pegar** en la barra superior y pulsación larga sobre la pantalla para pegar expresiones o sistemas (`\begin{cases}`, `cases(...)`, varias líneas con `=`). Toque rápido en el resultado (o en `Copiar` del historial) para copiar solo el resultado en texto plano, o pulsación larga para elegir **Texto normal** (solo resultado), **LaTeX** o **Typst** (fórmula completa + resultado, en formato multilínea para ecuaciones y sistemas).
-- **3 modos de redondeo claros:** **Automático** (`Norm_2`, predeterminado), **Científico** (`Norm_1`) y **Fijo** (`Fix_0`–`Fix_9`), con descripción y ejemplo dinámico adaptado al separador decimal.
-- **Herramientas científicas y privacidad:** 40 constantes físicas con búsqueda, variables, funciones hiperbólicas, vista previa en vivo, historial visual y **cero permisos de Android**.
-
-## Arquitectura
+### Arquitectura
 
 ```text
 CalculaR/
@@ -42,9 +79,9 @@ CalculaR/
     └── build_rust_android.sh  # Compila y hace strip de libcalcular_core.so (arm64-v8a / armeabi-v7a)
 ```
 
-## Compilación desde el código fuente
+### Compilación desde el código fuente
 
-### Requisitos
+#### Requisitos
 
 - **Rust** con los targets `aarch64-linux-android` y `armv7-linux-androideabi`:
   ```bash
@@ -53,7 +90,7 @@ CalculaR/
 - **Android SDK 34** y **Android NDK** (`ANDROID_HOME` o `ANDROID_SDK_ROOT` configurado; opcionalmente `ANDROID_NDK_HOME`).
 - **JDK 17** y **Gradle** (el repositorio usa el espejo de Google Maven y no requiere AndroidX).
 
-### Pasos
+#### Pasos
 
 1. Ejecutar tests del motor en Rust:
    ```bash
@@ -72,7 +109,7 @@ CalculaR/
    - Ejecuta `gradle assembleRelease`.
    - Si no se configura firma, `gradle assembleRelease` genera un APK sin firmar (`app-release-unsigned.apk`).
 
-### Releases automáticos
+#### Releases automáticos
 
 Al subir un tag `vX.Y.Z`, el workflow [release.yml](.github/workflows/release.yml) ejecuta los tests, compila Rust y el APK, lo firma con los secrets del repositorio (`CALCULAR_KEYSTORE_BASE64`, `CALCULAR_KEYSTORE_PASSWORD`, `CALCULAR_KEY_ALIAS`, `CALCULAR_KEY_PASSWORD`) y publica un Release con el APK, su SHA-256 y las notas de [CHANGELOG.md](CHANGELOG.md).
 
