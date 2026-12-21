@@ -72,6 +72,14 @@ CalculaR/
    - Ejecuta `gradle assembleRelease`.
    - Si no se configura firma, `gradle assembleRelease` genera un APK sin firmar (`app-release-unsigned.apk`).
 
+### Releases automáticos
+
+Al subir un tag `vX.Y.Z`, el workflow [release.yml](.github/workflows/release.yml) ejecuta los tests, compila Rust y el APK, lo firma con los secrets del repositorio (`CALCULAR_KEYSTORE_BASE64`, `CALCULAR_KEYSTORE_PASSWORD`, `CALCULAR_KEY_ALIAS`, `CALCULAR_KEY_PASSWORD`) y publica un Release con el APK, su SHA-256 y las notas de [CHANGELOG.md](CHANGELOG.md).
+
+```bash
+git tag v3.1.0 && git push origin v3.1.0
+```
+
 > No incluyas archivos `.jks`, `.keystore`, `keystore.properties` ni contraseñas reales en el repositorio.
 
 ## Licencia
