@@ -130,7 +130,7 @@ fn parse_system_entries(entries: &[String], format: PasteFormat) -> Result<(Pars
         // Strip trailing punctuation like comma/semicolon/period common in LaTeX/Typst cases
         let e = entry
             .trim()
-            .trim_end_matches(|c: char| c == ',' || c == ';' || c == '.')
+            .trim_end_matches([',', ';', '.'])
             .trim();
         let eq_parts = split_top_level_eq(e);
         if eq_parts.len() > 2 {
@@ -184,6 +184,13 @@ fn detect_format(raw: &str) -> PasteFormat {
         || s.contains("\\cdot")
         || s.contains("\\div")
         || s.contains("\\int")
+        || s.contains("\\sum")
+        || s.contains("\\prod")
+        || s.contains("\\binom")
+        || s.contains("\\bmod")
+        || s.contains("\\arg")
+        || s.contains("\\Re")
+        || s.contains("\\Im")
         || s.contains("\\left")
         || s.contains("\\right")
         || s.contains("^{\\circ}")
@@ -198,6 +205,8 @@ fn detect_format(raw: &str) -> PasteFormat {
         || s.contains("frac(")
         || s.contains("root(")
         || s.contains("integral")
+        || s.contains("sum_(")
+        || s.contains("product_(")
         || s.contains(" dif ")
         || s.contains(" times ")
         || s.contains(" dot ")
@@ -215,11 +224,11 @@ fn detect_format(raw: &str) -> PasteFormat {
 fn strip_outer_math_delims(mut s: &str) -> &str {
     loop {
         let t = s.trim();
-        if t.len() >= 4 && t.starts_with("$$") && t.ends_with("$$") {
-            s = &t[2..t.len() - 2];
-        } else if t.len() >= 4 && t.starts_with("\\[") && t.ends_with("\\]") {
-            s = &t[2..t.len() - 2];
-        } else if t.len() >= 4 && t.starts_with("\\(") && t.ends_with("\\)") {
+        if t.len() >= 4
+            && ((t.starts_with("$$") && t.ends_with("$$"))
+                || (t.starts_with("\\[") && t.ends_with("\\]"))
+                || (t.starts_with("\\(") && t.ends_with("\\)")))
+        {
             s = &t[2..t.len() - 2];
         } else if t.len() >= 2 && t.starts_with('$') && t.ends_with('$') {
             // Ensure no inner unescaped '$'
@@ -271,7 +280,9 @@ fn preprocess(raw: &str) -> String {
             '×' | '·' | '⋅' | '∙' => expanded.push('*'),
             '÷' => expanded.push('/'),
             '√' => expanded.push_str(" sqrt"),
-            'π' | 'Π' => expanded.push_str(" pi "),
+            'π' => expanded.push_str(" pi "),
+            'Σ' | '∑' => expanded.push_str(" sum "),
+            'Π' | '∏' => expanded.push_str(" product "),
             '∫' => expanded.push_str(" integral "),
             '[' | '{' => expanded.push(ch),
             ']' | '}' => expanded.push(ch),
@@ -285,6 +296,7 @@ fn preprocess(raw: &str) -> String {
 
     // Remove LaTeX cosmetic sizing/spacing commands safely
     let mut s = expanded;
+    s = s.replace("\\lvert", "|").replace("\\rvert", "|").replace("\\mid", "|");
     for pat in [
         "\\displaystyle",
         "\\textstyle",
@@ -618,6 +630,7 @@ struct ExprParser {
     pos: usize,
     format: PasteFormat,
     in_arg_list: bool,
+    abs_depth: usize,
 }
 
 fn parse_expr_to_nodes(input: &str, format: PasteFormat) -> Result<Vec<Node>, String> {
@@ -630,6 +643,7 @@ fn parse_expr_to_nodes(input: &str, format: PasteFormat) -> Result<Vec<Node>, St
         pos: 0,
         format,
         in_arg_list: false,
+        abs_depth: 0,
     };
     let nodes = p.parse_expr(0)?;
     p.skip_ws();
@@ -662,12 +676,10 @@ impl ExprParser {
     }
 
     fn starts_with(&self, pat: &str) -> bool {
-        let mut idx = self.pos;
-        for ch in pat.chars() {
+        for (idx, ch) in (self.pos..).zip(pat.chars()) {
             if self.chars.get(idx).copied() != Some(ch) {
                 return false;
             }
-            idx += 1;
         }
         true
     }
@@ -698,6 +710,13 @@ impl ExprParser {
                 break;
             }
             if ch == ',' && self.in_arg_list {
+                break;
+            }
+            if ch == '|'
+                && self.abs_depth > 0
+                && !out.is_empty()
+                && !matches!(out.last(), Some(Node::Op(_) | Node::Eq))
+            {
                 break;
             }
 
@@ -802,6 +821,23 @@ impl ExprParser {
                 Some('°') => {
                     self.pos += 1;
                     nodes.push(Node::Degree);
+                }
+                Some(c) if c.is_ascii_alphabetic() => {
+                    let save = self.pos;
+                    let w = self.read_word();
+                    let lw = w.to_ascii_lowercase();
+                    if lw == "ncr" || lw == "npr" {
+                        nodes.push(Node::Op(if lw == "ncr" {
+                            OpKind::Ncr
+                        } else {
+                            OpKind::Npr
+                        }));
+                        let rhs = self.parse_frac_operand(depth + 1)?;
+                        nodes.extend(rhs);
+                    } else {
+                        self.pos = save;
+                        break;
+                    }
                 }
                 _ => break,
             }
@@ -978,6 +1014,27 @@ impl ExprParser {
             nodes.push(Node::RParen);
             return Ok(nodes);
         }
+        if ch == '|' {
+            self.pos += 1;
+            let prev_arg = self.in_arg_list;
+            self.in_arg_list = false;
+            self.abs_depth += 1;
+            let inner = self.parse_expr(depth);
+            self.abs_depth -= 1;
+            self.in_arg_list = prev_arg;
+            let inner = inner?;
+            self.skip_ws();
+            if self.peek() != Some('|') {
+                return Err("Barra de valor absoluto sin cerrar".to_string());
+            }
+            self.pos += 1;
+            if inner.is_empty() {
+                return Err("Valor absoluto vacío".to_string());
+            }
+            return Ok(vec![Node::Abs {
+                body: Slot::from_nodes(strip_outer_parens(inner)),
+            }]);
+        }
         if ch == '\\' {
             return self.parse_latex_command(depth);
         }
@@ -1096,16 +1153,7 @@ impl ExprParser {
                             }
                             if self.peek() == Some('_') {
                                 self.pos += 1;
-                                let sub = self.parse_script_arg(depth + 1)?;
-                                // Strip leading `x =` if present
-                                if sub.len() >= 3
-                                    && matches!(sub[0], Node::Var(VarKind::X))
-                                    && matches!(sub[1], Node::Eq)
-                                {
-                                    at = sub[2..].to_vec();
-                                } else {
-                                    at = sub;
-                                }
+                                at = self.parse_bound_script_arg(depth + 1)?;
                             }
                         }
                         return Ok(vec![Node::Deriv {
@@ -1143,9 +1191,31 @@ impl ExprParser {
                     }])
                 }
             }
+            "binom" | "tbinom" | "dbinom" => {
+                let n = self.parse_latex_frac_arg(depth + 1)?;
+                let r = self.parse_latex_frac_arg(depth + 1)?;
+                let mut out = Vec::new();
+                if n.len() > 1 {
+                    out.push(Node::LParen);
+                    out.extend(n);
+                    out.push(Node::RParen);
+                } else {
+                    out.extend(n);
+                }
+                out.push(Node::Op(OpKind::Ncr));
+                if r.len() > 1 {
+                    out.push(Node::LParen);
+                    out.extend(r);
+                    out.push(Node::RParen);
+                } else {
+                    out.extend(r);
+                }
+                Ok(out)
+            }
             "pi" => Ok(vec![Node::Const(ConstKind::Pi)]),
             "times" | "cdot" => Ok(vec![Node::Op(OpKind::Mul)]),
             "div" => Ok(vec![Node::Op(OpKind::Div)]),
+            "bmod" | "mod" | "pmod" => Ok(vec![Node::Op(OpKind::Mod)]),
             "plus" => Ok(vec![Node::Op(OpKind::Plus)]),
             "minus" => Ok(vec![Node::Op(OpKind::Minus)]),
             "circ" => Ok(vec![Node::Degree]),
@@ -1157,6 +1227,8 @@ impl ExprParser {
                 }])
             }
             "int" => self.parse_integral(depth + 1),
+            "sum" => self.parse_sum_or_prod(true, depth + 1),
+            "prod" => self.parse_sum_or_prod(false, depth + 1),
             "log" => self.parse_log_or_func(FuncKind::Log, depth + 1),
             "ln" => self.parse_named_func(FuncKind::Ln, depth + 1),
             "sin" => self.parse_named_func(FuncKind::Sin, depth + 1),
@@ -1171,8 +1243,41 @@ impl ExprParser {
             "arsinh" | "asinh" => self.parse_named_func(FuncKind::Asinh, depth + 1),
             "arcosh" | "acosh" => self.parse_named_func(FuncKind::Acosh, depth + 1),
             "artanh" | "atanh" => self.parse_named_func(FuncKind::Atanh, depth + 1),
+            "arg" => self.parse_named_func(FuncKind::Arg, depth + 1),
+            "conj" | "overline" => self.parse_named_func(FuncKind::Conj, depth + 1),
+            "Re" => self.parse_named_func(FuncKind::RealPart, depth + 1),
+            "Im" => self.parse_named_func(FuncKind::ImagPart, depth + 1),
             _ => Err(format!("Comando LaTeX no compatible: \\{}", cmd)),
         }
+    }
+
+    /// Parses a subscript bound like `{x=1}`, `(x=1)`, `{1}`, or `1`,
+    /// stripping any leading `<var>=` assignment prefix.
+    fn parse_bound_script_arg(&mut self, depth: usize) -> Result<Vec<Node>, String> {
+        self.skip_ws();
+        let close = match self.peek() {
+            Some('{') => '}',
+            Some('(') => ')',
+            _ => return self.parse_script_arg(depth),
+        };
+        self.pos += 1;
+        let prev_arg = self.in_arg_list;
+        self.in_arg_list = false;
+        let first = self.parse_expr(depth)?;
+        self.skip_ws();
+        let result = if self.peek() == Some('=') {
+            self.pos += 1;
+            self.parse_expr(depth)?
+        } else {
+            first
+        };
+        self.in_arg_list = prev_arg;
+        self.skip_ws();
+        if self.peek() != Some(close) {
+            return Err("Límite sin cerrar".to_string());
+        }
+        self.pos += 1;
+        Ok(strip_outer_parens(result))
     }
 
     fn parse_named_func(&mut self, func: FuncKind, depth: usize) -> Result<Vec<Node>, String> {
@@ -1343,6 +1448,139 @@ impl ExprParser {
         }])
     }
 
+    /// Parses `\sum_{x=lo}^{hi} expr`, `sum_(x=lo)^(hi) expr`, `Σ_{...}^{...} ...`,
+    /// `\prod_{x=lo}^{hi} expr`, `product_(x=lo)^(hi) expr`, or 3-argument `sum(expr, lo, hi)`.
+    fn parse_sum_or_prod(&mut self, is_sum: bool, depth: usize) -> Result<Vec<Node>, String> {
+        self.skip_ws();
+        // Functional 3-argument form: sum(expr, lo, hi) / product(expr, lo, hi)
+        if self.peek() == Some('(') {
+            self.pos += 1;
+            let prev_arg = self.in_arg_list;
+            self.in_arg_list = true;
+            let expr_nodes = self.parse_expr(depth + 1)?;
+            self.skip_ws();
+            if self.peek() != Some(',') {
+                self.in_arg_list = prev_arg;
+                return Err("Faltan límites en sumatorio/productorio".to_string());
+            }
+            self.pos += 1;
+            let lower = self.parse_expr(depth + 1)?;
+            self.skip_ws();
+            if self.peek() != Some(',') {
+                self.in_arg_list = prev_arg;
+                return Err("Falta límite superior en sumatorio/productorio".to_string());
+            }
+            self.pos += 1;
+            let upper = self.parse_expr(depth + 1)?;
+            self.in_arg_list = prev_arg;
+            self.skip_ws();
+            if self.peek() != Some(')') {
+                return Err("Paréntesis sin cerrar".to_string());
+            }
+            self.pos += 1;
+            let node = if is_sum {
+                Node::Sum {
+                    expr: Slot::from_nodes(strip_outer_parens(expr_nodes)),
+                    lower: Slot::from_nodes(strip_outer_parens(lower)),
+                    upper: Slot::from_nodes(strip_outer_parens(upper)),
+                }
+            } else {
+                Node::Prod {
+                    expr: Slot::from_nodes(strip_outer_parens(expr_nodes)),
+                    lower: Slot::from_nodes(strip_outer_parens(lower)),
+                    upper: Slot::from_nodes(strip_outer_parens(upper)),
+                }
+            };
+            return Ok(vec![node]);
+        }
+
+        let mut lower = Vec::new();
+        let mut upper = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some('_') {
+                self.pos += 1;
+                lower = self.parse_bound_script_arg(depth + 1)?;
+            } else if self.peek() == Some('^') {
+                self.pos += 1;
+                upper = self.parse_bound_script_arg(depth + 1)?;
+            } else {
+                break;
+            }
+        }
+
+        // Parse summand / multiplicand term (stops at top-level +, -, =, ), }, ], ,)
+        let mut expr_nodes = Vec::new();
+        loop {
+            self.skip_ws();
+            let Some(ch) = self.peek() else {
+                break;
+            };
+            if matches!(ch, ')' | '}' | ']' | '=') {
+                break;
+            }
+            if ch == ',' && self.in_arg_list {
+                break;
+            }
+            if ch == '|' && self.abs_depth > 0 && !expr_nodes.is_empty() {
+                break;
+            }
+            if matches!(ch, '+' | '-') && !expr_nodes.is_empty() {
+                break;
+            }
+            match ch {
+                '+' => {
+                    self.pos += 1;
+                }
+                '-' => {
+                    self.pos += 1;
+                    expr_nodes.push(Node::Op(OpKind::Minus));
+                }
+                '*' => {
+                    self.pos += 1;
+                    expr_nodes.push(Node::Op(OpKind::Mul));
+                }
+                '/' => {
+                    self.pos += 1;
+                    let num = pop_prev_frac_operand(&mut expr_nodes);
+                    let den = self.parse_frac_operand(depth + 1)?;
+                    expr_nodes.push(Node::Frac {
+                        num: Slot::from_nodes(strip_outer_parens(num)),
+                        den: Slot::from_nodes(strip_outer_parens(den)),
+                    });
+                }
+                '^' => {
+                    self.pos += 1;
+                    let exp = self.parse_script_arg(depth + 1)?;
+                    attach_power(&mut expr_nodes, strip_outer_parens(exp));
+                }
+                '!' => {
+                    self.pos += 1;
+                    expr_nodes.push(Node::Factorial);
+                }
+                _ => {
+                    let atom = self.parse_atom(depth + 1)?;
+                    expr_nodes.extend(atom);
+                }
+            }
+        }
+        let body = strip_outer_parens(expr_nodes);
+        let node = if is_sum {
+            Node::Sum {
+                expr: Slot::from_nodes(body),
+                lower: Slot::from_nodes(strip_outer_parens(lower)),
+                upper: Slot::from_nodes(strip_outer_parens(upper)),
+            }
+        } else {
+            Node::Prod {
+                expr: Slot::from_nodes(body),
+                lower: Slot::from_nodes(strip_outer_parens(lower)),
+                upper: Slot::from_nodes(strip_outer_parens(upper)),
+            }
+        };
+        Ok(vec![node])
+    }
+
     fn parse_two_arg_call(&mut self, depth: usize) -> Result<(Vec<Node>, Vec<Node>), String> {
         self.skip_ws();
         if self.peek() != Some('(') {
@@ -1387,6 +1625,12 @@ impl ExprParser {
                     body: Slot::from_nodes(strip_outer_parens(arg)),
                 }]);
             }
+            "abs" => {
+                let arg = self.parse_func_arg(depth + 1)?;
+                return Ok(vec![Node::Abs {
+                    body: Slot::from_nodes(strip_outer_parens(arg)),
+                }]);
+            }
             "root" => {
                 let (idx, body) = self.parse_two_arg_call(depth + 1)?;
                 return Ok(vec![Node::NthRoot {
@@ -1395,8 +1639,13 @@ impl ExprParser {
                 }]);
             }
             "integral" => return self.parse_integral(depth + 1),
+            "sum" => return self.parse_sum_or_prod(true, depth + 1),
+            "prod" | "product" => return self.parse_sum_or_prod(false, depth + 1),
             "times" | "dot" => return Ok(vec![Node::Op(OpKind::Mul)]),
             "div" => return Ok(vec![Node::Op(OpKind::Div)]),
+            "mod" => return Ok(vec![Node::Op(OpKind::Mod)]),
+            "ncr" => return Ok(vec![Node::Op(OpKind::Ncr)]),
+            "npr" => return Ok(vec![Node::Op(OpKind::Npr)]),
             "plus" => return Ok(vec![Node::Op(OpKind::Plus)]),
             "minus" => return Ok(vec![Node::Op(OpKind::Minus)]),
             "pi" => return Ok(vec![Node::Const(ConstKind::Pi)]),
@@ -1422,6 +1671,11 @@ impl ExprParser {
             "asinh" | "arsinh" => return self.parse_named_func(FuncKind::Asinh, depth + 1),
             "acosh" | "arcosh" => return self.parse_named_func(FuncKind::Acosh, depth + 1),
             "atanh" | "artanh" => return self.parse_named_func(FuncKind::Atanh, depth + 1),
+            "arg" => return self.parse_named_func(FuncKind::Arg, depth + 1),
+            "conj" => return self.parse_named_func(FuncKind::Conj, depth + 1),
+            "re" => return self.parse_named_func(FuncKind::RealPart, depth + 1),
+            "im" => return self.parse_named_func(FuncKind::ImagPart, depth + 1),
+            "dx" => return Ok(vec![Node::Var(VarKind::D), Node::Var(VarKind::X)]),
             _ => {}
         }
 
@@ -1580,6 +1834,7 @@ fn pop_prev_frac_operand(out: &mut Vec<Node>) -> Vec<Node> {
                     break;
                 }
             }
+            Node::Op(OpKind::Ncr | OpKind::Npr) => i -= 1,
             Node::Op(_) | Node::Eq | Node::Sto(_) => {
                 if paren_depth > 0 {
                     i -= 1;

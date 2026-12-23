@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (Tests & Clippy)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar Rust y Clippy
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup component add clippy
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            rust_core/target
+          key: ci-cargo-${{ hashFiles('rust_core/Cargo.lock') }}
+
+      - name: Lint del motor Rust (clippy)
+        run: cargo clippy --manifest-path rust_core/Cargo.toml --all-targets -- -D warnings
+
+      - name: Tests del motor Rust
+        run: cargo test --release --manifest-path rust_core/Cargo.toml
+
+      - name: Validar sintaxis de scripts
+        run: bash -n scripts/build_rust_android.sh
+
+  android:
+    name: Android (Unit Tests & Debug APK)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Tests unitarios Android y compilación Debug
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon

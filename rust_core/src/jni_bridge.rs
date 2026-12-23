@@ -1,6 +1,10 @@
 //! Minimal zero-dependency JNI FFI bridge (`jni_sys`) and C-ABI exports for
 //! `com.calcular.app.RustEngine`.
 //!
+//! Thread-safe handle wrapping `CalculatorEngine` in a `Mutex` alongside a lock-free
+//! `Arc<AtomicBool>` cancellation flag so in-flight evaluations/solves can be
+//! cancelled immediately from another thread without blocking on the engine lock.
+//!
 //! Vtable offsets match standard JNI 1.6 / Android NDK `jni.h`:
 //!   167: NewStringUTF
 //!   169: GetStringUTFChars
@@ -10,6 +14,8 @@
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::engine::CalculatorEngine;
 
@@ -29,6 +35,11 @@ pub struct JNINativeInterface {
         unsafe extern "C" fn(env: *mut JNIEnv, s: jstring, is_copy: *mut jboolean) -> *const c_char,
     pub ReleaseStringUTFChars:
         unsafe extern "C" fn(env: *mut JNIEnv, s: jstring, chars: *const c_char),
+}
+
+struct NativeHandle {
+    engine: Mutex<CalculatorEngine>,
+    cancel: Arc<AtomicBool>,
 }
 
 /// Converts a Rust UTF-8 string into an Android ART Modified UTF-8 `CString`:
@@ -56,7 +67,7 @@ pub fn rust_str_to_mutf8_cstring(s: &str) -> CString {
         }
     }
     // Safety: out contains no interior NUL bytes because U+0000 was encoded as 0xC0 0x80.
-    CString::new(out).unwrap_or_else(|_| CString::default())
+    CString::new(out).unwrap_or_default()
 }
 
 /// Decodes Android ART Modified UTF-8 bytes (without trailing NUL) into a Rust `String`.
@@ -137,15 +148,24 @@ unsafe fn string_to_jstring(env: *mut JNIEnv, s: &str) -> jstring {
     (vtable.NewStringUTF)(env, cstr.as_ptr())
 }
 
+/// # Safety
+/// Must be called via JNI with valid JNI environment pointers.
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeCreate(
     _env: *mut JNIEnv,
     _class: jobject,
 ) -> jlong {
-    let engine = Box::new(CalculatorEngine::new());
-    Box::into_raw(engine) as usize as jlong
+    let cancel = Arc::new(AtomicBool::new(false));
+    let engine = CalculatorEngine::with_cancel_flag(Arc::clone(&cancel));
+    let handle = Box::new(NativeHandle {
+        engine: Mutex::new(engine),
+        cancel,
+    });
+    Box::into_raw(handle) as usize as jlong
 }
 
+/// # Safety
+/// `handle` must be a valid pointer returned by `nativeCreate` (or 0) and not previously destroyed.
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeDestroy(
     _env: *mut JNIEnv,
@@ -153,11 +173,31 @@ pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeDestroy(
     handle: jlong,
 ) {
     if handle != 0 {
-        let ptr = (handle as usize) as *mut CalculatorEngine;
+        let ptr = (handle as usize) as *mut NativeHandle;
+        (*ptr).cancel.store(true, Ordering::Relaxed);
         drop(Box::from_raw(ptr));
     }
 }
 
+/// Signals immediate cancellation to any in-flight evaluation or equation/system solve
+/// WITHOUT acquiring the engine mutex.
+///
+/// # Safety
+/// `handle` must be a live handle returned by `nativeCreate` (or 0).
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeCancel(
+    _env: *mut JNIEnv,
+    _class: jobject,
+    handle: jlong,
+) {
+    if handle != 0 {
+        let h = &*((handle as usize) as *const NativeHandle);
+        h.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// # Safety
+/// Must be called via JNI with a live `handle` (or 0) and valid `env`/`key_code`.
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeHandleKey(
     env: *mut JNIEnv,
@@ -166,14 +206,18 @@ pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeHandleKey(
     key_code: jstring,
 ) -> jstring {
     if handle == 0 {
-        return ptr::null_mut();
+        return string_to_jstring(env, "");
     }
-    let engine = &mut *((handle as usize) as *mut CalculatorEngine);
+    let h = &*((handle as usize) as *const NativeHandle);
     let key = jstring_to_string(env, key_code);
+    let mut engine = h.engine.lock().unwrap_or_else(|e| e.into_inner());
+    h.cancel.store(false, Ordering::Relaxed);
     let json = engine.handle_key(&key);
     string_to_jstring(env, &json)
 }
 
+/// # Safety
+/// Must be called via JNI with a live `handle` (or 0) and valid `env`.
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeSetCursor(
     env: *mut JNIEnv,
@@ -183,13 +227,17 @@ pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeSetCursor(
     offset: jint,
 ) -> jstring {
     if handle == 0 {
-        return ptr::null_mut();
+        return string_to_jstring(env, "");
     }
-    let engine = &mut *((handle as usize) as *mut CalculatorEngine);
+    let h = &*((handle as usize) as *const NativeHandle);
+    let mut engine = h.engine.lock().unwrap_or_else(|e| e.into_inner());
+    h.cancel.store(false, Ordering::Relaxed);
     let json = engine.set_cursor(slot_id, offset);
     string_to_jstring(env, &json)
 }
 
+/// # Safety
+/// Must be called via JNI with a live `handle` (or 0) and valid `env`/`cmd_json`.
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeDispatchCommand(
     env: *mut JNIEnv,
@@ -198,10 +246,12 @@ pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeDispatchCommand(
     cmd_json: jstring,
 ) -> jstring {
     if handle == 0 {
-        return ptr::null_mut();
+        return string_to_jstring(env, "");
     }
-    let engine = &mut *((handle as usize) as *mut CalculatorEngine);
+    let h = &*((handle as usize) as *const NativeHandle);
     let cmd = jstring_to_string(env, cmd_json);
+    let mut engine = h.engine.lock().unwrap_or_else(|e| e.into_inner());
+    h.cancel.store(false, Ordering::Relaxed);
     let json = engine.dispatch_command(&cmd);
     string_to_jstring(env, &json)
 }

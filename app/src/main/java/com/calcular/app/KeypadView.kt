@@ -21,26 +21,26 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * CalculaR v3.1 Touch-First, Ultra-Clean Scientific Keypad:
- * - Slim Touch Utility Strip (normal: Sistemas | Variables | Constantes | hyp | ENG | [i])
- *   switching seamlessly to System Utility Strip (Salir | x | y | z | w | + Ec.)
- * - Spacious 3×5 Scientific Pad (dedicated pure `x` key, dedicated `=` eq. key)
+ * CalculaR v3.2 Touch-First, Ultra-Clean Scientific Keypad:
+ * - Slim Touch Utility Strip (normal: Sistemas | Variables | Constantes | f(x) | ENG | [i])
+ *   switching seamlessly to System Utility Strip (x | y | z | w | + Ec.)
+ * - Spacious 3×5 Scientific Pad (Σ□/Π□, dedicated pure `x` key, dedicated `=` eq. key)
  * - Extra-Tall 4×5 Numeric & Operator Pad with dynamic `=` / `Resolver` hero button
- * - SHIFT morphing, direct long-press (~380ms), AND swipe-up gesture on every secondary key (plus ENG)
+ * - Direct swipe-up gesture AND long-press (~380ms) on every secondary key (no SHIFT clutter)
  */
 class KeypadView(context: Context) : LinearLayout(context) {
 
     var onKeyPress: ((String) -> Unit)? = null
     var onOpenSystems: (() -> Unit)? = null
-    var onExitSystems: (() -> Unit)? = null
     var onAddSystemEq: (() -> Unit)? = null
     var onOpenVariables: (() -> Unit)? = null
     var onOpenConstants: (() -> Unit)? = null
-    var onToggleHyp: (() -> Unit)? = null
+    var onToggleFunc: (() -> Unit)? = null
     var onToggleEng: ((dir: Int) -> Unit)? = null
     var onSecondaryGestureTriggered: ((String) -> Unit)? = null
 
     private val allKeys = ArrayList<CalcKeyView>(36)
+    private val allPills = ArrayList<UtilityPillView>(12)
     private val keyMap = HashMap<String, CalcKeyView>(36)
     private lateinit var commaKey: CalcKeyView
     private lateinit var equalsKey: CalcKeyView
@@ -49,7 +49,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
     private lateinit var systemStrip: LinearLayout
     private lateinit var systemsPill: UtilityPillView
     private lateinit var addEqPill: UtilityPillView
-    private lateinit var hypPill: UtilityPillView
+    private lateinit var funcPill: UtilityPillView
     private lateinit var engPill: UtilityPillView
     private lateinit var imagPill: UtilityPillView
 
@@ -78,6 +78,18 @@ class KeypadView(context: Context) : LinearLayout(context) {
 
     fun getSystemsPillView(): View = systemsPill
 
+    fun getFuncPillView(): View = funcPill
+
+    fun applyTheme() {
+        for (p in allPills) {
+            p.applyTheme()
+        }
+        for (k in allKeys) {
+            k.applyTheme()
+        }
+        invalidate()
+    }
+
     fun updateState(state: EngineState) {
         val ind = state.indicators
         currentIndicators = ind
@@ -101,12 +113,17 @@ class KeypadView(context: Context) : LinearLayout(context) {
         }
     }
 
-    fun setHypOpen(open: Boolean) {
-        hypPill.isToggledActive = open
+    fun setFuncOpen(open: Boolean) {
+        funcPill.isToggledActive = open
     }
 
     private fun addSpacer(heightPx: Int) {
         addView(View(context), LayoutParams(LayoutParams.MATCH_PARENT, heightPx))
+    }
+
+    private fun registerPill(pill: UtilityPillView): UtilityPillView {
+        allPills.add(pill)
+        return pill
     }
 
     private fun buildUtilityStrip() {
@@ -115,7 +132,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
             clipToPadding = false
         }
 
-        // 1. Normal Utility Strip
+        // 1. Normal Utility Strip: Sistemas | Variables | Constantes | f(x) | ENG | [i]
         normalStrip = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -124,55 +141,67 @@ class KeypadView(context: Context) : LinearLayout(context) {
         }
         val gap = dpInt(5f)
 
-        systemsPill = UtilityPillView(
-            context = context,
-            primaryLabel = "Sistemas",
-            onTap = { onOpenSystems?.invoke() }
+        systemsPill = registerPill(
+            UtilityPillView(
+                context = context,
+                primaryLabel = "Sistemas",
+                onTap = { onOpenSystems?.invoke() }
+            )
         )
-        val variablesPill = UtilityPillView(
-            context = context,
-            primaryLabel = "Variables",
-            onTap = { onOpenVariables?.invoke() }
+        val variablesPill = registerPill(
+            UtilityPillView(
+                context = context,
+                primaryLabel = "Variables",
+                onTap = { onOpenVariables?.invoke() }
+            )
         )
-        val constantsPill = UtilityPillView(
-            context = context,
-            primaryLabel = "Constantes",
-            onTap = { onOpenConstants?.invoke() }
+        val constantsPill = registerPill(
+            UtilityPillView(
+                context = context,
+                primaryLabel = "Constantes",
+                onTap = { onOpenConstants?.invoke() }
+            )
         )
-        hypPill = UtilityPillView(
-            context = context,
-            primaryLabel = "hyp",
-            onTap = { onToggleHyp?.invoke() }
+        funcPill = registerPill(
+            UtilityPillView(
+                context = context,
+                primaryLabel = "f(x)",
+                onTap = { onToggleFunc?.invoke() }
+            )
         )
-        engPill = UtilityPillView(
-            context = context,
-            primaryLabel = "ENG",
-            shiftLabel = "←",
-            onTap = {
-                val dir = if (currentIndicators.shift) -1 else 1
-                onToggleEng?.invoke(dir)
-            },
-            onLongPress = {
-                onToggleEng?.invoke(-1)
+        engPill = registerPill(
+            UtilityPillView(
+                context = context,
+                primaryLabel = "ENG",
+                shiftLabel = "←",
+                onTap = {
+                    val dir = if (currentIndicators.shift) -1 else 1
+                    onToggleEng?.invoke(dir)
+                },
+                onLongPress = {
+                    onToggleEng?.invoke(-1)
+                }
+            )
+        )
+        imagPill = registerPill(
+            UtilityPillView(
+                context = context,
+                primaryLabel = "i",
+                isComplexAccent = true,
+                onTap = { onKeyPress?.invoke("key_i") }
+            ).apply {
+                visibility = GONE
             }
         )
-        imagPill = UtilityPillView(
-            context = context,
-            primaryLabel = "i",
-            isComplexAccent = true,
-            onTap = { onKeyPress?.invoke("key_i") }
-        ).apply {
-            visibility = GONE
-        }
 
         normalStrip.addView(systemsPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.18f).apply { rightMargin = gap })
         normalStrip.addView(variablesPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.18f).apply { rightMargin = gap })
         normalStrip.addView(constantsPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.32f).apply { rightMargin = gap })
-        normalStrip.addView(hypPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.80f).apply { rightMargin = gap })
+        normalStrip.addView(funcPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.80f).apply { rightMargin = gap })
         normalStrip.addView(engPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.88f))
         normalStrip.addView(imagPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.66f).apply { leftMargin = gap })
 
-        // 2. System Mode Utility Strip: Salir | x | y | z | w | + Ec.
+        // 2. System Mode Utility Strip (spacious 5 pills — Salir lives in SystemsModeView header)
         systemStrip = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -180,48 +209,52 @@ class KeypadView(context: Context) : LinearLayout(context) {
             clipToPadding = false
             visibility = GONE
         }
-        val exitPill = UtilityPillView(
-            context = context,
-            primaryLabel = "Salir",
-            onTap = { onExitSystems?.invoke() }
+        val xPill = registerPill(
+            UtilityPillView(
+                context = context,
+                primaryLabel = "x",
+                isPurpleVarAccent = true,
+                onTap = { onKeyPress?.invoke("key_uservar_X") }
+            )
         )
-        val xPill = UtilityPillView(
-            context = context,
-            primaryLabel = "x",
-            isPurpleVarAccent = true,
-            onTap = { onKeyPress?.invoke("key_uservar_X") }
+        val yPill = registerPill(
+            UtilityPillView(
+                context = context,
+                primaryLabel = "y",
+                isPurpleVarAccent = true,
+                onTap = { onKeyPress?.invoke("key_uservar_Y") }
+            )
         )
-        val yPill = UtilityPillView(
-            context = context,
-            primaryLabel = "y",
-            isPurpleVarAccent = true,
-            onTap = { onKeyPress?.invoke("key_uservar_Y") }
+        val zPill = registerPill(
+            UtilityPillView(
+                context = context,
+                primaryLabel = "z",
+                isPurpleVarAccent = true,
+                onTap = { onKeyPress?.invoke("key_uservar_Z") }
+            )
         )
-        val zPill = UtilityPillView(
-            context = context,
-            primaryLabel = "z",
-            isPurpleVarAccent = true,
-            onTap = { onKeyPress?.invoke("key_uservar_Z") }
+        val wPill = registerPill(
+            UtilityPillView(
+                context = context,
+                primaryLabel = "w",
+                isPurpleVarAccent = true,
+                onTap = { onKeyPress?.invoke("key_uservar_W") }
+            )
         )
-        val wPill = UtilityPillView(
-            context = context,
-            primaryLabel = "w",
-            isPurpleVarAccent = true,
-            onTap = { onKeyPress?.invoke("key_uservar_W") }
-        )
-        addEqPill = UtilityPillView(
-            context = context,
-            primaryLabel = "+ Ec.",
-            isPurpleVarAccent = true,
-            onTap = { onAddSystemEq?.invoke() }
+        addEqPill = registerPill(
+            UtilityPillView(
+                context = context,
+                primaryLabel = "+ Ec.",
+                isPurpleVarAccent = true,
+                onTap = { onAddSystemEq?.invoke() }
+            )
         )
 
-        systemStrip.addView(exitPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.05f).apply { rightMargin = gap })
-        systemStrip.addView(xPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.85f).apply { rightMargin = gap })
-        systemStrip.addView(yPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.85f).apply { rightMargin = gap })
-        systemStrip.addView(zPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.85f).apply { rightMargin = gap })
-        systemStrip.addView(wPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.85f).apply { rightMargin = gap })
-        systemStrip.addView(addEqPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.05f))
+        systemStrip.addView(xPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.0f).apply { rightMargin = gap })
+        systemStrip.addView(yPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.0f).apply { rightMargin = gap })
+        systemStrip.addView(zPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.0f).apply { rightMargin = gap })
+        systemStrip.addView(wPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.0f).apply { rightMargin = gap })
+        systemStrip.addView(addEqPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.25f))
 
         host.addView(normalStrip, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         host.addView(systemStrip, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
@@ -232,7 +265,15 @@ class KeypadView(context: Context) : LinearLayout(context) {
     private fun buildScientificPad() {
         val rows = listOf(
             listOf(
-                KeySpec("key_shift", KeyStyle.SHIFT, "SHIFT"),
+                KeySpec(
+                    code = "key_sum",
+                    style = KeyStyle.SCI,
+                    primaryLabel = "Σ□",
+                    primaryGlyph = CustomGlyph.SUM_BOX,
+                    shiftCode = "key_prod",
+                    shiftLabel = "Π□",
+                    shiftGlyph = CustomGlyph.PROD_BOX
+                ),
                 KeySpec("key_uservar_X", KeyStyle.VAR_X, "x"),
                 KeySpec("key_eq_sign", KeyStyle.EQ_SIGN, "=", subtitle = "ec."),
                 KeySpec(
@@ -463,11 +504,11 @@ class KeypadView(context: Context) : LinearLayout(context) {
 }
 
 enum class KeyStyle {
-    SHIFT, VAR_X, EQ_SIGN, SCI, NUM, NUM_SCI, NUM_ANS, OP, ACTION, EQUALS
+    VAR_X, EQ_SIGN, SCI, NUM, NUM_SCI, NUM_ANS, OP, ACTION, EQUALS
 }
 
 enum class CustomGlyph {
-    NONE, FRAC_BOX, SQRT_BOX, CBRT_BOX, NTHROOT_BOX, POW_BOX, EXP_BOX, LOG_BASE_BOX, POW10_X, INTEGRAL_BOX
+    NONE, FRAC_BOX, SQRT_BOX, CBRT_BOX, NTHROOT_BOX, POW_BOX, EXP_BOX, LOG_BASE_BOX, POW10_X, INTEGRAL_BOX, SUM_BOX, PROD_BOX
 }
 
 data class KeySpec(
@@ -484,8 +525,8 @@ data class KeySpec(
 
 /**
  * Slim Canvas-drawn pill button for the Touch Utility Strip above the scientific keypad.
- * Supports auto-scaling labels, 120 Hz scale feedback, SHIFT morph, active highlight,
- * direct long-press (~380ms), and swipe-up secondary gesture with gold preview (for ENG <-).
+ * Supports auto-scaling labels, 120 Hz scale feedback, active highlight,
+ * direct long-press (~380ms), and swipe-up secondary gesture with gold preview (for ENG ←).
  */
 private class UtilityPillView(
     context: Context,
@@ -550,7 +591,7 @@ private class UtilityPillView(
     private val longPressRunnable = Runnable {
         if (isKeyPressed && !isSwipedUp && onLongPress != null) {
             hasLongPressed = true
-            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            Theme.performHaptic(this, HapticFeedbackConstants.LONG_PRESS)
             triggerGoldFlash()
             onLongPress.invoke()
         }
@@ -559,6 +600,13 @@ private class UtilityPillView(
     init {
         isClickable = true
         isFocusable = true
+    }
+
+    fun applyTheme() {
+        pressPaint.color = Theme.KEY_PRESS_OVERLAY
+        flashPaint.color = Theme.SHIFT_FLASH_OVERLAY
+        hintPaint.color = Theme.SHIFT_GOLD
+        invalidate()
     }
 
     override fun onDetachedFromWindow() {
@@ -582,6 +630,7 @@ private class UtilityPillView(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!isEnabled) return false
         val slop = dp(12f)
         val canSwipeUp = onLongPress != null && shiftLabel != null && !isShiftMorphed && !hasLongPressed
         when (event.actionMasked) {
@@ -592,7 +641,7 @@ private class UtilityPillView(
                 downRawX = event.rawX
                 downRawY = event.rawY
                 animate().scaleX(0.95f).scaleY(0.95f).translationY(0f).setDuration(55L).start()
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 invalidate()
                 if (onLongPress != null) {
                     postDelayed(longPressRunnable, 380L)
@@ -610,7 +659,7 @@ private class UtilityPillView(
                         isSwipedUp = true
                         parent?.requestDisallowInterceptTouchEvent(true)
                         removeCallbacks(longPressRunnable)
-                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        Theme.performHaptic(this, HapticFeedbackConstants.CLOCK_TICK)
                         animate().scaleX(0.97f).scaleY(0.97f).translationY(-dp(3f)).setDuration(75L).start()
                         invalidate()
                     } else if (isSwipedUp && dyUp < dp(10f)) {
@@ -687,9 +736,11 @@ private class UtilityPillView(
         canvas.drawRoundRect(rectF, radius, radius, bgPaint)
 
         if (isSwipedUp) {
+            flashPaint.color = Theme.SHIFT_FLASH_OVERLAY
             flashPaint.alpha = 52
             canvas.drawRoundRect(rectF, radius, radius, flashPaint)
         } else if (flashAlpha > 0.01f) {
+            flashPaint.color = Theme.SHIFT_FLASH_OVERLAY
             flashPaint.alpha = (flashAlpha * 110f).toInt()
             canvas.drawRoundRect(rectF, radius, radius, flashPaint)
         }
@@ -703,6 +754,7 @@ private class UtilityPillView(
         canvas.drawRoundRect(rectF, radius, radius, rimPaint)
 
         if (isKeyPressed && !isSwipedUp) {
+            pressPaint.color = Theme.KEY_PRESS_OVERLAY
             canvas.drawRoundRect(rectF, radius, radius, pressPaint)
         }
 
@@ -726,6 +778,7 @@ private class UtilityPillView(
         canvas.drawText(label, w * 0.5f, baseline, textPaint)
 
         if (!morphGold && shiftLabel != null) {
+            hintPaint.color = Theme.SHIFT_GOLD
             hintPaint.textSize = min(dp(8.5f), h * 0.25f)
             hintPaint.alpha = 200
             val hfm = hintPaint.fontMetrics
@@ -738,7 +791,7 @@ private class UtilityPillView(
 /**
  * Single lightweight Canvas-drawn calculator key with zero nested views,
  * smooth 120 Hz scale press animation, crisp vector math glyphs,
- * SHIFT gold morphing, direct long-press (~380ms) & swipe-up secondary invocation + gold flash,
+ * direct long-press (~380ms) & swipe-up secondary invocation + gold flash,
  * and dynamic `=` / `Resolver` hero state.
  */
 class CalcKeyView(
@@ -785,7 +838,7 @@ class CalcKeyView(
     private val topSheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = dp(1.0f)
-        color = 0x16FFFFFF
+        color = if (Theme.IS_LIGHT) 0x55FFFFFF else 0x16FFFFFF
     }
     private val pressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -820,7 +873,7 @@ class CalcKeyView(
         override fun run() {
             if (isKeyPressed && spec.repeatable) {
                 hasRepeated = true
-                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                Theme.performHaptic(this@CalcKeyView, HapticFeedbackConstants.CLOCK_TICK)
                 onTrigger(spec.code)
                 postDelayed(this, 75L)
             }
@@ -831,7 +884,7 @@ class CalcKeyView(
         val secCode = spec.shiftCode
         if (isKeyPressed && !isSwipedUp && secCode != null) {
             hasLongPressed = true
-            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            Theme.performHaptic(this, HapticFeedbackConstants.LONG_PRESS)
             triggerGoldFlash()
             dispatchSecondary(secCode)
         }
@@ -840,6 +893,27 @@ class CalcKeyView(
     init {
         isClickable = true
         isFocusable = true
+    }
+
+    fun applyTheme() {
+        pressPaint.color = Theme.KEY_PRESS_OVERLAY
+        flashPaint.color = Theme.SHIFT_FLASH_OVERLAY
+        topSheenPaint.color = if (Theme.IS_LIGHT) 0x55FFFFFF else 0x16FFFFFF
+        rebuildGradients(width, height)
+        invalidate()
+    }
+
+    private fun rebuildGradients(w: Int, h: Int) {
+        if (spec.style == KeyStyle.EQUALS && w > 0 && h > 0) {
+            equalsGradient = LinearGradient(
+                0f, 0f, w.toFloat(), h.toFloat(),
+                Theme.EQUALS_START, Theme.EQUALS_END, Shader.TileMode.CLAMP
+            )
+            resolverGradient = LinearGradient(
+                0f, 0f, w.toFloat(), h.toFloat(),
+                Theme.RESOLVER_START, Theme.RESOLVER_END, Shader.TileMode.CLAMP
+            )
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -857,8 +931,6 @@ class CalcKeyView(
     }
 
     private fun dispatchSecondary(secCode: String) {
-        // If SHIFT is already toggled on, send primary code so Rust maps & clears SHIFT;
-        // otherwise invoke secondary key directly!
         if (indicators.shift) {
             onTrigger(spec.code)
         } else {
@@ -883,16 +955,7 @@ class CalcKeyView(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (spec.style == KeyStyle.EQUALS && w > 0 && h > 0) {
-            equalsGradient = LinearGradient(
-                0f, 0f, w.toFloat(), h.toFloat(),
-                Theme.EQUALS_START, Theme.EQUALS_END, Shader.TileMode.CLAMP
-            )
-            resolverGradient = LinearGradient(
-                0f, 0f, w.toFloat(), h.toFloat(),
-                Theme.RESOLVER_START, Theme.RESOLVER_END, Shader.TileMode.CLAMP
-            )
-        }
+        rebuildGradients(w, h)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -907,7 +970,7 @@ class CalcKeyView(
                 downRawX = event.rawX
                 downRawY = event.rawY
                 animate().scaleX(0.94f).scaleY(0.94f).translationY(0f).setDuration(55L).start()
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 invalidate()
                 if (spec.repeatable) {
                     postDelayed(repeatRunnable, 360L)
@@ -927,7 +990,7 @@ class CalcKeyView(
                         isSwipedUp = true
                         parent?.requestDisallowInterceptTouchEvent(true)
                         removeCallbacks(longPressRunnable)
-                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        Theme.performHaptic(this, HapticFeedbackConstants.CLOCK_TICK)
                         animate().scaleX(0.97f).scaleY(0.97f).translationY(-dp(3f)).setDuration(75L).start()
                         invalidate()
                     } else if (isSwipedUp && dyUp < dp(10f)) {
@@ -994,18 +1057,18 @@ class CalcKeyView(
         val shiftOn = indicators.shift
         val hasSecondaryVisual = spec.shiftLabel != null || spec.shiftGlyph != CustomGlyph.NONE
         val morphShift = (shiftOn || isSwipedUp) && hasSecondaryVisual
-        val activeShiftToggle = spec.style == KeyStyle.SHIFT && shiftOn
-        val dimmed = shiftOn && !morphShift && !activeShiftToggle &&
+        val dimmed = shiftOn && !morphShift &&
             spec.code != "key_equals" && spec.code != "key_ac" && spec.code != "key_del"
 
         val radius = when (spec.style) {
-            KeyStyle.SHIFT, KeyStyle.VAR_X, KeyStyle.EQ_SIGN, KeyStyle.SCI -> dp(12.5f)
+            KeyStyle.VAR_X, KeyStyle.EQ_SIGN, KeyStyle.SCI -> dp(12.5f)
             else -> dp(14f)
         }
         rectF.set(dp(0.6f), dp(0.6f), w - dp(0.6f), h - dp(0.6f))
 
         // 1. Background & rim
         if (spec.style == KeyStyle.EQUALS) {
+            if (equalsGradient == null) rebuildGradients(width, height)
             bgPaint.shader = if (isEquationMode) resolverGradient else equalsGradient
             canvas.drawRoundRect(rectF, radius, radius, bgPaint)
             bgPaint.shader = null
@@ -1017,11 +1080,9 @@ class CalcKeyView(
         } else {
             bgPaint.shader = null
             val (fillColor, rimColor) = when {
-                activeShiftToggle -> Pair(Theme.SHIFT_BG, Theme.SHIFT_GOLD)
                 isSwipedUp -> Pair(Theme.SHIFT_BG, Theme.SHIFT_GOLD)
                 morphShift -> Pair(Theme.SHIFT_BG, Theme.SHIFT_BORDER)
                 else -> when (spec.style) {
-                    KeyStyle.SHIFT -> Pair(Theme.SCI_KEY, Theme.SCI_KEY_RIM)
                     KeyStyle.VAR_X -> Pair(Theme.X_KEY_BG, Theme.X_KEY_RIM)
                     KeyStyle.EQ_SIGN -> Pair(Theme.EQ_KEY_BG, Theme.EQ_KEY_RIM)
                     KeyStyle.SCI -> Pair(Theme.SCI_KEY, Theme.SCI_KEY_RIM)
@@ -1035,9 +1096,11 @@ class CalcKeyView(
             canvas.drawRoundRect(rectF, radius, radius, bgPaint)
 
             if (isSwipedUp) {
+                flashPaint.color = Theme.SHIFT_FLASH_OVERLAY
                 flashPaint.alpha = 56
                 canvas.drawRoundRect(rectF, radius, radius, flashPaint)
             } else if (longPressFlashAlpha > 0.01f) {
+                flashPaint.color = Theme.SHIFT_FLASH_OVERLAY
                 flashPaint.alpha = (longPressFlashAlpha * 120f).toInt()
                 canvas.drawRoundRect(rectF, radius, radius, flashPaint)
             }
@@ -1045,7 +1108,7 @@ class CalcKeyView(
             rimPaint.color = if (isSwipedUp || longPressFlashAlpha > 0.1f) Theme.SHIFT_GOLD else rimColor
             rimPaint.strokeWidth = when {
                 isSwipedUp -> dp(1.55f)
-                morphShift || activeShiftToggle || longPressFlashAlpha > 0.1f -> dp(1.3f)
+                morphShift || longPressFlashAlpha > 0.1f -> dp(1.3f)
                 spec.style == KeyStyle.VAR_X -> dp(1.2f)
                 else -> dp(0.9f)
             }
@@ -1061,12 +1124,13 @@ class CalcKeyView(
         }
 
         if (isKeyPressed && !isSwipedUp) {
+            pressPaint.color = Theme.KEY_PRESS_OVERLAY
             canvas.drawRoundRect(rectF, radius, radius, pressPaint)
         }
 
         val contentAlpha = if (dimmed) 104 else 255
 
-        // 2. Content: Morphed SHIFT / Swipe-Up Preview state vs Normal state
+        // 2. Content: Swipe-Up Preview state vs Normal state
         if (morphShift) {
             drawTopMutedSubLabel(canvas, w, h, dynamicPrimaryOverride ?: spec.primaryLabel)
             val mainY = h * 0.62f
@@ -1085,11 +1149,10 @@ class CalcKeyView(
             }
             val mainColor = when (spec.style) {
                 KeyStyle.EQUALS -> Color.WHITE
-                KeyStyle.SHIFT -> Theme.SHIFT_GOLD
                 KeyStyle.VAR_X -> Theme.X_KEY_TEXT
                 KeyStyle.EQ_SIGN -> Theme.EQ_KEY_TEXT
                 KeyStyle.ACTION -> Theme.ACTION_TEXT
-                KeyStyle.OP -> 0xFFDFCCFF.toInt()
+                KeyStyle.OP -> Theme.OP_KEY_TEXT
                 KeyStyle.NUM_ANS -> Theme.ACCENT_PURPLE
                 else -> Theme.TEXT_PRIMARY
             }
@@ -1102,7 +1165,7 @@ class CalcKeyView(
                 val label = dynamicPrimaryOverride ?: spec.primaryLabel
                 val isLarge = spec.style == KeyStyle.NUM || spec.style == KeyStyle.OP ||
                     spec.style == KeyStyle.EQUALS || spec.style == KeyStyle.VAR_X || spec.style == KeyStyle.EQ_SIGN
-                val isCompact = spec.style == KeyStyle.SHIFT || label.length >= 4
+                val isCompact = label.length >= 4
                 drawMainLabel(
                     canvas = canvas,
                     label = label,
@@ -1137,7 +1200,7 @@ class CalcKeyView(
         val hint = spec.shiftLabel ?: return false
         hintTextPaint.textSize = min(dp(9.8f), h * 0.20f)
         hintTextPaint.color = Theme.SHIFT_GOLD
-        hintTextPaint.alpha = (contentAlpha * 0.82f).toInt()
+        hintTextPaint.alpha = (contentAlpha * 0.85f).toInt()
         hintTextPaint.textAlign = Paint.Align.CENTER
         val fm = hintTextPaint.fontMetrics
         val y = h * 0.23f - (fm.ascent + fm.descent) * 0.5f
@@ -1174,7 +1237,6 @@ class CalcKeyView(
             spec.style == KeyStyle.EQ_SIGN -> min(dp(22f), h * 0.43f)
             spec.style == KeyStyle.OP -> min(dp(23.5f), h * 0.44f)
             isLarge -> min(dp(21.5f), h * 0.41f)
-            spec.style == KeyStyle.SHIFT -> min(dp(12f), h * 0.25f)
             isCompact -> min(dp(14f), h * 0.29f)
             else -> min(dp(16f), h * 0.34f)
         }
@@ -1184,7 +1246,6 @@ class CalcKeyView(
             spec.style == KeyStyle.VAR_X -> AppFonts.monoItalic
             spec.style == KeyStyle.EQ_SIGN -> AppFonts.sansBold
             spec.style == KeyStyle.NUM || spec.style == KeyStyle.OP || spec.style == KeyStyle.EQUALS -> AppFonts.sansSemiBold
-            spec.style == KeyStyle.SHIFT -> AppFonts.sansBold
             else -> AppFonts.sansMedium
         }
         mainTextPaint.color = color
@@ -1368,6 +1429,64 @@ class CalcKeyView(
                 canvas.drawPath(scratchPath, glyphStrokePaint)
 
                 val bx = sx + symW + unit * 0.16f
+                val by = cy - boxSize * 0.5f
+                scratchRect.set(bx, by, bx + boxSize, by + boxSize)
+                canvas.drawRoundRect(scratchRect, unit * 0.12f, unit * 0.12f, glyphFillPaint)
+                canvas.drawRoundRect(scratchRect, unit * 0.12f, unit * 0.12f, glyphStrokePaint)
+            }
+
+            CustomGlyph.SUM_BOX -> {
+                val symW = unit * 0.56f
+                val boxSize = unit * 0.48f
+                val gap = unit * 0.16f
+                val totalW = symW + gap + boxSize
+                val sx = cx - totalW * 0.5f
+                val topY = cy - unit * 0.44f
+                val botY = cy + unit * 0.44f
+
+                scratchPath.reset()
+                scratchPath.moveTo(sx + symW, topY + unit * 0.11f)
+                scratchPath.lineTo(sx + symW, topY)
+                scratchPath.lineTo(sx, topY)
+                scratchPath.lineTo(sx + symW * 0.55f, cy)
+                scratchPath.lineTo(sx, botY)
+                scratchPath.lineTo(sx + symW, botY)
+                scratchPath.lineTo(sx + symW, botY - unit * 0.11f)
+                canvas.drawPath(scratchPath, glyphStrokePaint)
+
+                val bx = sx + symW + gap
+                val by = cy - boxSize * 0.5f
+                scratchRect.set(bx, by, bx + boxSize, by + boxSize)
+                canvas.drawRoundRect(scratchRect, unit * 0.12f, unit * 0.12f, glyphFillPaint)
+                canvas.drawRoundRect(scratchRect, unit * 0.12f, unit * 0.12f, glyphStrokePaint)
+            }
+
+            CustomGlyph.PROD_BOX -> {
+                val symW = unit * 0.60f
+                val boxSize = unit * 0.48f
+                val gap = unit * 0.16f
+                val totalW = symW + gap + boxSize
+                val sx = cx - totalW * 0.5f
+                val topY = cy - unit * 0.44f
+                val botY = cy + unit * 0.44f
+                val leftLegX = sx + symW * 0.22f
+                val rightLegX = sx + symW * 0.78f
+                val foot = symW * 0.14f
+
+                scratchPath.reset()
+                scratchPath.moveTo(sx, topY)
+                scratchPath.lineTo(sx + symW, topY)
+                scratchPath.moveTo(leftLegX, topY)
+                scratchPath.lineTo(leftLegX, botY)
+                scratchPath.moveTo(leftLegX - foot, botY)
+                scratchPath.lineTo(leftLegX + foot, botY)
+                scratchPath.moveTo(rightLegX, topY)
+                scratchPath.lineTo(rightLegX, botY)
+                scratchPath.moveTo(rightLegX - foot, botY)
+                scratchPath.lineTo(rightLegX + foot, botY)
+                canvas.drawPath(scratchPath, glyphStrokePaint)
+
+                val bx = sx + symW + gap
                 val by = cy - boxSize * 0.5f
                 scratchRect.set(bx, by, bx + boxSize, by + boxSize)
                 canvas.drawRoundRect(scratchRect, unit * 0.12f, unit * 0.12f, glyphFillPaint)

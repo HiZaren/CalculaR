@@ -33,8 +33,8 @@ android {
         applicationId = "com.calcular.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 6
-        versionName = "3.1.1"
+        versionCode = 7
+        versionName = "3.2.0"
     }
 
     if (hasReleaseSigning) {
@@ -53,7 +53,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
@@ -72,6 +77,10 @@ android {
         jvmTarget = "17"
     }
 
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = false
@@ -80,4 +89,6 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

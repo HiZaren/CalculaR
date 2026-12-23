@@ -48,18 +48,20 @@ data class MathLayoutResult(
 
     /**
      * Exact 2D hit-test across all laid-out slots and offsets.
-     * Respects nested SlotRect containment (deepest wins) and weights vertical
-     * distance 2.5x heavier than horizontal distance so numerator/denominator
-     * and superscripts never cross-fire.
+     * Strict-matches nested sub-slots (`depth > 0`, deepest wins) without letting the root
+     * slot (`depth == 0`) lock out nearby small sub-slots, then falls through to global
+     * vertically-weighted closest CaretTarget so tapping near small exponents/fractions
+     * reliably enters the sub-slot.
      */
     fun hitTest(x: Float, y: Float): CaretTarget? {
         if (caretTargets.isEmpty()) return null
 
-        // 1. Check strict containment in nested SlotRects (deepest slot wins).
+        // 1. Check strict containment in nested SlotRects ONLY (depth > 0; deepest wins).
         var bestSlotId = -1
-        var bestDepth = -1
+        var bestDepth = 0
         var bestRectArea = Float.MAX_VALUE
         for (sr in slotRects) {
+            if (sr.depth <= 0) continue
             if (sr.rect.contains(x, y)) {
                 val area = sr.rect.width() * sr.rect.height()
                 if (sr.depth > bestDepth || (sr.depth == bestDepth && area < bestRectArea)) {
@@ -70,7 +72,7 @@ data class MathLayoutResult(
             }
         }
 
-        // 2. If inside a specific slot, pick the closest CaretTarget inside that slot.
+        // 2. If inside a nested slot, pick the closest CaretTarget inside that slot.
         if (bestSlotId >= 0) {
             var bestTarget: CaretTarget? = null
             var bestScore = Float.MAX_VALUE
@@ -114,7 +116,9 @@ data class MathLayoutResult(
 /**
  * Pure Android Canvas 2D mathematical layout & vector rendering engine.
  * Supports nested fractions, vector roots, powers, superscript x10^box,
- * log_base(arg), d/dx, vector definite integrals, and exact 2D caret hit-testing.
+ * log_base(arg), d/dx, vector definite integrals, vector Σ/Π big operators,
+ * auto-scaling |...| absolute value bars, auto-scaling parentheses with ghost
+ * closing hints and matching-pair highlight, and exact 2D caret hit-testing.
  */
 class MathLayoutEngine(context: Context) {
 
@@ -145,6 +149,11 @@ class MathLayoutEngine(context: Context) {
 
     private fun dp(v: Float): Float = v * density
 
+    fun refreshTheme() {
+        textPaint.color = Theme.TEXT_PRIMARY
+        strokePaint.color = Theme.TEXT_PRIMARY
+    }
+
     sealed class MathBox {
         abstract val width: Float
         abstract val ascent: Float
@@ -154,17 +163,38 @@ class MathLayoutEngine(context: Context) {
 
     data class LineEntry(
         val nodeIndex: Int,
-        val box: MathBox,
-        var relX: Float = 0f
+        var box: MathBox,
+        var relX: Float = 0f,
+        val isStandaloneLParen: Boolean = false,
+        val isStandaloneRParen: Boolean = false,
+        val isFuncOpener: Boolean = false
+    )
+
+    data class ParenPair(
+        val openEntryIdx: Int,
+        val closeEntryIdx: Int,
+        val openNodeIndex: Int,
+        val closeNodeIndex: Int
+    )
+
+    data class GhostParen(
+        val scaled: Boolean,
+        val topY: Float,
+        val bottomY: Float,
+        val width: Float,
+        val textSize: Float
     )
 
     data class MeasuredLine(
         val entries: List<LineEntry>,
         val startOffset: Int,
         val endOffset: Int,
+        val contentEndX: Float,
         val width: Float,
         val ascent: Float,
         val descent: Float,
+        val parenPairs: List<ParenPair> = emptyList(),
+        val ghostParens: List<GhostParen> = emptyList(),
         var relX: Float = 0f,
         var relBaselineY: Float = 0f
     )
@@ -192,21 +222,58 @@ class MathLayoutEngine(context: Context) {
         override val descent: Float
     ) : MathBox()
 
+    private class ScaledParenBox(
+        val left: Boolean,
+        val textSize: Float,
+        val topY: Float,
+        val bottomY: Float,
+        val color: Int,
+        override val width: Float,
+        override val ascent: Float,
+        override val descent: Float
+    ) : MathBox()
+
     private class FuncBox(
         val prefix: String,
         val sup: String,
         val suffix: String,
         val textSize: Float,
         val supSize: Float,
+        val padL: Float,
         val prefixW: Float,
         val supW: Float,
         val supLift: Float,
+        val suffixW: Float,
+        val scaledParen: Boolean,
+        val parenTopY: Float,
+        val parenBottomY: Float,
         val color: Int,
         val supColor: Int,
         override val width: Float,
         override val ascent: Float,
         override val descent: Float
-    ) : MathBox()
+    ) : MathBox() {
+        fun withScaledParen(parenW: Float, topY: Float, bottomY: Float): FuncBox = FuncBox(
+            prefix = prefix,
+            sup = sup,
+            suffix = suffix,
+            textSize = textSize,
+            supSize = supSize,
+            padL = padL,
+            prefixW = prefixW,
+            supW = supW,
+            supLift = supLift,
+            suffixW = parenW,
+            scaledParen = true,
+            parenTopY = topY,
+            parenBottomY = bottomY,
+            color = color,
+            supColor = supColor,
+            width = prefixW + supW + parenW,
+            ascent = max(ascent, -topY),
+            descent = max(descent, bottomY)
+        )
+    }
 
     private class ConstBox(
         val text: String,
@@ -347,6 +414,46 @@ class MathLayoutEngine(context: Context) {
         override val descent: Float
     ) : MathBox()
 
+    private class BigOpBox(
+        val isProduct: Boolean,
+        val exprBox: SlotBox,
+        val lowerBox: SlotBox,
+        val upperBox: SlotBox,
+        val textSize: Float,
+        val boundSize: Float,
+        val symWidth: Float,
+        val symTopOffsetY: Float,
+        val symBottomOffsetY: Float,
+        val opColWidth: Float,
+        val xWidth: Float,
+        val xEqWidth: Float,
+        val xEqGap: Float,
+        val lowerTotalWidth: Float,
+        val upperOffsetY: Float,
+        val lowerOffsetY: Float,
+        val exprGapX: Float,
+        val opColor: Int,
+        val varColor: Int,
+        override val width: Float,
+        override val ascent: Float,
+        override val descent: Float
+    ) : MathBox()
+
+    private class AbsBox(
+        val bodyBox: SlotBox,
+        val textSize: Float,
+        val padOuter: Float,
+        val barStrokeW: Float,
+        val padInner: Float,
+        val barSlotW: Float,
+        val barTopOffsetY: Float,
+        val barBottomOffsetY: Float,
+        val color: Int,
+        override val width: Float,
+        override val ascent: Float,
+        override val descent: Float
+    ) : MathBox()
+
     fun layout(
         slot: SlotNode,
         baseTextSizePx: Float,
@@ -361,7 +468,8 @@ class MathLayoutEngine(context: Context) {
             depth = 0,
             defaultColor = defaultColor,
             rightAlign = rightAlign,
-            mutedPalette = mutedPalette
+            mutedPalette = mutedPalette,
+            includeGhostRoom = recordTargets
         )
         val targets = if (recordTargets) ArrayList<CaretTarget>(32) else emptyList()
         val rects = if (recordTargets) ArrayList<SlotRect>(8) else emptyList()
@@ -392,9 +500,19 @@ class MathLayoutEngine(context: Context) {
         result: MathLayoutResult,
         originX: Float,
         originY: Float,
-        activeSlotId: Int = -1
+        activeSlotId: Int = -1,
+        cursorSlotId: Int = -1,
+        cursorOffset: Int = -1
     ) {
-        drawSlot(canvas, result.rootBox, originX, originY + result.baselineY, activeSlotId)
+        drawSlot(
+            canvas = canvas,
+            box = result.rootBox,
+            originX = originX,
+            baselineY = originY + result.baselineY,
+            activeSlotId = activeSlotId,
+            cursorSlotId = cursorSlotId,
+            cursorOffset = cursorOffset
+        )
     }
 
     private fun configureFont(size: Float, italic: Boolean = false, bold: Boolean = false) {
@@ -418,7 +536,8 @@ class MathLayoutEngine(context: Context) {
         depth: Int,
         defaultColor: Int,
         rightAlign: Boolean,
-        mutedPalette: Boolean
+        mutedPalette: Boolean,
+        includeGhostRoom: Boolean
     ): SlotBox {
         val (baseAscent, baseDescent) = lineMetrics(textSize)
         if (slot.nodes.isEmpty()) {
@@ -426,10 +545,10 @@ class MathLayoutEngine(context: Context) {
                 val boxW = max(dp(11f), textSize * 0.62f)
                 val boxAsc = textSize * 0.72f
                 val boxDesc = textSize * 0.16f
-                val line = MeasuredLine(emptyList(), 0, 0, boxW, boxAsc, boxDesc)
+                val line = MeasuredLine(emptyList(), 0, 0, boxW, boxW, boxAsc, boxDesc)
                 SlotBox(slot, textSize, depth, listOf(line), true, boxW, boxAsc, boxDesc)
             } else {
-                val line = MeasuredLine(emptyList(), 0, 0, 0f, baseAscent, baseDescent)
+                val line = MeasuredLine(emptyList(), 0, 0, 0f, 0f, baseAscent, baseDescent)
                 SlotBox(slot, textSize, depth, listOf(line), false, 0f, baseAscent, baseDescent)
             }
         }
@@ -439,6 +558,101 @@ class MathLayoutEngine(context: Context) {
         var lineStartOffset = 0
 
         fun finishLine(endOffset: Int) {
+            // Pair matching parentheses on this line and auto-scale tall enclosed expressions
+            val openStack = ArrayDeque<Int>()
+            val parenPairs = ArrayList<ParenPair>()
+            val ghostParens = ArrayList<GhostParen>()
+            val scaleThreshold = textSize * 0.16f
+
+            fun upgradeOpener(openIdx: Int, topY: Float, bottomY: Float, parenW: Float) {
+                val entry = currentEntries[openIdx]
+                val existing = entry.box
+                if (entry.isFuncOpener && existing is FuncBox) {
+                    entry.box = existing.withScaledParen(parenW, topY, bottomY)
+                } else if (entry.isStandaloneLParen) {
+                    entry.box = ScaledParenBox(
+                        left = true,
+                        textSize = textSize,
+                        topY = topY,
+                        bottomY = bottomY,
+                        color = defaultColor,
+                        width = parenW,
+                        ascent = -topY,
+                        descent = bottomY
+                    )
+                }
+            }
+
+            for (idx in currentEntries.indices) {
+                val entry = currentEntries[idx]
+                if (entry.isStandaloneLParen || entry.isFuncOpener) {
+                    openStack.addLast(idx)
+                } else if (entry.isStandaloneRParen && openStack.isNotEmpty()) {
+                    val openIdx = openStack.removeLast()
+                    var encAsc = baseAscent
+                    var encDesc = baseDescent
+                    for (k in (openIdx + 1) until idx) {
+                        val b = currentEntries[k].box
+                        if (b.ascent > encAsc) encAsc = b.ascent
+                        if (b.descent > encDesc) encDesc = b.descent
+                    }
+                    if (encAsc > baseAscent + scaleThreshold || encDesc > baseDescent + scaleThreshold) {
+                        val padY = textSize * 0.04f
+                        val topY = -(encAsc + padY)
+                        val bottomY = encDesc + padY
+                        val parenW = max(textSize * 0.34f, min(textSize * 0.50f, (bottomY - topY) * 0.16f))
+                        upgradeOpener(openIdx, topY, bottomY, parenW)
+                        entry.box = ScaledParenBox(
+                            left = false,
+                            textSize = textSize,
+                            topY = topY,
+                            bottomY = bottomY,
+                            color = defaultColor,
+                            width = parenW,
+                            ascent = -topY,
+                            descent = bottomY
+                        )
+                    }
+                    parenPairs.add(
+                        ParenPair(
+                            openEntryIdx = openIdx,
+                            closeEntryIdx = idx,
+                            openNodeIndex = currentEntries[openIdx].nodeIndex,
+                            closeNodeIndex = entry.nodeIndex
+                        )
+                    )
+                }
+            }
+
+            // Unclosed openers: scale opener if tall and record subtle ghost closing parens
+            if (openStack.isNotEmpty()) {
+                configureFont(textSize)
+                val plainRpW = textPaint.measureText(")")
+                while (openStack.isNotEmpty()) {
+                    val openIdx = openStack.removeLast()
+                    var encAsc = baseAscent
+                    var encDesc = baseDescent
+                    for (k in (openIdx + 1) until currentEntries.size) {
+                        val b = currentEntries[k].box
+                        if (b.ascent > encAsc) encAsc = b.ascent
+                        if (b.descent > encDesc) encDesc = b.descent
+                    }
+                    val needsScale = encAsc > baseAscent + scaleThreshold || encDesc > baseDescent + scaleThreshold
+                    if (needsScale) {
+                        val padY = textSize * 0.04f
+                        val topY = -(encAsc + padY)
+                        val bottomY = encDesc + padY
+                        val parenW = max(textSize * 0.34f, min(textSize * 0.50f, (bottomY - topY) * 0.16f))
+                        upgradeOpener(openIdx, topY, bottomY, parenW)
+                        if (ghostParens.size < 3) {
+                            ghostParens.add(GhostParen(true, topY, bottomY, parenW, textSize))
+                        }
+                    } else if (ghostParens.size < 3) {
+                        ghostParens.add(GhostParen(false, -baseAscent, baseDescent, plainRpW, textSize))
+                    }
+                }
+            }
+
             var x = 0f
             var asc = baseAscent
             var desc = baseDescent
@@ -448,7 +662,29 @@ class MathLayoutEngine(context: Context) {
                 if (entry.box.ascent > asc) asc = entry.box.ascent
                 if (entry.box.descent > desc) desc = entry.box.descent
             }
-            lines.add(MeasuredLine(currentEntries, lineStartOffset, endOffset, x, asc, desc))
+            val contentEndX = x
+            var totalW = contentEndX
+            if (includeGhostRoom && ghostParens.isNotEmpty()) {
+                for (g in ghostParens) {
+                    totalW += g.width
+                    if (-g.topY > asc) asc = -g.topY
+                    if (g.bottomY > desc) desc = g.bottomY
+                }
+            }
+
+            lines.add(
+                MeasuredLine(
+                    entries = currentEntries,
+                    startOffset = lineStartOffset,
+                    endOffset = endOffset,
+                    contentEndX = contentEndX,
+                    width = totalW,
+                    ascent = asc,
+                    descent = desc,
+                    parenPairs = parenPairs,
+                    ghostParens = ghostParens
+                )
+            )
             currentEntries = ArrayList()
         }
 
@@ -458,8 +694,21 @@ class MathLayoutEngine(context: Context) {
                 finishLine(i)
                 lineStartOffset = i + 1
             } else {
-                val measured = measureNode(node, textSize, depth, defaultColor, mutedPalette)
-                currentEntries.add(LineEntry(i, measured))
+                val measured = measureNode(node, textSize, depth, defaultColor, mutedPalette, includeGhostRoom)
+                val isLParen = (node is MathNode.Text && node.text == "(") ||
+                    (node is MathNode.Op && node.text == "(")
+                val isRParen = (node is MathNode.Text && node.text == ")") ||
+                    (node is MathNode.Op && node.text == ")")
+                val isFunc = node is MathNode.Func
+                currentEntries.add(
+                    LineEntry(
+                        nodeIndex = i,
+                        box = measured,
+                        isStandaloneLParen = isLParen,
+                        isStandaloneRParen = isRParen,
+                        isFuncOpener = isFunc
+                    )
+                )
             }
         }
         finishLine(slot.nodes.size)
@@ -491,7 +740,8 @@ class MathLayoutEngine(context: Context) {
         textSize: Float,
         depth: Int,
         defaultColor: Int,
-        mutedPalette: Boolean
+        mutedPalette: Boolean,
+        includeGhostRoom: Boolean
     ): MathBox {
         return when (node) {
             is MathNode.Text -> measureText(node.text, textSize, defaultColor, node.italic, false, 0f, 0f)
@@ -500,14 +750,17 @@ class MathLayoutEngine(context: Context) {
             is MathNode.Func -> measureFunc(node, textSize, defaultColor, mutedPalette)
             is MathNode.Const -> measureConst(node, textSize, defaultColor, mutedPalette)
             is MathNode.Var -> measureVar(node, textSize, defaultColor, mutedPalette)
-            is MathNode.Frac -> measureFrac(node, textSize, depth, defaultColor, mutedPalette)
-            is MathNode.Sqrt -> measureSqrt(null, node.body, textSize, depth, defaultColor, mutedPalette)
-            is MathNode.NthRoot -> measureSqrt(node.index, node.body, textSize, depth, defaultColor, mutedPalette)
-            is MathNode.Pow -> measurePow(node, textSize, depth, defaultColor, mutedPalette)
-            is MathNode.Pow10 -> measurePow10(node, textSize, depth, defaultColor, mutedPalette)
-            is MathNode.LogN -> measureLogN(node, textSize, depth, defaultColor, mutedPalette)
-            is MathNode.Deriv -> measureDeriv(node, textSize, depth, defaultColor, mutedPalette)
-            is MathNode.Integ -> measureInteg(node, textSize, depth, defaultColor, mutedPalette)
+            is MathNode.Frac -> measureFrac(node, textSize, depth, defaultColor, mutedPalette, includeGhostRoom)
+            is MathNode.Sqrt -> measureSqrt(null, node.body, textSize, depth, defaultColor, mutedPalette, includeGhostRoom)
+            is MathNode.NthRoot -> measureSqrt(node.index, node.body, textSize, depth, defaultColor, mutedPalette, includeGhostRoom)
+            is MathNode.Pow -> measurePow(node, textSize, depth, defaultColor, mutedPalette, includeGhostRoom)
+            is MathNode.Pow10 -> measurePow10(node, textSize, depth, defaultColor, mutedPalette, includeGhostRoom)
+            is MathNode.LogN -> measureLogN(node, textSize, depth, defaultColor, mutedPalette, includeGhostRoom)
+            is MathNode.Deriv -> measureDeriv(node, textSize, depth, defaultColor, mutedPalette, includeGhostRoom)
+            is MathNode.Integ -> measureInteg(node, textSize, depth, defaultColor, mutedPalette, includeGhostRoom)
+            is MathNode.Sum -> measureBigOp(false, node.expr, node.lower, node.upper, textSize, depth, defaultColor, mutedPalette, includeGhostRoom)
+            is MathNode.Prod -> measureBigOp(true, node.expr, node.lower, node.upper, textSize, depth, defaultColor, mutedPalette, includeGhostRoom)
+            is MathNode.Abs -> measureAbs(node, textSize, depth, defaultColor, mutedPalette, includeGhostRoom)
             MathNode.Newline -> measureText("", textSize, defaultColor, false, false, 0f, 0f)
         }
     }
@@ -538,16 +791,23 @@ class MathLayoutEngine(context: Context) {
     }
 
     private fun measureOp(text: String, textSize: Float, defaultColor: Int, mutedPalette: Boolean): TextBox {
+        val isWordOp = text == "mod" || text == "nCr" || text == "nPr"
         val isBinarySpaced = text == "+" || text == "−" || text == "-" || text == "×" ||
-            text == "÷" || text == "=" || text == "·" ||
-            text.startsWith("→") || text == "M+" || text == "M−"
-        val pad = if (isBinarySpaced) textSize * 0.14f else textSize * 0.02f
+            text == "÷" || text == "=" || text == "·" || text == "∠" ||
+            isWordOp || text.startsWith("→") || text == "M+" || text == "M−"
+        val pad = when {
+            isWordOp -> textSize * 0.17f
+            text == "∠" -> textSize * 0.10f
+            isBinarySpaced -> textSize * 0.14f
+            else -> textSize * 0.02f
+        }
         val color = when {
             mutedPalette -> defaultColor
             text == "(" || text == ")" || text == "," || text == "." -> defaultColor
             else -> Theme.MATH_OP
         }
-        return measureText(text, textSize, color, italic = false, bold = false, padLeft = pad, padRight = pad)
+        val effectiveSize = if (isWordOp) max(minTextSizePx, textSize * 0.88f) else textSize
+        return measureText(text, effectiveSize, color, italic = false, bold = false, padLeft = pad, padRight = pad)
     }
 
     private fun measureEq(textSize: Float, defaultColor: Int, mutedPalette: Boolean): TextBox {
@@ -556,17 +816,37 @@ class MathLayoutEngine(context: Context) {
         return measureText("=", textSize, color, italic = false, bold = true, padLeft = pad, padRight = pad)
     }
 
-    private fun measureFunc(node: MathNode.Func, textSize: Float, defaultColor: Int, mutedPalette: Boolean): MathBox {
+    private fun measureFunc(node: MathNode.Func, textSize: Float, defaultColor: Int, mutedPalette: Boolean): FuncBox {
         val prefix = node.text.removeSuffix("(")
         val suffix = "("
         val padL = textSize * 0.03f
-        if (node.sup.isEmpty()) {
-            return measureText(prefix + suffix, textSize, defaultColor, italic = false, bold = false, padLeft = padL, padRight = 0f)
-        }
         configureFont(textSize)
         val fm = textPaint.fontMetrics
-        val prefixW = textPaint.measureText(prefix)
+        val prefixTextW = textPaint.measureText(prefix)
         val suffixW = textPaint.measureText(suffix)
+
+        if (node.sup.isEmpty()) {
+            return FuncBox(
+                prefix = prefix,
+                sup = "",
+                suffix = suffix,
+                textSize = textSize,
+                supSize = textSize,
+                padL = padL,
+                prefixW = padL + prefixTextW,
+                supW = 0f,
+                supLift = 0f,
+                suffixW = suffixW,
+                scaledParen = false,
+                parenTopY = fm.ascent,
+                parenBottomY = fm.descent,
+                color = defaultColor,
+                supColor = defaultColor,
+                width = padL + prefixTextW + suffixW,
+                ascent = -fm.ascent,
+                descent = fm.descent
+            )
+        }
 
         val supSize = max(minTextSizePx, textSize * 0.60f)
         configureFont(supSize)
@@ -582,12 +862,17 @@ class MathLayoutEngine(context: Context) {
             suffix = suffix,
             textSize = textSize,
             supSize = supSize,
-            prefixW = padL + prefixW,
+            padL = padL,
+            prefixW = padL + prefixTextW,
             supW = supW,
             supLift = supLift,
+            suffixW = suffixW,
+            scaledParen = false,
+            parenTopY = fm.ascent,
+            parenBottomY = fm.descent,
             color = defaultColor,
             supColor = if (mutedPalette) defaultColor else Theme.MATH_OP,
-            width = padL + prefixW + supW + suffixW,
+            width = padL + prefixTextW + supW + suffixW,
             ascent = ascent,
             descent = descent
         )
@@ -650,12 +935,13 @@ class MathLayoutEngine(context: Context) {
         textSize: Float,
         depth: Int,
         defaultColor: Int,
-        mutedPalette: Boolean
+        mutedPalette: Boolean,
+        includeGhostRoom: Boolean
     ): FracBox {
         val scale = if (depth == 0) 0.80f else 0.84f
         val childSize = max(minTextSizePx, textSize * scale)
-        val numBox = measureSlot(node.num, childSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette)
-        val denBox = measureSlot(node.den, childSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette)
+        val numBox = measureSlot(node.num, childSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
+        val denBox = measureSlot(node.den, childSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
 
         val axisHeight = textSize * 0.30f
         val barThickness = max(dp(1.3f), textSize * 0.062f)
@@ -697,11 +983,12 @@ class MathLayoutEngine(context: Context) {
         textSize: Float,
         depth: Int,
         defaultColor: Int,
-        mutedPalette: Boolean
+        mutedPalette: Boolean,
+        includeGhostRoom: Boolean
     ): SqrtBox {
         val bodyScale = if (depth >= 2) 0.92f else 1.0f
         val bodySize = max(minTextSizePx, textSize * bodyScale)
-        val bodyBox = measureSlot(bodySlot, bodySize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette)
+        val bodyBox = measureSlot(bodySlot, bodySize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
 
         val strokeW = max(dp(1.4f), textSize * 0.064f)
         val topPad = textSize * 0.17f
@@ -710,6 +997,7 @@ class MathLayoutEngine(context: Context) {
 
         val topOffsetY = -(bodyBox.ascent + topPad)
         val bottomOffsetY = bodyBox.descent + textSize * 0.02f
+        val midOffsetY = topOffsetY + (bottomOffsetY - topOffsetY) * 0.58f
 
         var indexBox: SlotBox? = null
         var indexShiftX = 0f
@@ -718,11 +1006,13 @@ class MathLayoutEngine(context: Context) {
 
         if (indexSlot != null) {
             val idxSize = max(minTextSizePx * 0.9f, textSize * 0.56f)
-            val idx = measureSlot(indexSlot, idxSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette)
+            val idx = measureSlot(indexSlot, idxSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
             indexBox = idx
             indexShiftX = max(textSize * 0.06f, idx.width - hookW * 0.44f)
-            indexOffsetY = -(textSize * 0.44f + idx.descent)
-            ascent = max(ascent, -indexOffsetY + idx.ascent)
+            // Seat the index cleanly in the radical hook pocket above midOffsetY regardless of radicand height
+            val pocketGap = max(dp(2.0f), textSize * 0.08f)
+            indexOffsetY = midOffsetY - pocketGap - idx.descent
+            ascent = max(ascent, -indexOffsetY + idx.ascent + strokeW * 0.5f)
         }
 
         val totalWidth = indexShiftX + hookW + bodyBox.width + rightPad
@@ -751,11 +1041,12 @@ class MathLayoutEngine(context: Context) {
         textSize: Float,
         depth: Int,
         defaultColor: Int,
-        mutedPalette: Boolean
+        mutedPalette: Boolean,
+        includeGhostRoom: Boolean
     ): PowBox {
-        val baseBox = measureSlot(node.base, textSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette)
+        val baseBox = measureSlot(node.base, textSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
         val expSize = max(minTextSizePx, textSize * 0.68f)
-        val expBox = measureSlot(node.exp, expSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette)
+        val expBox = measureSlot(node.exp, expSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
 
         val axisHeight = textSize * 0.30f
         val idealLift = max(
@@ -784,7 +1075,8 @@ class MathLayoutEngine(context: Context) {
         textSize: Float,
         depth: Int,
         defaultColor: Int,
-        mutedPalette: Boolean
+        mutedPalette: Boolean,
+        includeGhostRoom: Boolean
     ): Pow10Box {
         val padLeft = textSize * 0.08f
         val timesGap = textSize * 0.05f
@@ -798,7 +1090,7 @@ class MathLayoutEngine(context: Context) {
         val tenW = textPaint.measureText("10")
 
         val expSize = max(minTextSizePx, textSize * 0.68f)
-        val expBox = measureSlot(node.exp, expSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette)
+        val expBox = measureSlot(node.exp, expSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
 
         val axisHeight = textSize * 0.30f
         val idealLift = max(
@@ -833,7 +1125,8 @@ class MathLayoutEngine(context: Context) {
         textSize: Float,
         depth: Int,
         defaultColor: Int,
-        mutedPalette: Boolean
+        mutedPalette: Boolean,
+        includeGhostRoom: Boolean
     ): LogNBox {
         configureFont(textSize)
         val fm = textPaint.fontMetrics
@@ -842,8 +1135,8 @@ class MathLayoutEngine(context: Context) {
         val logW = textPaint.measureText("log")
 
         val subSize = max(minTextSizePx * 0.95f, textSize * 0.62f)
-        val baseBox = measureSlot(node.base, subSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette)
-        val argBox = measureSlot(node.arg, textSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette)
+        val baseBox = measureSlot(node.base, subSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
+        val argBox = measureSlot(node.arg, textSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
 
         val baseOffsetY = max(textSize * 0.28f, baseBox.ascent - textSize * 0.12f)
         val parenW = max(textSize * 0.30f, min(textSize * 0.44f, argBox.height * 0.16f))
@@ -875,7 +1168,8 @@ class MathLayoutEngine(context: Context) {
         textSize: Float,
         depth: Int,
         defaultColor: Int,
-        mutedPalette: Boolean
+        mutedPalette: Boolean,
+        includeGhostRoom: Boolean
     ): DerivBox {
         val dSize = max(minTextSizePx, textSize * 0.70f)
         configureFont(dSize)
@@ -895,14 +1189,14 @@ class MathLayoutEngine(context: Context) {
         val dDenOffsetY = dBarOffsetY + barGap + dAsc
         val dFracW = max(dNumW, dDenW) + textSize * 0.22f
 
-        val exprBox = measureSlot(node.expr, textSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette)
+        val exprBox = measureSlot(node.expr, textSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
         val (baseAsc, baseDesc) = lineMetrics(textSize)
         val parenW = max(textSize * 0.30f, min(textSize * 0.44f, exprBox.height * 0.16f))
         val evalTopY = -max(max(baseAsc, exprBox.ascent), -dNumOffsetY + dAsc)
         val evalBottomY = max(max(baseDesc, exprBox.descent), dDenOffsetY + dDesc)
 
         val atSize = max(minTextSizePx * 0.95f, textSize * 0.64f)
-        val atBox = measureSlot(node.at, atSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette)
+        val atBox = measureSlot(node.at, atSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
         configureFont(atSize, italic = true)
         val eqXW = textPaint.measureText("x")
         configureFont(atSize)
@@ -947,21 +1241,35 @@ class MathLayoutEngine(context: Context) {
         textSize: Float,
         depth: Int,
         defaultColor: Int,
-        mutedPalette: Boolean
+        mutedPalette: Boolean,
+        includeGhostRoom: Boolean
     ): IntegBox {
-        val exprBox = measureSlot(node.expr, textSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette)
+        val exprBox = measureSlot(node.expr, textSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
         val boundSize = max(minTextSizePx * 0.9f, textSize * 0.56f)
-        val upperBox = measureSlot(node.upper, boundSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette)
-        val lowerBox = measureSlot(node.lower, boundSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette)
+        val upperBox = measureSlot(node.upper, boundSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
+        val lowerBox = measureSlot(node.lower, boundSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
 
-        val symAscent = max(exprBox.ascent + textSize * 0.28f, textSize * 1.15f)
-        val symDescent = max(exprBox.descent + textSize * 0.24f, textSize * 0.56f)
-        val symWidth = max(textSize * 0.50f, min(textSize * 0.72f, (symAscent + symDescent) * 0.28f))
+        var symAscent = max(exprBox.ascent + textSize * 0.28f, textSize * 1.15f)
+        var symDescent = max(exprBox.descent + textSize * 0.24f, textSize * 0.56f)
 
-        val boundsGapX = textSize * 0.04f
+        // Prevent tall fraction bounds from ever colliding vertically around the math axis
+        val axisOffsetY = -textSize * 0.30f
+        val halfGap = max(dp(3.0f), textSize * 0.14f)
+        val naturalUpperY = -(symAscent - upperBox.ascent * 0.35f)
+        val maxAllowedUpperY = axisOffsetY - halfGap - upperBox.descent
+        val upperOffsetY = min(naturalUpperY, maxAllowedUpperY)
+
+        val naturalLowerY = symDescent - lowerBox.descent * 0.35f
+        val minAllowedLowerY = axisOffsetY + halfGap + lowerBox.ascent
+        val lowerOffsetY = max(naturalLowerY, minAllowedLowerY)
+
+        // Expand integral height to gracefully frame tall bounds
+        symAscent = max(symAscent, -upperOffsetY + upperBox.ascent * 0.45f)
+        symDescent = max(symDescent, lowerOffsetY + lowerBox.descent * 0.45f)
+        val symWidth = max(textSize * 0.50f, min(textSize * 0.78f, (symAscent + symDescent) * 0.28f))
+
+        val boundsGapX = textSize * 0.05f
         val boundsWidth = max(upperBox.width, lowerBox.width)
-        val upperOffsetY = -(symAscent - upperBox.ascent * 0.45f)
-        val lowerOffsetY = symDescent - lowerBox.descent * 0.35f
 
         val exprGapX = textSize * 0.14f
         val dxGapX = textSize * 0.16f
@@ -971,8 +1279,8 @@ class MathLayoutEngine(context: Context) {
         val xWidth = textPaint.measureText("x")
 
         val totalW = symWidth + boundsGapX + boundsWidth + exprGapX + exprBox.width + dxGapX + dWidth + xWidth + textSize * 0.08f
-        val ascent = max(max(symAscent, exprBox.ascent), -upperOffsetY + upperBox.ascent)
-        val descent = max(max(symDescent, exprBox.descent), lowerOffsetY + lowerBox.descent)
+        val ascent = max(max(symAscent, exprBox.ascent), -upperOffsetY + upperBox.ascent + textSize * 0.04f)
+        val descent = max(max(symDescent, exprBox.descent), lowerOffsetY + lowerBox.descent + textSize * 0.04f)
 
         return IntegBox(
             exprBox = exprBox,
@@ -1000,6 +1308,114 @@ class MathLayoutEngine(context: Context) {
         )
     }
 
+    private fun measureBigOp(
+        isProduct: Boolean,
+        exprSlot: SlotNode,
+        lowerSlot: SlotNode,
+        upperSlot: SlotNode,
+        textSize: Float,
+        depth: Int,
+        defaultColor: Int,
+        mutedPalette: Boolean,
+        includeGhostRoom: Boolean
+    ): BigOpBox {
+        val exprBox = measureSlot(exprSlot, textSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
+        val boundSize = max(minTextSizePx * 0.88f, textSize * 0.56f)
+        val upperBox = measureSlot(upperSlot, boundSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
+        val lowerBox = measureSlot(lowerSlot, boundSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
+
+        configureFont(boundSize, italic = true)
+        val xW = textPaint.measureText("x")
+        val xFm = textPaint.fontMetrics
+        configureFont(boundSize)
+        val eqW = textPaint.measureText("=")
+        val xEqW = xW + eqW
+        val xEqGap = textSize * 0.03f
+        val xEqAsc = -xFm.ascent
+        val xEqDesc = xFm.descent
+
+        val lowerTotalW = xEqW + xEqGap + lowerBox.width
+        val lowerAsc = max(xEqAsc, lowerBox.ascent)
+        val lowerDesc = max(xEqDesc, lowerBox.descent)
+
+        val axisHeight = textSize * 0.30f
+        val halfH = max(textSize * 0.60f, min(textSize * 0.90f, exprBox.height * 0.44f))
+        val symTopOffsetY = -(axisHeight + halfH)
+        val symBottomOffsetY = -axisHeight + halfH
+        val symH = symBottomOffsetY - symTopOffsetY
+        val symW = symH * if (isProduct) 0.78f else 0.74f
+
+        val boundGapY = max(dp(2.5f), textSize * 0.12f)
+        val upperOffsetY = symTopOffsetY - boundGapY - upperBox.descent
+        val lowerOffsetY = symBottomOffsetY + boundGapY + lowerAsc
+
+        val opColW = max(symW, max(upperBox.width, lowerTotalW))
+        val exprGapX = textSize * 0.18f
+        val totalW = opColW + exprGapX + exprBox.width + textSize * 0.06f
+
+        val (baseAsc, baseDesc) = lineMetrics(textSize)
+        val ascent = max(max(baseAsc, exprBox.ascent), max(-symTopOffsetY, -upperOffsetY + upperBox.ascent) + textSize * 0.04f)
+        val descent = max(max(baseDesc, exprBox.descent), max(symBottomOffsetY, lowerOffsetY + lowerDesc) + textSize * 0.04f)
+
+        return BigOpBox(
+            isProduct = isProduct,
+            exprBox = exprBox,
+            lowerBox = lowerBox,
+            upperBox = upperBox,
+            textSize = textSize,
+            boundSize = boundSize,
+            symWidth = symW,
+            symTopOffsetY = symTopOffsetY,
+            symBottomOffsetY = symBottomOffsetY,
+            opColWidth = opColW,
+            xWidth = xW,
+            xEqWidth = xEqW,
+            xEqGap = xEqGap,
+            lowerTotalWidth = lowerTotalW,
+            upperOffsetY = upperOffsetY,
+            lowerOffsetY = lowerOffsetY,
+            exprGapX = exprGapX,
+            opColor = if (mutedPalette) defaultColor else Theme.MATH_OP,
+            varColor = if (mutedPalette) defaultColor else Theme.MATH_VAR,
+            width = totalW,
+            ascent = ascent,
+            descent = descent
+        )
+    }
+
+    private fun measureAbs(
+        node: MathNode.Abs,
+        textSize: Float,
+        depth: Int,
+        defaultColor: Int,
+        mutedPalette: Boolean,
+        includeGhostRoom: Boolean
+    ): AbsBox {
+        val bodyBox = measureSlot(node.body, textSize, depth + 1, defaultColor, rightAlign = false, mutedPalette = mutedPalette, includeGhostRoom = includeGhostRoom)
+        val (baseAsc, baseDesc) = lineMetrics(textSize)
+        val padOuter = textSize * 0.07f
+        val barStrokeW = max(dp(1.4f), textSize * 0.062f)
+        val padInner = textSize * 0.14f
+        val barSlotW = padOuter + barStrokeW + padInner
+        val barTopOffsetY = -max(baseAsc, bodyBox.ascent + textSize * 0.04f)
+        val barBottomOffsetY = max(baseDesc, bodyBox.descent + textSize * 0.04f)
+
+        return AbsBox(
+            bodyBox = bodyBox,
+            textSize = textSize,
+            padOuter = padOuter,
+            barStrokeW = barStrokeW,
+            padInner = padInner,
+            barSlotW = barSlotW,
+            barTopOffsetY = barTopOffsetY,
+            barBottomOffsetY = barBottomOffsetY,
+            color = defaultColor,
+            width = barSlotW + bodyBox.width + barSlotW,
+            ascent = -barTopOffsetY + textSize * 0.02f,
+            descent = barBottomOffsetY + textSize * 0.02f
+        )
+    }
+
     // -------------------------------------------------------------------------
     // Caret target & SlotRect collection
     // -------------------------------------------------------------------------
@@ -1012,17 +1428,16 @@ class MathLayoutEngine(context: Context) {
         rects: ArrayList<SlotRect>
     ) {
         val slotId = box.slot.slotId
-        if (slotId >= 0) {
-            val padX = if (box.depth > 0) dp(3f) else dp(12f)
-            val padY = if (box.depth > 0) dp(3f) else dp(10f)
+        if (slotId >= 0 && box.depth > 0) {
+            val pad = dp(6f)
             rects.add(
                 SlotRect(
                     slotId = slotId,
                     rect = RectF(
-                        originX - padX,
-                        baselineY - box.ascent - padY,
-                        originX + box.width + padX,
-                        baselineY + box.descent + padY
+                        originX - pad,
+                        baselineY - box.ascent - pad,
+                        originX + box.width + pad,
+                        baselineY + box.descent + pad
                     ),
                     depth = box.depth
                 )
@@ -1162,6 +1577,20 @@ class MathLayoutEngine(context: Context) {
                 collectTargets(box.exprBox, exprX, baselineY, targets, rects)
             }
 
+            is BigOpBox -> {
+                val upperX = x + (box.opColWidth - box.upperBox.width) * 0.5f
+                collectTargets(box.upperBox, upperX, baselineY + box.upperOffsetY, targets, rects)
+                val lowerRowX = x + (box.opColWidth - box.lowerTotalWidth) * 0.5f
+                val lowerSlotX = lowerRowX + box.xEqWidth + box.xEqGap
+                collectTargets(box.lowerBox, lowerSlotX, baselineY + box.lowerOffsetY, targets, rects)
+                val exprX = x + box.opColWidth + box.exprGapX
+                collectTargets(box.exprBox, exprX, baselineY, targets, rects)
+            }
+
+            is AbsBox -> {
+                collectTargets(box.bodyBox, x + box.barSlotW, baselineY, targets, rects)
+            }
+
             else -> Unit
         }
     }
@@ -1175,7 +1604,9 @@ class MathLayoutEngine(context: Context) {
         box: SlotBox,
         originX: Float,
         baselineY: Float,
-        activeSlotId: Int
+        activeSlotId: Int,
+        cursorSlotId: Int,
+        cursorOffset: Int
     ) {
         if (box.isEmptyPlaceholder) {
             val isActive = activeSlotId >= 0 && activeSlotId == box.slot.slotId
@@ -1197,13 +1628,84 @@ class MathLayoutEngine(context: Context) {
             return
         }
 
+        val checkMatch = cursorSlotId >= 0 && cursorSlotId == box.slot.slotId && cursorOffset >= 0
         for (line in box.lines) {
             val lineX = originX + line.relX
             val lineBaseY = baselineY + line.relBaselineY
-            for (entry in line.entries) {
-                drawNodeBox(canvas, entry.box, lineX + entry.relX, lineBaseY, activeSlotId)
+
+            var highlightOpenIdx = -1
+            var highlightCloseIdx = -1
+            if (checkMatch && line.parenPairs.isNotEmpty()) {
+                var matched: ParenPair? = null
+                val beforeNode = cursorOffset - 1
+                for (p in line.parenPairs) {
+                    if (p.openNodeIndex == beforeNode || p.closeNodeIndex == beforeNode) {
+                        matched = p
+                        break
+                    }
+                }
+                if (matched == null) {
+                    for (p in line.parenPairs) {
+                        if (p.openNodeIndex == cursorOffset || p.closeNodeIndex == cursorOffset) {
+                            matched = p
+                            break
+                        }
+                    }
+                }
+                if (matched != null) {
+                    highlightOpenIdx = matched.openEntryIdx
+                    highlightCloseIdx = matched.closeEntryIdx
+                }
+            }
+
+            for (idx in line.entries.indices) {
+                val entry = line.entries[idx]
+                val isHighlighted = idx == highlightOpenIdx || idx == highlightCloseIdx
+                drawNodeBox(
+                    canvas = canvas,
+                    box = entry.box,
+                    x = lineX + entry.relX,
+                    baselineY = lineBaseY,
+                    activeSlotId = activeSlotId,
+                    cursorSlotId = cursorSlotId,
+                    cursorOffset = cursorOffset,
+                    highlightParen = isHighlighted
+                )
+            }
+
+            // Draw subtle muted ghost closing parentheses for unclosed openers while editing
+            if (activeSlotId >= 0 && line.ghostParens.isNotEmpty()) {
+                val ghostColor = Theme.withAlpha(Theme.TEXT_MUTED, if (Theme.IS_LIGHT) 135 else 115)
+                var gx = lineX + line.contentEndX
+                for (g in line.ghostParens) {
+                    if (g.scaled) {
+                        drawScaledParen(
+                            canvas = canvas,
+                            left = false,
+                            x = gx,
+                            width = g.width,
+                            topY = lineBaseY + g.topY,
+                            bottomY = lineBaseY + g.bottomY,
+                            strokeW = max(dp(1.2f), g.textSize * 0.052f),
+                            color = ghostColor
+                        )
+                    } else {
+                        configureFont(g.textSize)
+                        textPaint.color = ghostColor
+                        canvas.drawText(")", gx, lineBaseY, textPaint)
+                    }
+                    gx += g.width
+                }
             }
         }
+    }
+
+    private fun drawParenHighlightBg(canvas: Canvas, left: Float, top: Float, right: Float, bottom: Float) {
+        val padX = dp(1.2f)
+        val padY = dp(1.2f)
+        scratchRect.set(left - padX, top - padY, right + padX, bottom + padY)
+        fillPaint.color = Theme.withAlpha(Theme.ACCENT_PURPLE, if (Theme.IS_LIGHT) 38 else 52)
+        canvas.drawRoundRect(scratchRect, dp(4f), dp(4f), fillPaint)
     }
 
     private fun drawNodeBox(
@@ -1211,29 +1713,84 @@ class MathLayoutEngine(context: Context) {
         box: MathBox,
         x: Float,
         baselineY: Float,
-        activeSlotId: Int
+        activeSlotId: Int,
+        cursorSlotId: Int,
+        cursorOffset: Int,
+        highlightParen: Boolean
     ) {
         when (box) {
             is TextBox -> {
-                configureFont(box.textSize, italic = box.italic, bold = box.bold)
-                textPaint.color = box.color
+                if (highlightParen) {
+                    drawParenHighlightBg(canvas, x, baselineY - box.ascent, x + box.width, baselineY + box.descent)
+                }
+                configureFont(box.textSize, italic = box.italic, bold = box.bold || highlightParen)
+                textPaint.color = if (highlightParen) Theme.ACCENT_PURPLE else box.color
                 canvas.drawText(box.text, x + box.padLeft, baselineY, textPaint)
             }
 
+            is ScaledParenBox -> {
+                val topY = baselineY + box.topY
+                val botY = baselineY + box.bottomY
+                if (highlightParen) {
+                    drawParenHighlightBg(canvas, x, topY, x + box.width, botY)
+                }
+                val baseStroke = max(dp(1.25f), box.textSize * 0.056f)
+                drawScaledParen(
+                    canvas = canvas,
+                    left = box.left,
+                    x = x,
+                    width = box.width,
+                    topY = topY,
+                    bottomY = botY,
+                    strokeW = if (highlightParen) baseStroke * 1.2f else baseStroke,
+                    color = if (highlightParen) Theme.ACCENT_PURPLE else box.color
+                )
+            }
+
             is FuncBox -> {
-                val padL = box.textSize * 0.03f
                 configureFont(box.textSize)
                 textPaint.color = box.color
-                canvas.drawText(box.prefix, x + padL, baselineY, textPaint)
+                canvas.drawText(box.prefix, x + box.padL, baselineY, textPaint)
 
-                configureFont(box.supSize)
-                textPaint.color = box.supColor
-                canvas.drawText(box.sup, x + box.prefixW, baselineY - box.supLift, textPaint)
+                if (box.sup.isNotEmpty()) {
+                    configureFont(box.supSize)
+                    textPaint.color = box.supColor
+                    canvas.drawText(box.sup, x + box.prefixW, baselineY - box.supLift, textPaint)
+                }
 
                 if (box.suffix.isNotEmpty()) {
-                    configureFont(box.textSize)
-                    textPaint.color = box.color
-                    canvas.drawText(box.suffix, x + box.prefixW + box.supW, baselineY, textPaint)
+                    val parenX = x + box.prefixW + box.supW
+                    if (box.scaledParen) {
+                        val topY = baselineY + box.parenTopY
+                        val botY = baselineY + box.parenBottomY
+                        if (highlightParen) {
+                            drawParenHighlightBg(canvas, parenX, topY, parenX + box.suffixW, botY)
+                        }
+                        val baseStroke = max(dp(1.25f), box.textSize * 0.056f)
+                        drawScaledParen(
+                            canvas = canvas,
+                            left = true,
+                            x = parenX,
+                            width = box.suffixW,
+                            topY = topY,
+                            bottomY = botY,
+                            strokeW = if (highlightParen) baseStroke * 1.2f else baseStroke,
+                            color = if (highlightParen) Theme.ACCENT_PURPLE else box.color
+                        )
+                    } else {
+                        if (highlightParen) {
+                            drawParenHighlightBg(
+                                canvas,
+                                parenX,
+                                baselineY + box.parenTopY,
+                                parenX + box.suffixW,
+                                baselineY + box.parenBottomY
+                            )
+                        }
+                        configureFont(box.textSize, bold = highlightParen)
+                        textPaint.color = if (highlightParen) Theme.ACCENT_PURPLE else box.color
+                        canvas.drawText(box.suffix, parenX, baselineY, textPaint)
+                    }
                 }
             }
 
@@ -1253,8 +1810,8 @@ class MathLayoutEngine(context: Context) {
                 val barCenterX = (barLeft + barRight) * 0.5f
                 val barY = baselineY - box.axisHeight
 
-                drawSlot(canvas, box.numBox, barCenterX - box.numBox.width * 0.5f, baselineY + box.numOffsetY, activeSlotId)
-                drawSlot(canvas, box.denBox, barCenterX - box.denBox.width * 0.5f, baselineY + box.denOffsetY, activeSlotId)
+                drawSlot(canvas, box.numBox, barCenterX - box.numBox.width * 0.5f, baselineY + box.numOffsetY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.denBox, barCenterX - box.denBox.width * 0.5f, baselineY + box.denOffsetY, activeSlotId, cursorSlotId, cursorOffset)
 
                 strokePaint.color = box.color
                 strokePaint.strokeWidth = box.barThickness
@@ -1264,7 +1821,7 @@ class MathLayoutEngine(context: Context) {
             is SqrtBox -> {
                 box.indexBox?.let { idx ->
                     val idxX = max(x, x + box.indexShiftX + box.hookWidth * 0.44f - idx.width)
-                    drawSlot(canvas, idx, idxX, baselineY + box.indexOffsetY, activeSlotId)
+                    drawSlot(canvas, idx, idxX, baselineY + box.indexOffsetY, activeSlotId, cursorSlotId, cursorOffset)
                 }
 
                 val rx = x + box.indexShiftX
@@ -1285,12 +1842,12 @@ class MathLayoutEngine(context: Context) {
                 strokePaint.strokeWidth = box.strokeWidth
                 canvas.drawPath(scratchPath, strokePaint)
 
-                drawSlot(canvas, box.bodyBox, bodyX, baselineY, activeSlotId)
+                drawSlot(canvas, box.bodyBox, bodyX, baselineY, activeSlotId, cursorSlotId, cursorOffset)
             }
 
             is PowBox -> {
-                drawSlot(canvas, box.baseBox, x, baselineY, activeSlotId)
-                drawSlot(canvas, box.expBox, x + box.baseBox.width + box.gap, baselineY + box.expOffsetY, activeSlotId)
+                drawSlot(canvas, box.baseBox, x, baselineY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.expBox, x + box.baseBox.width + box.gap, baselineY + box.expOffsetY, activeSlotId, cursorSlotId, cursorOffset)
             }
 
             is Pow10Box -> {
@@ -1304,7 +1861,7 @@ class MathLayoutEngine(context: Context) {
                 canvas.drawText("10", tenX, baselineY, textPaint)
 
                 val expX = tenX + box.tenWidth + box.expGap
-                drawSlot(canvas, box.expBox, expX, baselineY + box.expOffsetY, activeSlotId)
+                drawSlot(canvas, box.expBox, expX, baselineY + box.expOffsetY, activeSlotId, cursorSlotId, cursorOffset)
             }
 
             is LogNBox -> {
@@ -1314,7 +1871,7 @@ class MathLayoutEngine(context: Context) {
                 canvas.drawText("log", logX, baselineY, textPaint)
 
                 val baseX = logX + box.logWidth
-                drawSlot(canvas, box.baseBox, baseX, baselineY + box.baseOffsetY, activeSlotId)
+                drawSlot(canvas, box.baseBox, baseX, baselineY + box.baseOffsetY, activeSlotId, cursorSlotId, cursorOffset)
 
                 val lpX = baseX + box.baseBox.width + box.textSize * 0.04f
                 drawScaledParen(
@@ -1329,7 +1886,7 @@ class MathLayoutEngine(context: Context) {
                 )
 
                 val argX = lpX + box.parenW
-                drawSlot(canvas, box.argBox, argX, baselineY, activeSlotId)
+                drawSlot(canvas, box.argBox, argX, baselineY, activeSlotId, cursorSlotId, cursorOffset)
 
                 drawScaledParen(
                     canvas,
@@ -1368,18 +1925,16 @@ class MathLayoutEngine(context: Context) {
                 drawScaledParen(canvas, true, lpX, box.parenW, topY, botY, strokeW, box.mainColor)
 
                 val exprX = lpX + box.parenW
-                drawSlot(canvas, box.exprBox, exprX, baselineY, activeSlotId)
+                drawSlot(canvas, box.exprBox, exprX, baselineY, activeSlotId, cursorSlotId, cursorOffset)
 
                 val rpX = exprX + box.exprBox.width
                 drawScaledParen(canvas, false, rpX, box.parenW, topY, botY, strokeW, box.mainColor)
 
-                // Evaluation bar |
                 val barX = rpX + box.parenW + box.textSize * 0.07f
                 strokePaint.color = box.opColor
                 strokePaint.strokeWidth = strokeW
                 canvas.drawLine(barX, topY, barX, botY, strokePaint)
 
-                // Subscript x=at
                 val xEqX = barX + box.textSize * 0.07f
                 val atBaseY = baselineY + box.atOffsetY
                 configureFont(box.atSize, italic = true)
@@ -1390,7 +1945,7 @@ class MathLayoutEngine(context: Context) {
                 textPaint.color = box.opColor
                 canvas.drawText("=", xEqX + xW, atBaseY, textPaint)
 
-                drawSlot(canvas, box.atBox, xEqX + box.xEqWidth, atBaseY, activeSlotId)
+                drawSlot(canvas, box.atBox, xEqX + box.xEqWidth, atBaseY, activeSlotId, cursorSlotId, cursorOffset)
             }
 
             is IntegBox -> {
@@ -1405,11 +1960,11 @@ class MathLayoutEngine(context: Context) {
                 )
 
                 val boundsX = x + box.symWidth + box.boundsGapX
-                drawSlot(canvas, box.upperBox, boundsX, baselineY + box.upperOffsetY, activeSlotId)
-                drawSlot(canvas, box.lowerBox, boundsX, baselineY + box.lowerOffsetY, activeSlotId)
+                drawSlot(canvas, box.upperBox, boundsX, baselineY + box.upperOffsetY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.lowerBox, boundsX, baselineY + box.lowerOffsetY, activeSlotId, cursorSlotId, cursorOffset)
 
                 val exprX = boundsX + box.boundsWidth + box.exprGapX
-                drawSlot(canvas, box.exprBox, exprX, baselineY, activeSlotId)
+                drawSlot(canvas, box.exprBox, exprX, baselineY, activeSlotId, cursorSlotId, cursorOffset)
 
                 val dxX = exprX + box.exprBox.width + box.dxGapX
                 configureFont(box.textSize)
@@ -1420,7 +1975,58 @@ class MathLayoutEngine(context: Context) {
                 canvas.drawText("x", dxX + box.dWidth, baselineY, textPaint)
             }
 
-            is SlotBox -> drawSlot(canvas, box, x, baselineY, activeSlotId)
+            is BigOpBox -> {
+                val symX = x + (box.opColWidth - box.symWidth) * 0.5f
+                val symTopY = baselineY + box.symTopOffsetY
+                val symBotY = baselineY + box.symBottomOffsetY
+                val strokeW = max(dp(1.65f), box.textSize * 0.072f)
+                if (box.isProduct) {
+                    drawPiSymbol(canvas, symX, box.symWidth, symTopY, symBotY, strokeW, box.opColor)
+                } else {
+                    drawSigmaSymbol(canvas, symX, box.symWidth, symTopY, symBotY, strokeW, box.opColor)
+                }
+
+                // Upper bound centered above Σ / Π
+                val upperX = x + (box.opColWidth - box.upperBox.width) * 0.5f
+                drawSlot(canvas, box.upperBox, upperX, baselineY + box.upperOffsetY, activeSlotId, cursorSlotId, cursorOffset)
+
+                // Lower bound `x = <lower>` centered below Σ / Π
+                val lowerRowX = x + (box.opColWidth - box.lowerTotalWidth) * 0.5f
+                val lowerBaseY = baselineY + box.lowerOffsetY
+                configureFont(box.boundSize, italic = true)
+                textPaint.color = box.varColor
+                canvas.drawText("x", lowerRowX, lowerBaseY, textPaint)
+                configureFont(box.boundSize)
+                textPaint.color = box.opColor
+                canvas.drawText("=", lowerRowX + box.xWidth, lowerBaseY, textPaint)
+
+                val lowerSlotX = lowerRowX + box.xEqWidth + box.xEqGap
+                drawSlot(canvas, box.lowerBox, lowerSlotX, lowerBaseY, activeSlotId, cursorSlotId, cursorOffset)
+
+                // Expression to the right
+                val exprX = x + box.opColWidth + box.exprGapX
+                drawSlot(canvas, box.exprBox, exprX, baselineY, activeSlotId, cursorSlotId, cursorOffset)
+            }
+
+            is AbsBox -> {
+                val topY = baselineY + box.barTopOffsetY
+                val botY = baselineY + box.barBottomOffsetY
+                strokePaint.color = box.color
+                strokePaint.strokeWidth = box.barStrokeW
+
+                val leftBarX = x + box.padOuter + box.barStrokeW * 0.5f
+                canvas.drawLine(leftBarX, topY, leftBarX, botY, strokePaint)
+
+                val bodyX = x + box.barSlotW
+                drawSlot(canvas, box.bodyBox, bodyX, baselineY, activeSlotId, cursorSlotId, cursorOffset)
+
+                val rightBarX = bodyX + box.bodyBox.width + box.padInner + box.barStrokeW * 0.5f
+                strokePaint.color = box.color
+                strokePaint.strokeWidth = box.barStrokeW
+                canvas.drawLine(rightBarX, topY, rightBarX, botY, strokePaint)
+            }
+
+            is SlotBox -> drawSlot(canvas, box, x, baselineY, activeSlotId, cursorSlotId, cursorOffset)
         }
     }
 
@@ -1473,7 +2079,6 @@ class MathLayoutEngine(context: Context) {
         val h = bottomY - topY
         val cx = x + width * 0.50f
         scratchPath.reset()
-        // Top hook curving down into smooth central spine, curving into bottom-left hook
         scratchPath.moveTo(x + width * 0.90f, topY + h * 0.06f)
         scratchPath.cubicTo(
             x + width * 0.62f, topY - h * 0.03f,
@@ -1489,10 +2094,80 @@ class MathLayoutEngine(context: Context) {
         strokePaint.strokeWidth = strokeW
         canvas.drawPath(scratchPath, strokePaint)
 
-        // Subtle serif dots at top-right and bottom-left tips for classic mathematical finish
         fillPaint.color = color
         val dotR = strokeW * 0.68f
         canvas.drawCircle(x + width * 0.90f, topY + h * 0.06f, dotR, fillPaint)
         canvas.drawCircle(x + width * 0.10f, bottomY - h * 0.06f, dotR, fillPaint)
+    }
+
+    private fun drawSigmaSymbol(
+        canvas: Canvas,
+        x: Float,
+        width: Float,
+        topY: Float,
+        bottomY: Float,
+        strokeW: Float,
+        color: Int
+    ) {
+        val inset = strokeW * 0.55f
+        val l = x + inset
+        val r = x + width - inset
+        val t = topY + inset
+        val b = bottomY - inset
+        val h = b - t
+        val midY = (t + b) * 0.5f
+        val serifH = h * 0.13f
+
+        scratchPath.reset()
+        scratchPath.moveTo(r, t + serifH)
+        scratchPath.lineTo(r, t)
+        scratchPath.lineTo(l, t)
+        scratchPath.lineTo(l + (r - l) * 0.56f, midY)
+        scratchPath.lineTo(l, b)
+        scratchPath.lineTo(r, b)
+        scratchPath.lineTo(r, b - serifH)
+
+        strokePaint.color = color
+        strokePaint.strokeWidth = strokeW
+        canvas.drawPath(scratchPath, strokePaint)
+    }
+
+    private fun drawPiSymbol(
+        canvas: Canvas,
+        x: Float,
+        width: Float,
+        topY: Float,
+        bottomY: Float,
+        strokeW: Float,
+        color: Int
+    ) {
+        val inset = strokeW * 0.55f
+        val l = x + inset
+        val r = x + width - inset
+        val t = topY + inset
+        val b = bottomY - inset
+        val w = r - l
+        val leftLegX = l + w * 0.22f
+        val rightLegX = r - w * 0.22f
+        val serifHalf = w * 0.12f
+
+        scratchPath.reset()
+        // Top bar
+        scratchPath.moveTo(l, t)
+        scratchPath.lineTo(r, t)
+        // Left pillar + bottom serif
+        scratchPath.moveTo(leftLegX, t)
+        scratchPath.lineTo(leftLegX, b)
+        scratchPath.moveTo(leftLegX - serifHalf, b)
+        scratchPath.lineTo(leftLegX + serifHalf, b)
+        // Right pillar + bottom serif
+        scratchPath.moveTo(rightLegX, t)
+        scratchPath.lineTo(rightLegX, b)
+        scratchPath.moveTo(rightLegX - serifHalf, b)
+        scratchPath.lineTo(rightLegX + serifHalf, b)
+
+        strokePaint.color = color
+        strokePaint.strokeWidth = strokeW
+        canvas.drawPath(scratchPath, strokePaint)
     }
 }

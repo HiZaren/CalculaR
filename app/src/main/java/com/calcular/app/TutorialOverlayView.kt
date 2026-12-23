@@ -6,8 +6,6 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.util.TypedValue
 import android.view.Gravity
@@ -19,13 +17,12 @@ import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import kotlin.math.max
 import kotlin.math.min
 
 /**
  * Interactive 5-step spotlight onboarding tutorial overlay:
- * - Software-layered dark translucent scrim with animated rounded cutout (`PorterDuff.Mode.CLEAR`)
- * - Pulsing luminous purple highlight ring
+ * - Hardware-accelerated translucent scrim using `Path.FillType.EVEN_ODD` rounded cutout
+ * - Pulsing luminous accent highlight ring
  * - Live upward-swipe gesture cue & pass-through touch on Step 0 so the user tries swiping up on `√□`
  * - Floating Spanish tooltip card positioned automatically above or below the spotlight target
  */
@@ -110,7 +107,7 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(it, HapticFeedbackConstants.KEYBOARD_TAP)
                 finish(skipped = true)
             }
         }
@@ -184,7 +181,7 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(it, HapticFeedbackConstants.KEYBOARD_TAP)
                 if (currentStep > 0) goToStep(currentStep - 1)
             }
         }
@@ -199,7 +196,7 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(it, HapticFeedbackConstants.KEYBOARD_TAP)
                 if (currentStep < steps.lastIndex) {
                     goToStep(currentStep + 1)
                 } else {
@@ -224,6 +221,36 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
         )
     }
 
+    fun applyTheme() {
+        card.background = Theme.roundedDrawable(Theme.SHEET_BG, dp(18f), dpInt(1.3f), Theme.ACCENT_PURPLE_BORDER)
+        stepCounterText.setTextColor(Theme.ACCENT_PURPLE)
+        skipBtn.setTextColor(Theme.TEXT_MUTED)
+        titleText.setTextColor(Theme.TEXT_PRIMARY)
+        bodyText.setTextColor(Theme.TEXT_SECONDARY)
+        successPill.setTextColor(Theme.SHIFT_GOLD)
+        successPill.background = Theme.roundedDrawable(Theme.SHIFT_BG, dp(10f), dpInt(1f), Theme.SHIFT_BORDER)
+        prevBtn.setTextColor(Theme.TEXT_SECONDARY)
+        prevBtn.background = Theme.roundedDrawable(Theme.PILL_IDLE_BG, dp(10f), dpInt(1f), Theme.PILL_IDLE_BORDER)
+        nextBtn.setTextColor(Color.WHITE)
+        nextBtn.background = Theme.gradientRoundedDrawable(Theme.EQUALS_START, Theme.EQUALS_END, dp(10f))
+        updateDotsTheme()
+        scrimView.applyTheme()
+    }
+
+    private fun updateDotsTheme() {
+        for (i in dotViews.indices) {
+            val active = i == currentStep
+            val lp = dotViews[i].layoutParams as LinearLayout.LayoutParams
+            lp.width = dpInt(if (active) 18f else 7f)
+            lp.height = dpInt(7f)
+            dotViews[i].layoutParams = lp
+            dotViews[i].background = Theme.roundedDrawable(
+                fillColor = if (active) Theme.ACCENT_PURPLE else Theme.PILL_IDLE_BORDER,
+                radiusPx = dp(4f)
+            )
+        }
+    }
+
     fun applyInsets(topPx: Int, bottomPx: Int) {
         topInsetPx = topPx
         bottomInsetPx = bottomPx
@@ -244,6 +271,7 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
         currentStep = 0
         step0Completed = false
         isOpen = true
+        applyTheme()
         visibility = VISIBLE
         alpha = 0f
         animate().alpha(1f).setDuration(200L).setInterpolator(DecelerateInterpolator()).start()
@@ -293,17 +321,7 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
         prevBtn.visibility = if (currentStep == 0) GONE else VISIBLE
         nextBtn.text = if (currentStep == steps.lastIndex) "¡Empezar!" else "Siguiente"
 
-        for (i in dotViews.indices) {
-            val active = i == currentStep
-            val lp = dotViews[i].layoutParams as LinearLayout.LayoutParams
-            lp.width = dpInt(if (active) 18f else 7f)
-            lp.height = dpInt(7f)
-            dotViews[i].layoutParams = lp
-            dotViews[i].background = Theme.roundedDrawable(
-                fillColor = if (active) Theme.ACCENT_PURPLE else 0xFF3E3560.toInt(),
-                radiusPx = dp(4f)
-            )
-        }
+        updateDotsTheme()
 
         scrimView.currentStepIndex = currentStep
         scrimView.setSwipeCueVisible(currentStep == 0 && !step0Completed)
@@ -341,10 +359,8 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
         val maxY = (height - bottomInsetPx - cardH - dp(12f)).coerceAtLeast(minY)
 
         val desiredY = if (spot.centerY() > height * 0.48f) {
-            // Target in lower half -> place card above
             spot.top - gap - cardH
         } else {
-            // Target in upper half -> place card below
             spot.bottom + gap
         }
 
@@ -393,6 +409,7 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
 
         var currentStepIndex = 0
         private var showSwipeCue = false
+        private var animationsRequested = false
 
         private val density = context.resources.displayMetrics.density
         private fun dp(v: Float): Float = v * density
@@ -400,6 +417,7 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
         private val targetRect = RectF()
         private val drawRect = RectF()
         private var startRect = RectF()
+        private val glowRect = RectF()
         private var cornerRadius = dp(14f)
         private var rectAnimator: ValueAnimator? = null
 
@@ -409,12 +427,11 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
         private var swipeT = 0f
         private var swipeAnimator: ValueAnimator? = null
 
-        private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xCC07050E.toInt()
-            style = Paint.Style.FILL
+        private val scrimPath = Path().apply {
+            fillType = Path.FillType.EVEN_ODD
         }
-        private val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+        private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (Theme.IS_LIGHT) 0xA8120D24.toInt() else 0xCC07050E.toInt()
             style = Paint.Style.FILL
         }
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -433,8 +450,12 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
         }
         private val arrowPath = Path()
 
-        init {
-            setLayerType(LAYER_TYPE_SOFTWARE, null)
+        fun applyTheme() {
+            scrimPaint.color = if (Theme.IS_LIGHT) 0xA8120D24.toInt() else 0xCC07050E.toInt()
+            ringPaint.color = Theme.ACCENT_PURPLE
+            cueDotPaint.color = Theme.SHIFT_GOLD
+            cueTrailPaint.color = Theme.SHIFT_GOLD
+            invalidate()
         }
 
         fun getTargetRect(): RectF = RectF(targetRect)
@@ -474,6 +495,12 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
         }
 
         fun startAnimations() {
+            animationsRequested = true
+            startRunningAnimators()
+        }
+
+        private fun startRunningAnimators() {
+            if (!animationsRequested || windowVisibility != VISIBLE) return
             pulseAnimator?.cancel()
             pulseAnimator = ValueAnimator.ofFloat(0f, 1f, 0f).apply {
                 duration = 1600L
@@ -499,9 +526,23 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
         }
 
         fun stopAnimations() {
+            animationsRequested = false
+            cancelRunningAnimators()
+        }
+
+        private fun cancelRunningAnimators() {
             rectAnimator?.cancel()
             pulseAnimator?.cancel()
             swipeAnimator?.cancel()
+        }
+
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(visibility)
+            if (visibility == VISIBLE) {
+                if (animationsRequested) startRunningAnimators()
+            } else {
+                cancelRunningAnimators()
+            }
         }
 
         override fun onDetachedFromWindow() {
@@ -531,17 +572,27 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
 
-            canvas.drawRect(0f, 0f, w, h, scrimPaint)
+            // Hardware-accelerated EVEN_ODD cutout path (zero software bitmap allocation)
+            scrimPath.reset()
+            scrimPath.fillType = Path.FillType.EVEN_ODD
+            scrimPath.addRect(0f, 0f, w, h, Path.Direction.CW)
+            if (!drawRect.isEmpty) {
+                scrimPath.addRoundRect(drawRect, cornerRadius, cornerRadius, Path.Direction.CW)
+            }
+            canvas.drawPath(scrimPath, scrimPaint)
 
             if (!drawRect.isEmpty) {
-                canvas.drawRoundRect(drawRect, cornerRadius, cornerRadius, clearPaint)
-
                 // Outer soft glow pulse
                 val expand = dp(3f + pulseT * 4f)
                 ringPaint.color = Theme.ACCENT_PURPLE
                 ringPaint.alpha = (95 - pulseT * 55).toInt().coerceIn(20, 120)
                 ringPaint.strokeWidth = dp(2.2f)
-                val glowRect = RectF(drawRect.left - expand, drawRect.top - expand, drawRect.right + expand, drawRect.bottom + expand)
+                glowRect.set(
+                    drawRect.left - expand,
+                    drawRect.top - expand,
+                    drawRect.right + expand,
+                    drawRect.bottom + expand
+                )
                 canvas.drawRoundRect(glowRect, cornerRadius + expand * 0.6f, cornerRadius + expand * 0.6f, ringPaint)
 
                 // Crisp primary border ring
@@ -570,6 +621,7 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
 
             val alpha = (alphaF * 255f).toInt()
             // Trail line
+            cueTrailPaint.color = Theme.SHIFT_GOLD
             cueTrailPaint.alpha = (alpha * 0.68f).toInt()
             cueTrailPaint.strokeWidth = dp(3.0f)
             val tailY = min(startY, curY + dp(24f))
@@ -586,6 +638,7 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
             canvas.drawPath(arrowPath, cueTrailPaint)
 
             // Glowing touch dot
+            cueDotPaint.color = Theme.SHIFT_GOLD
             cueDotPaint.alpha = (alpha * 0.35f).toInt()
             canvas.drawCircle(cx, curY, dp(12f), cueDotPaint)
             cueDotPaint.alpha = alpha

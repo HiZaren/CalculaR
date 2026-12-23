@@ -11,6 +11,9 @@ pub enum OpKind {
     Minus,
     Mul,
     Div,
+    Mod,
+    Ncr,
+    Npr,
 }
 
 impl OpKind {
@@ -20,6 +23,9 @@ impl OpKind {
             OpKind::Minus => "−",
             OpKind::Mul => "×",
             OpKind::Div => "÷",
+            OpKind::Mod => "mod",
+            OpKind::Ncr => "nCr",
+            OpKind::Npr => "nPr",
         }
     }
 
@@ -29,6 +35,9 @@ impl OpKind {
             OpKind::Minus => "-",
             OpKind::Mul => "*",
             OpKind::Div => "/",
+            OpKind::Mod => "mod",
+            OpKind::Ncr => "nCr",
+            OpKind::Npr => "nPr",
         }
     }
 
@@ -38,6 +47,9 @@ impl OpKind {
             "-" => Some(OpKind::Minus),
             "*" => Some(OpKind::Mul),
             "/" => Some(OpKind::Div),
+            "mod" => Some(OpKind::Mod),
+            "nCr" => Some(OpKind::Ncr),
+            "nPr" => Some(OpKind::Npr),
             _ => None,
         }
     }
@@ -59,6 +71,10 @@ pub enum FuncKind {
     Atanh,
     Log,
     Ln,
+    Arg,
+    Conj,
+    RealPart,
+    ImagPart,
 }
 
 impl FuncKind {
@@ -78,6 +94,10 @@ impl FuncKind {
             FuncKind::Atanh => ("tanh", "-1"),
             FuncKind::Log => ("log", ""),
             FuncKind::Ln => ("ln", ""),
+            FuncKind::Arg => ("arg", ""),
+            FuncKind::Conj => ("conj", ""),
+            FuncKind::RealPart => ("Re", ""),
+            FuncKind::ImagPart => ("Im", ""),
         }
     }
 
@@ -97,6 +117,10 @@ impl FuncKind {
             FuncKind::Atanh => "atanh",
             FuncKind::Log => "log",
             FuncKind::Ln => "ln",
+            FuncKind::Arg => "arg",
+            FuncKind::Conj => "conj",
+            FuncKind::RealPart => "Re",
+            FuncKind::ImagPart => "Im",
         }
     }
 
@@ -116,6 +140,10 @@ impl FuncKind {
             "atanh" => Some(FuncKind::Atanh),
             "log" => Some(FuncKind::Log),
             "ln" => Some(FuncKind::Ln),
+            "arg" => Some(FuncKind::Arg),
+            "conj" => Some(FuncKind::Conj),
+            "Re" => Some(FuncKind::RealPart),
+            "Im" => Some(FuncKind::ImagPart),
             _ => None,
         }
     }
@@ -339,7 +367,7 @@ impl Slot {
     }
 
     /// Returns `true` if `VarKind::X` appears anywhere outside locally-bound
-    /// `Deriv.expr` and `Integ.expr` slots.
+    /// `Deriv.expr`, `Integ.expr`, `Sum.expr`, and `Prod.expr` slots.
     pub fn has_free_x(&self) -> bool {
         self.nodes.iter().any(node_has_free_x)
     }
@@ -347,6 +375,11 @@ impl Slot {
     /// Returns `true` if any `Node::Integ` appears anywhere in this slot tree.
     pub fn has_integ(&self) -> bool {
         self.nodes.iter().any(node_has_integ)
+    }
+
+    /// Returns `true` if any potentially expensive loop/quadrature node (`Integ`, `Sum`, `Prod`) appears.
+    pub fn has_heavy_calc(&self) -> bool {
+        self.nodes.iter().any(node_has_heavy_calc)
     }
 
     pub fn has_sto(&self) -> bool {
@@ -358,7 +391,9 @@ fn node_has_free_x(node: &Node) -> bool {
     match node {
         Node::Var(VarKind::X) => true,
         Node::Deriv { at, .. } => at.has_free_x(),
-        Node::Integ { lower, upper, .. } => lower.has_free_x() || upper.has_free_x(),
+        Node::Integ { lower, upper, .. }
+        | Node::Sum { lower, upper, .. }
+        | Node::Prod { lower, upper, .. } => lower.has_free_x() || upper.has_free_x(),
         _ => (0..node.child_count()).any(|i| {
             node.child(i).map(|s| s.has_free_x()).unwrap_or(false)
         }),
@@ -370,6 +405,15 @@ fn node_has_integ(node: &Node) -> bool {
         Node::Integ { .. } => true,
         _ => (0..node.child_count()).any(|i| {
             node.child(i).map(|s| s.has_integ()).unwrap_or(false)
+        }),
+    }
+}
+
+fn node_has_heavy_calc(node: &Node) -> bool {
+    match node {
+        Node::Integ { .. } | Node::Sum { .. } | Node::Prod { .. } => true,
+        _ => (0..node.child_count()).any(|i| {
+            node.child(i).map(|s| s.has_heavy_calc()).unwrap_or(false)
         }),
     }
 }
@@ -396,18 +440,21 @@ pub enum Node {
     LogN { base: Slot, arg: Slot },
     Deriv { expr: Slot, at: Slot },
     Integ { expr: Slot, lower: Slot, upper: Slot },
+    Abs { body: Slot },
+    Sum { expr: Slot, lower: Slot, upper: Slot },
+    Prod { expr: Slot, lower: Slot, upper: Slot },
 }
 
 impl Node {
     pub fn child_count(&self) -> usize {
         match self {
-            Node::Sqrt { .. } | Node::Pow10 { .. } => 1,
+            Node::Sqrt { .. } | Node::Pow10 { .. } | Node::Abs { .. } => 1,
             Node::Frac { .. }
             | Node::NthRoot { .. }
             | Node::Pow { .. }
             | Node::LogN { .. }
             | Node::Deriv { .. } => 2,
-            Node::Integ { .. } => 3,
+            Node::Integ { .. } | Node::Sum { .. } | Node::Prod { .. } => 3,
             _ => 0,
         }
     }
@@ -416,6 +463,7 @@ impl Node {
         match (self, idx) {
             (Node::Sqrt { body }, 0) => Some(body),
             (Node::Pow10 { exp }, 0) => Some(exp),
+            (Node::Abs { body }, 0) => Some(body),
             (Node::Frac { num, .. }, 0) => Some(num),
             (Node::Frac { den, .. }, 1) => Some(den),
             (Node::NthRoot { index, .. }, 0) => Some(index),
@@ -426,9 +474,17 @@ impl Node {
             (Node::LogN { arg, .. }, 1) => Some(arg),
             (Node::Deriv { expr, .. }, 0) => Some(expr),
             (Node::Deriv { at, .. }, 1) => Some(at),
-            (Node::Integ { expr, .. }, 0) => Some(expr),
-            (Node::Integ { lower, .. }, 1) => Some(lower),
-            (Node::Integ { upper, .. }, 2) => Some(upper),
+            (Node::Integ { expr, .. } | Node::Sum { expr, .. } | Node::Prod { expr, .. }, 0) => {
+                Some(expr)
+            }
+            (
+                Node::Integ { lower, .. } | Node::Sum { lower, .. } | Node::Prod { lower, .. },
+                1,
+            ) => Some(lower),
+            (
+                Node::Integ { upper, .. } | Node::Sum { upper, .. } | Node::Prod { upper, .. },
+                2,
+            ) => Some(upper),
             _ => None,
         }
     }
@@ -437,6 +493,7 @@ impl Node {
         match (self, idx) {
             (Node::Sqrt { body }, 0) => Some(body),
             (Node::Pow10 { exp }, 0) => Some(exp),
+            (Node::Abs { body }, 0) => Some(body),
             (Node::Frac { num, .. }, 0) => Some(num),
             (Node::Frac { den, .. }, 1) => Some(den),
             (Node::NthRoot { index, .. }, 0) => Some(index),
@@ -447,9 +504,17 @@ impl Node {
             (Node::LogN { arg, .. }, 1) => Some(arg),
             (Node::Deriv { expr, .. }, 0) => Some(expr),
             (Node::Deriv { at, .. }, 1) => Some(at),
-            (Node::Integ { expr, .. }, 0) => Some(expr),
-            (Node::Integ { lower, .. }, 1) => Some(lower),
-            (Node::Integ { upper, .. }, 2) => Some(upper),
+            (Node::Integ { expr, .. } | Node::Sum { expr, .. } | Node::Prod { expr, .. }, 0) => {
+                Some(expr)
+            }
+            (
+                Node::Integ { lower, .. } | Node::Sum { lower, .. } | Node::Prod { lower, .. },
+                1,
+            ) => Some(lower),
+            (
+                Node::Integ { upper, .. } | Node::Sum { upper, .. } | Node::Prod { upper, .. },
+                2,
+            ) => Some(upper),
             _ => None,
         }
     }
@@ -461,7 +526,7 @@ impl Node {
     /// Consumes a container node and returns all inner nodes flattened in child order.
     pub fn into_flattened_children(self) -> Vec<Node> {
         match self {
-            Node::Sqrt { body } => body.nodes,
+            Node::Sqrt { body } | Node::Abs { body } => body.nodes,
             Node::Pow10 { exp } => exp.nodes,
             Node::Frac { mut num, mut den } => {
                 num.nodes.append(&mut den.nodes);
@@ -484,6 +549,16 @@ impl Node {
                 expr.nodes
             }
             Node::Integ {
+                mut expr,
+                mut lower,
+                mut upper,
+            }
+            | Node::Sum {
+                mut expr,
+                mut lower,
+                mut upper,
+            }
+            | Node::Prod {
                 mut expr,
                 mut lower,
                 mut upper,
@@ -514,11 +589,11 @@ impl Node {
             // Deriv: expr (0) <-> at (1)
             (Node::Deriv { .. }, 0, false) => Some(1),
             (Node::Deriv { .. }, 1, true) => Some(0),
-            // Integ: expr (0), lower (1), upper (2)
-            (Node::Integ { .. }, 1, true) => Some(2),
-            (Node::Integ { .. }, 2, false) => Some(1),
-            (Node::Integ { .. }, 0, false) => Some(1),
-            (Node::Integ { .. }, 0, true) => Some(2),
+            // Integ / Sum / Prod: expr (0), lower (1), upper (2)
+            (Node::Integ { .. } | Node::Sum { .. } | Node::Prod { .. }, 1, true) => Some(2),
+            (Node::Integ { .. } | Node::Sum { .. } | Node::Prod { .. }, 2, false) => Some(1),
+            (Node::Integ { .. } | Node::Sum { .. } | Node::Prod { .. }, 0, false) => Some(1),
+            (Node::Integ { .. } | Node::Sum { .. } | Node::Prod { .. }, 0, true) => Some(2),
             _ => None,
         }
     }
@@ -557,6 +632,12 @@ impl Cursor {
 pub struct Document {
     pub root: Slot,
     pub cursor: Cursor,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Document {
@@ -868,6 +949,85 @@ impl Document {
             0,
             0,
         );
+    }
+
+    /// Inserts `|□|`, cursor inside `body`.
+    pub fn insert_abs(&mut self) {
+        self.insert_container(Node::Abs { body: Slot::empty() }, 0, 0);
+    }
+
+    /// Inserts `Σ_{x=□}^{□} □`, cursor inside `expr`.
+    pub fn insert_sum(&mut self) {
+        self.insert_container(
+            Node::Sum {
+                expr: Slot::empty(),
+                lower: Slot::empty(),
+                upper: Slot::empty(),
+            },
+            0,
+            0,
+        );
+    }
+
+    /// Inserts `Π_{x=□}^{□} □`, cursor inside `expr`.
+    pub fn insert_prod(&mut self) {
+        self.insert_container(
+            Node::Prod {
+                expr: Slot::empty(),
+                lower: Slot::empty(),
+                upper: Slot::empty(),
+            },
+            0,
+            0,
+        );
+    }
+
+    /// Compact JSON serialization preserving root slot AND cursor path/offset.
+    pub fn write_compact_json(&self, w: &mut JsonWriter) {
+        w.obj(|w, first| {
+            w.push_key("root", first);
+            write_slot_compact_json(w, &self.root);
+            w.push_key("path", first);
+            w.arr(|w| {
+                for (i, step) in self.cursor.path.iter().enumerate() {
+                    if i > 0 {
+                        w.push_char(',');
+                    }
+                    w.arr(|w| {
+                        w.push_usize(step.node_idx);
+                        w.push_char(',');
+                        w.push_usize(step.child_idx);
+                    });
+                }
+            });
+            w.field_usize("off", self.cursor.offset, first);
+        });
+    }
+
+    pub fn from_compact_json(val: &JsonValue) -> Option<Self> {
+        let root = slot_from_compact_json(val.get("root")?)?;
+        let mut path = Vec::new();
+        if let Some(parr) = val.get("path").and_then(|v| v.as_array()) {
+            for item in parr {
+                if let Some(pair) = item.as_array() {
+                    if pair.len() == 2 {
+                        if let (Some(n), Some(c)) = (pair[0].as_usize(), pair[1].as_usize()) {
+                            path.push(PathStep {
+                                node_idx: n,
+                                child_idx: c,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let offset = val.get("off").and_then(|v| v.as_usize()).unwrap_or(root.nodes.len());
+        let mut doc = Self {
+            root,
+            cursor: Cursor { path, offset },
+        };
+        doc.clamp_cursor();
+        Some(doc)
     }
 
     /// Appends a `Sto` node (`→A..→M`, `M+`, `M−`) at the very end of the root slot.
@@ -1200,7 +1360,10 @@ fn find_left_atom_start(nodes: &[Node], offset: usize) -> usize {
         | Node::Pow10 { .. }
         | Node::LogN { .. }
         | Node::Deriv { .. }
-        | Node::Integ { .. } => i - 1,
+        | Node::Integ { .. }
+        | Node::Abs { .. }
+        | Node::Sum { .. }
+        | Node::Prod { .. } => i - 1,
         _ => offset,
     }
 }
@@ -1459,6 +1622,35 @@ fn write_input_node_json(
                 write_input_slot_json(w, upper, decimal_sep, next_id);
             });
         }
+        Node::Abs { body } => {
+            w.obj(|w, first| {
+                w.field_str("kind", "abs", first);
+                w.push_key("body", first);
+                write_input_slot_json(w, body, decimal_sep, next_id);
+            });
+        }
+        Node::Sum { expr, lower, upper } => {
+            w.obj(|w, first| {
+                w.field_str("kind", "sum", first);
+                w.push_key("expr", first);
+                write_input_slot_json(w, expr, decimal_sep, next_id);
+                w.push_key("lower", first);
+                write_input_slot_json(w, lower, decimal_sep, next_id);
+                w.push_key("upper", first);
+                write_input_slot_json(w, upper, decimal_sep, next_id);
+            });
+        }
+        Node::Prod { expr, lower, upper } => {
+            w.obj(|w, first| {
+                w.field_str("kind", "prod", first);
+                w.push_key("expr", first);
+                write_input_slot_json(w, expr, decimal_sep, next_id);
+                w.push_key("lower", first);
+                write_input_slot_json(w, lower, decimal_sep, next_id);
+                w.push_key("upper", first);
+                write_input_slot_json(w, upper, decimal_sep, next_id);
+            });
+        }
     }
 }
 
@@ -1566,6 +1758,29 @@ fn write_node_compact_json(w: &mut JsonWriter, node: &Node) {
             w.push_key("c", first);
             write_slot_compact_json(w, upper);
         }
+        Node::Abs { body } => {
+            w.field_str("t", "ab", first);
+            w.push_key("a", first);
+            write_slot_compact_json(w, body);
+        }
+        Node::Sum { expr, lower, upper } => {
+            w.field_str("t", "sm", first);
+            w.push_key("a", first);
+            write_slot_compact_json(w, expr);
+            w.push_key("b", first);
+            write_slot_compact_json(w, lower);
+            w.push_key("c", first);
+            write_slot_compact_json(w, upper);
+        }
+        Node::Prod { expr, lower, upper } => {
+            w.field_str("t", "pr", first);
+            w.push_key("a", first);
+            write_slot_compact_json(w, expr);
+            w.push_key("b", first);
+            write_slot_compact_json(w, lower);
+            w.push_key("c", first);
+            write_slot_compact_json(w, upper);
+        }
     });
 }
 
@@ -1642,6 +1857,19 @@ fn node_from_compact_json(val: &JsonValue) -> Option<Node> {
             at: slot_from_compact_json(val.get("b")?)?,
         }),
         "in" => Some(Node::Integ {
+            expr: slot_from_compact_json(val.get("a")?)?,
+            lower: slot_from_compact_json(val.get("b")?)?,
+            upper: slot_from_compact_json(val.get("c")?)?,
+        }),
+        "ab" => Some(Node::Abs {
+            body: slot_from_compact_json(val.get("a")?)?,
+        }),
+        "sm" => Some(Node::Sum {
+            expr: slot_from_compact_json(val.get("a")?)?,
+            lower: slot_from_compact_json(val.get("b")?)?,
+            upper: slot_from_compact_json(val.get("c")?)?,
+        }),
+        "pr" => Some(Node::Prod {
             expr: slot_from_compact_json(val.get("a")?)?,
             lower: slot_from_compact_json(val.get("b")?)?,
             upper: slot_from_compact_json(val.get("c")?)?,

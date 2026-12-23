@@ -42,6 +42,9 @@ sealed class MathNode {
     data class LogN(val base: SlotNode, val arg: SlotNode) : MathNode()
     data class Deriv(val expr: SlotNode, val at: SlotNode) : MathNode()
     data class Integ(val expr: SlotNode, val lower: SlotNode, val upper: SlotNode) : MathNode()
+    data class Sum(val expr: SlotNode, val lower: SlotNode, val upper: SlotNode) : MathNode()
+    data class Prod(val expr: SlotNode, val lower: SlotNode, val upper: SlotNode) : MathNode()
+    data class Abs(val body: SlotNode) : MathNode()
     object Newline : MathNode()
 
     companion object {
@@ -94,6 +97,19 @@ sealed class MathNode {
                     lower = SlotNode.fromJson(obj.optJSONObject("lower")),
                     upper = SlotNode.fromJson(obj.optJSONObject("upper"))
                 )
+                "sum" -> Sum(
+                    expr = SlotNode.fromJson(obj.optJSONObject("expr")),
+                    lower = SlotNode.fromJson(obj.optJSONObject("lower")),
+                    upper = SlotNode.fromJson(obj.optJSONObject("upper"))
+                )
+                "prod" -> Prod(
+                    expr = SlotNode.fromJson(obj.optJSONObject("expr")),
+                    lower = SlotNode.fromJson(obj.optJSONObject("lower")),
+                    upper = SlotNode.fromJson(obj.optJSONObject("upper"))
+                )
+                "abs" -> Abs(
+                    body = SlotNode.fromJson(obj.optJSONObject("body"))
+                )
                 "newline" -> Newline
                 else -> Text(text = obj.optString("text", ""), italic = false)
             }
@@ -125,7 +141,8 @@ data class Indicators(
     val angleMode: String = "Deg",
     val roundingMode: String = "Norm_2",
     val decimalSeparator: String = ".",
-    val preferDecimals: Boolean = false
+    val preferDecimals: Boolean = false,
+    val polarOutput: Boolean = false
 ) {
     val isFix: Boolean get() = roundingMode.startsWith("Fix")
 
@@ -139,7 +156,8 @@ data class Indicators(
                 angleMode = obj.optString("angleMode", "Deg"),
                 roundingMode = obj.optString("roundingMode", "Norm_2"),
                 decimalSeparator = obj.optString("decimalSeparator", "."),
-                preferDecimals = obj.optBoolean("preferDecimals", false)
+                preferDecimals = obj.optBoolean("preferDecimals", false),
+                polarOutput = obj.optBoolean("polarOutput", false)
             )
         }
     }
@@ -172,8 +190,8 @@ data class SolutionItem(
                 list.add(
                     SolutionItem(
                         label = o.optString("label", "x"),
-                        exactSlot = SlotNode.fromJson(objOrNull(o, "exactSlot")),
-                        decimalSlot = SlotNode.fromJson(objOrNull(o, "decimalSlot")),
+                        exactSlot = SlotNode.fromJson(o.optJSONObject("exactSlot")),
+                        decimalSlot = SlotNode.fromJson(o.optJSONObject("decimalSlot")),
                         exactCopyText = ec,
                         decimalCopyText = dc,
                         exactCopyLatex = o.optString("exactCopyLatex", ec),
@@ -186,8 +204,6 @@ data class SolutionItem(
             }
             return list
         }
-
-        private fun objOrNull(o: JSONObject, key: String): JSONObject? = o.optJSONObject(key)
     }
 }
 
@@ -294,25 +310,147 @@ data class PasteResult(
     }
 }
 
-data class SystemSolveResult(
-    val status: String = "error",
-    val message: String = "",
-    val solutions: List<SolutionItem> = emptyList()
+data class PhysicalConstantItem(
+    val number: Int,
+    val symbol: String,
+    val text: String,
+    val sub: String,
+    val italic: Boolean,
+    val asciiAlias: String,
+    val name: String,
+    val valueStr: String,
+    val unit: String
+) {
+    val displayValueAndUnit: String
+        get() = when {
+            unit.isEmpty() -> valueStr
+            valueStr.endsWith(unit) -> valueStr
+            else -> "$valueStr $unit"
+        }
+
+    companion object {
+        fun fromJsonArray(arr: JSONArray?): List<PhysicalConstantItem> {
+            if (arr == null || arr.length() == 0) return emptyList()
+            val list = ArrayList<PhysicalConstantItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                list.add(
+                    PhysicalConstantItem(
+                        number = o.optInt("number", i + 1),
+                        symbol = o.optString("symbol", ""),
+                        text = o.optString("text", ""),
+                        sub = o.optString("sub", ""),
+                        italic = o.optBoolean("italic", true),
+                        asciiAlias = o.optString("asciiAlias", ""),
+                        name = o.optString("name", ""),
+                        valueStr = o.optString("valueStr", ""),
+                        unit = o.optString("unit", "")
+                    )
+                )
+            }
+            return list
+        }
+
+        fun fromJsonResponse(raw: String): List<PhysicalConstantItem> {
+            if (raw.isEmpty()) return emptyList()
+            return try {
+                val obj = JSONObject(raw)
+                fromJsonArray(obj.optJSONArray("constants"))
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
+}
+
+data class TableRow(
+    val x: Double,
+    val y: Double,
+    val valid: Boolean,
+    val xStr: String,
+    val yStr: String
 ) {
     companion object {
-        fun fromJson(raw: String): SystemSolveResult {
+        fun fromJsonArray(arr: JSONArray?): List<TableRow> {
+            if (arr == null || arr.length() == 0) return emptyList()
+            val list = ArrayList<TableRow>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val x = o.optDouble("x", Double.NaN)
+                val y = o.optDouble("y", Double.NaN)
+                val valid = o.optBoolean("valid", false)
+                list.add(
+                    TableRow(
+                        x = x,
+                        y = y,
+                        valid = valid,
+                        xStr = o.optString("xStr", ""),
+                        yStr = o.optString("yStr", if (valid) "" else "Indef.")
+                    )
+                )
+            }
+            return list
+        }
+    }
+}
+
+data class PlotPoint(
+    val x: Double,
+    val y: Double,
+    val valid: Boolean
+) {
+    companion object {
+        fun fromJsonArray(arr: JSONArray?): List<PlotPoint> {
+            if (arr == null || arr.length() == 0) return emptyList()
+            val list = ArrayList<PlotPoint>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val x = o.optDouble("x", Double.NaN)
+                val y = o.optDouble("y", Double.NaN)
+                val valid = o.optBoolean("valid", false) && x.isFinite() && y.isFinite()
+                list.add(PlotPoint(x = x, y = y, valid = valid))
+            }
+            return list
+        }
+    }
+}
+
+data class TableEvalResult(
+    val ok: Boolean = false,
+    val error: String = "",
+    val isEquation: Boolean = false,
+    val table: List<TableRow> = emptyList(),
+    val curve: List<PlotPoint> = emptyList(),
+    val roots: List<Double> = emptyList()
+) {
+    companion object {
+        fun fromJson(raw: String): TableEvalResult {
             if (raw.isEmpty()) {
-                return SystemSolveResult(status = "error", message = "Sin respuesta del motor")
+                return TableEvalResult(ok = false, error = "Sin respuesta del motor")
             }
             return try {
                 val obj = JSONObject(raw)
-                SystemSolveResult(
-                    status = obj.optString("status", "error"),
-                    message = obj.optString("message", ""),
-                    solutions = SolutionItem.fromJsonArray(obj.optJSONArray("solutions"))
+                val rootsArr = obj.optJSONArray("roots")
+                val rootsList = if (rootsArr != null && rootsArr.length() > 0) {
+                    ArrayList<Double>(rootsArr.length()).apply {
+                        for (i in 0 until rootsArr.length()) {
+                            val v = rootsArr.optDouble(i, Double.NaN)
+                            if (v.isFinite()) add(v)
+                        }
+                    }
+                } else {
+                    emptyList()
+                }
+                TableEvalResult(
+                    ok = obj.optBoolean("ok", false),
+                    error = obj.optString("error", ""),
+                    isEquation = obj.optBoolean("isEquation", false),
+                    table = TableRow.fromJsonArray(obj.optJSONArray("table")),
+                    curve = PlotPoint.fromJsonArray(obj.optJSONArray("curve")),
+                    roots = rootsList
                 )
             } catch (_: Exception) {
-                SystemSolveResult(status = "error", message = "Error al interpretar el resultado")
+                TableEvalResult(ok = false, error = "Error al interpretar la tabla")
             }
         }
     }
@@ -353,7 +491,10 @@ data class HistoryItem(
     val outputCopyTypst: String = "",
     val isEquation: Boolean = false,
     val solutionNote: String = "",
-    val solutions: List<SolutionItem> = emptyList()
+    val solutions: List<SolutionItem> = emptyList(),
+    val isSystem: Boolean = false,
+    val systemEquations: List<SlotNode> = emptyList(),
+    val systemResult: SystemModeResult = SystemModeResult()
 ) {
     companion object {
         fun fromJsonArray(arr: JSONArray?): List<HistoryItem> {
@@ -362,6 +503,18 @@ data class HistoryItem(
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val outPlain = o.optString("outputCopyText", "")
+                val sysEqArr = o.optJSONArray("systemEquations")
+                val sysEqs = if (sysEqArr != null && sysEqArr.length() > 0) {
+                    ArrayList<SlotNode>(sysEqArr.length()).apply {
+                        for (j in 0 until sysEqArr.length()) {
+                            val eqObj = sysEqArr.optJSONObject(j) ?: continue
+                            val slotObj = eqObj.optJSONObject("slot") ?: eqObj
+                            add(SlotNode.fromJson(slotObj))
+                        }
+                    }
+                } else {
+                    emptyList()
+                }
                 list.add(
                     HistoryItem(
                         index = o.optInt("index", i),
@@ -372,7 +525,10 @@ data class HistoryItem(
                         outputCopyTypst = o.optString("outputCopyTypst", outPlain),
                         isEquation = o.optBoolean("isEquation", false),
                         solutionNote = o.optString("solutionNote", ""),
-                        solutions = SolutionItem.fromJsonArray(o.optJSONArray("solutions"))
+                        solutions = SolutionItem.fromJsonArray(o.optJSONArray("solutions")),
+                        isSystem = o.optBoolean("isSystem", false),
+                        systemEquations = sysEqs,
+                        systemResult = SystemModeResult.fromJson(o.optJSONObject("systemResult"))
                     )
                 )
             }
@@ -401,6 +557,7 @@ data class EngineState(
     val indicators: Indicators = Indicators(),
     val history: List<HistoryItem> = emptyList(),
     val serializedHistory: String = "",
+    val historyVersion: Long = 0L,
     val system: SystemModeState = SystemModeState(),
     val pasteResult: PasteResult? = null
 ) {
@@ -408,11 +565,22 @@ data class EngineState(
         get() = !isError && (solutions.isNotEmpty() || solutionNote.isNotEmpty())
 
     companion object {
-        fun fromJson(raw: String): EngineState {
+        fun fromJson(raw: String, previous: EngineState? = null): EngineState {
             if (raw.isEmpty()) return EngineState()
             return try {
                 val obj = JSONObject(raw)
                 val outPlain = obj.optString("outputCopyText", "")
+                val historyUnchanged = obj.optBoolean("historyUnchanged", false) && previous != null
+                val history = if (historyUnchanged) {
+                    previous!!.history
+                } else {
+                    HistoryItem.fromJsonArray(obj.optJSONArray("history"))
+                }
+                val serializedHistory = if (historyUnchanged) {
+                    previous!!.serializedHistory
+                } else {
+                    obj.optString("serializedHistory", "")
+                }
                 EngineState(
                     inputSlot = SlotNode.fromJson(obj.optJSONObject("inputSlot")),
                     outputSlot = SlotNode.fromJson(obj.optJSONObject("outputSlot")),
@@ -431,8 +599,9 @@ data class EngineState(
                     isError = obj.optBoolean("isError", false),
                     errorMessage = obj.optString("errorMessage", ""),
                     indicators = Indicators.fromJson(obj.optJSONObject("indicators")),
-                    history = HistoryItem.fromJsonArray(obj.optJSONArray("history")),
-                    serializedHistory = obj.optString("serializedHistory", ""),
+                    history = history,
+                    serializedHistory = serializedHistory,
+                    historyVersion = obj.optLong("historyVersion", previous?.historyVersion ?: 0L),
                     system = SystemModeState.fromJson(obj.optJSONObject("system")),
                     pasteResult = PasteResult.fromJson(obj.optJSONObject("pasteResult"))
                 )

@@ -1,26 +1,34 @@
-//! Stateful Calculator Engine v3.0 orchestrating 2D editing, live preview,
-//! numeric/complex evaluation, symbolic & numerical equation solving, linear
-//! systems, variables, history, settings, commands, and full UI state JSON emission.
+//! Stateful Calculator Engine v3.2 orchestrating 2D editing, live preview,
+//! numeric/complex evaluation, symbolic & numerical equation solving, unordered
+//! linear/non-linear systems, function table/graph evaluation, variables,
+//! history (including solved systems), session persistence, and incremental UI JSON.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use crate::ast::{
     slot_from_compact_json, write_input_slot_json, write_slot_compact_json, ConstKind, Document,
     FuncKind, Node, OpKind, Slot, StoKind, VarKind,
 };
 use crate::complex::{AngleMode, Complex, MathError};
-use crate::eval::{evaluate_root, EvalEnv, UserVars};
+use crate::constants::PHYSICAL_CONSTANTS;
+use crate::eval::{compile_nodes, eval_expr, evaluate_root, EvalEnv, Expr, UserVars};
 use crate::format::{
-    format_complex, format_complex_inline, format_equation_copy_latex, format_equation_copy_typst,
-    format_numeric_copy_latex, format_numeric_copy_typst, FormatMode, FormattedOutput,
-    RoundingMode,
+    format_complex, format_complex_inline, format_complex_with_angle, format_equation_copy_latex,
+    format_equation_copy_typst, format_numeric_copy_latex, format_numeric_copy_typst,
+    format_system_copy_latex, format_system_copy_plain, format_system_copy_typst, FormatMode,
+    FormattedOutput, OutputNode, RoundingMode,
 };
 use crate::json::{parse_json, JsonValue, JsonWriter};
 use crate::paste::{parse_clipboard_text, ParsedPaste};
 use crate::solver::{
-    format_equation_summary, solve_equation, solve_linear_system_json, solve_unordered_system,
-    SolvedRoot, SymbolicRoot, SystemSolveOutput,
+    format_equation_summary, solve_equation, solve_unordered_system, SolvedRoot, SystemSolveOutput,
 };
 
 pub const MAX_HISTORY: usize = 50;
+const MAX_TABLE_ROWS: usize = 200;
+const MAX_PLOT_POINTS: usize = 400;
+const MAX_TABLE_ROOTS: usize = 24;
 
 #[derive(Clone, Debug)]
 pub struct SystemModeState {
@@ -65,6 +73,7 @@ impl CalcMode {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "COMP" => Some(CalcMode::Comp),
@@ -88,6 +97,10 @@ pub enum HistoryKind {
         solutions: Vec<SolvedRoot>,
         note: String,
     },
+    System {
+        equations: Vec<Slot>,
+        output: SystemSolveOutput,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -100,7 +113,7 @@ impl HistoryEntry {
     pub fn numeric_result(&self) -> Option<Complex> {
         match &self.kind {
             HistoryKind::Numeric(c) => Some(*c),
-            HistoryKind::Equation { .. } => None,
+            HistoryKind::Equation { .. } | HistoryKind::System { .. } => None,
         }
     }
 }
@@ -121,9 +134,15 @@ pub struct CalculatorEngine {
     pub decimal_separator: String,
     pub prefer_decimals: bool,
 
-    // v3.1 Integrated Systems Mode & Paste feedback
+    // Integrated Systems Mode & Paste feedback
     pub system: SystemModeState,
     pub last_paste: Option<PasteFeedback>,
+
+    // Incremental history emission & cooperative cancellation
+    pub history_version: u64,
+    pub last_emitted_history_version: u64,
+    pub compact_updates: bool,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl Default for CalculatorEngine {
@@ -149,7 +168,17 @@ impl CalculatorEngine {
             prefer_decimals: false,
             system: SystemModeState::default(),
             last_paste: None,
+            history_version: 1,
+            last_emitted_history_version: 0,
+            compact_updates: false,
+            cancel_flag: None,
         }
+    }
+
+    pub fn with_cancel_flag(cancel: Arc<AtomicBool>) -> Self {
+        let mut eng = Self::new();
+        eng.cancel_flag = Some(cancel);
+        eng
     }
 
     fn eval_env(&self) -> EvalEnv<'_> {
@@ -157,6 +186,7 @@ impl CalculatorEngine {
             vars: &self.vars,
             angle_mode: self.angle_mode,
             cmplx_mode: self.calc_mode == CalcMode::Cmplx,
+            cancel: self.cancel_flag.as_deref(),
         }
     }
 
@@ -168,8 +198,12 @@ impl CalculatorEngine {
         }
     }
 
+    fn bump_history_version(&mut self) {
+        self.history_version = self.history_version.wrapping_add(1).max(1);
+    }
+
     /// True when top-level expression contains `Node::Eq`, OR (no `Node::Eq`,
-    /// expression contains a free `Var(X)` outside `Deriv`/`Integ`, and `!user_x_defined`).
+    /// expression contains a free `Var(X)` outside `Deriv`/`Integ`/`Sum`/`Prod`, and `!user_x_defined`).
     pub fn is_slot_equation_mode(&self, slot: &Slot) -> bool {
         if slot.is_empty() {
             return false;
@@ -181,6 +215,14 @@ impl CalculatorEngine {
     }
 
     fn current_storable_value(&self) -> Complex {
+        if self.system.active {
+            if let Some(ref res) = self.system.result {
+                if let Some(first) = res.sets.first().and_then(|s| s.values.first()) {
+                    return first.value;
+                }
+            }
+            return self.vars.ans;
+        }
         match self.view_mode {
             ViewMode::ResultView => {
                 if let Some(entry) = self.history.get(self.history_index) {
@@ -188,6 +230,12 @@ impl CalculatorEngine {
                         HistoryKind::Numeric(val) => return *val,
                         HistoryKind::Equation { solutions, .. } => {
                             if let Some(first) = solutions.first() {
+                                return first.value;
+                            }
+                        }
+                        HistoryKind::System { output, .. } => {
+                            if let Some(first) = output.sets.first().and_then(|s| s.values.first())
+                            {
                                 return first.value;
                             }
                         }
@@ -273,6 +321,14 @@ impl CalculatorEngine {
 
         match cmd {
             "get_state" => {}
+            "get_constants" => return self.render_constants_json(),
+            "eval_table" => return self.eval_table_json(&val),
+            "export_session_state" => return self.render_export_session_json(),
+            "import_session_state" => {
+                if let Some(data) = val.get("data").and_then(|v| v.as_str()) {
+                    self.import_session_state(data);
+                }
+            }
             "set_settings" => self.apply_settings(&val),
             "select_history" => {
                 if let Some(idx) = val.get("index").and_then(|v| v.as_usize()) {
@@ -280,20 +336,21 @@ impl CalculatorEngine {
                         .get("enterEdit")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    self.system.active = false;
                     self.select_history_entry(idx, enter_edit);
                 }
             }
             "clear_history" => {
                 self.history.clear();
                 self.history_index = 0;
+                self.bump_history_version();
                 if self.view_mode == ViewMode::ResultView {
                     self.doc = Document::new();
                     self.view_mode = ViewMode::Edit;
                 }
             }
             "export_history" => {
-                // serializedHistory is always emitted in render_state_json()
+                // Force full history serialization on explicit export_history calls
+                self.last_emitted_history_version = 0;
             }
             "import_history" => {
                 if let Some(data) = val.get("data").and_then(|v| v.as_str()) {
@@ -316,6 +373,19 @@ impl CalculatorEngine {
                     }
                 } else if self.view_mode == ViewMode::ResultView {
                     self.toggle_sd();
+                }
+            }
+            "toggle_polar" => {
+                self.shift = false;
+                if !self.system.active
+                    && self.view_mode == ViewMode::ResultView
+                    && self.is_current_result_numeric()
+                {
+                    self.format_mode = if self.format_mode == FormatMode::Polar {
+                        self.default_format_mode()
+                    } else {
+                        FormatMode::Polar
+                    };
                 }
             }
             "enter_system_mode" => {
@@ -378,29 +448,6 @@ impl CalculatorEngine {
                 let text = val.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 self.handle_paste_text(text);
             }
-            "solve_system" => {
-                let size = val.get("size").and_then(|v| v.as_usize()).unwrap_or(0);
-                let mut matrix = Vec::new();
-                if let Some(rows) = val.get("matrix").and_then(|v| v.as_array()) {
-                    for row in rows {
-                        let mut rvec = Vec::new();
-                        if let Some(cells) = row.as_array() {
-                            for cell in cells {
-                                rvec.push(cell.as_str().unwrap_or("").to_string());
-                            }
-                        }
-                        matrix.push(rvec);
-                    }
-                }
-                let env = self.eval_env();
-                return solve_linear_system_json(
-                    size,
-                    &matrix,
-                    &env,
-                    self.rounding_mode,
-                    &self.decimal_separator,
-                );
-            }
             "use_solution_as_ans" => {
                 if let Some(idx) = val.get("index").and_then(|v| v.as_usize()) {
                     if self.view_mode == ViewMode::ResultView {
@@ -411,6 +458,15 @@ impl CalculatorEngine {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            "use_system_solution_as_ans" => {
+                let set_idx = val.get("setIndex").and_then(|v| v.as_usize()).unwrap_or(0);
+                let var_idx = val.get("varIndex").and_then(|v| v.as_usize()).unwrap_or(0);
+                if let Some(ref res) = self.system.result {
+                    if let Some(sol) = res.sets.get(set_idx).and_then(|s| s.values.get(var_idx)) {
+                        self.vars.ans = sol.value;
                     }
                 }
             }
@@ -455,7 +511,9 @@ impl CalculatorEngine {
                     if let Some(var) = VarKind::from_tag(name) {
                         self.shift = false;
                         if self.system.active {
-                            if let Some(eq_doc) = self.system.equations.get_mut(self.system.active_eq) {
+                            if let Some(eq_doc) =
+                                self.system.equations.get_mut(self.system.active_eq)
+                            {
                                 eq_doc.insert_leaf(Node::Var(var));
                                 self.system.result = None;
                             }
@@ -477,7 +535,9 @@ impl CalculatorEngine {
                     if let Some(c) = const_kind {
                         self.shift = false;
                         if self.system.active {
-                            if let Some(eq_doc) = self.system.equations.get_mut(self.system.active_eq) {
+                            if let Some(eq_doc) =
+                                self.system.equations.get_mut(self.system.active_eq)
+                            {
                                 eq_doc.insert_leaf(Node::Const(c));
                                 self.system.result = None;
                             }
@@ -496,7 +556,10 @@ impl CalculatorEngine {
                     .and_then(|v| v.as_i64())
                     .map(|d| if d < 0 { -1 } else { 1 })
                     .unwrap_or(if was_shift { -1 } else { 1 });
-                if !self.system.active && self.view_mode == ViewMode::ResultView && self.is_current_result_numeric() {
+                if !self.system.active
+                    && self.view_mode == ViewMode::ResultView
+                    && self.is_current_result_numeric()
+                {
                     self.format_mode = match self.format_mode {
                         FormatMode::Eng(lvl) => FormatMode::Eng((lvl + dir).clamp(1, 9)),
                         _ => FormatMode::Eng(4),
@@ -505,7 +568,10 @@ impl CalculatorEngine {
             }
             "toggle_deg_output" => {
                 self.shift = false;
-                if !self.system.active && self.view_mode == ViewMode::ResultView && self.is_current_result_numeric() {
+                if !self.system.active
+                    && self.view_mode == ViewMode::ResultView
+                    && self.is_current_result_numeric()
+                {
                     self.format_mode = if self.format_mode == FormatMode::Sexagesimal {
                         FormatMode::Decimal
                     } else {
@@ -517,6 +583,507 @@ impl CalculatorEngine {
         }
 
         self.render_state_json()
+    }
+
+    fn render_constants_json(&self) -> String {
+        let mut w = JsonWriter::with_capacity(4096);
+        let sep = self.decimal_separator.as_str();
+        w.obj(|w, first| {
+            w.push_key("constants", first);
+            w.arr(|w| {
+                for (i, c) in PHYSICAL_CONSTANTS.iter().enumerate() {
+                    if i > 0 {
+                        w.push_char(',');
+                    }
+                    let val_str = if sep == "." {
+                        c.value_str.to_string()
+                    } else {
+                        c.value_str.replace('.', sep)
+                    };
+                    w.obj(|w, fc| {
+                        w.field_i64("number", c.number as i64, fc);
+                        w.field_str("symbol", c.symbol, fc);
+                        w.field_str("text", c.text, fc);
+                        w.field_str("sub", c.sub, fc);
+                        w.field_bool("italic", c.italic, fc);
+                        w.field_str("asciiAlias", c.ascii_alias, fc);
+                        w.field_str("name", c.spanish_name, fc);
+                        w.field_str("valueStr", &val_str, fc);
+                        w.field_str("unit", c.unit, fc);
+                    });
+                }
+            });
+        });
+        w.into_string()
+    }
+
+    fn eval_table_json(&self, val: &JsonValue) -> String {
+        let start = val.get("start").and_then(|v| v.as_f64()).unwrap_or(-5.0);
+        let end = val.get("end").and_then(|v| v.as_f64()).unwrap_or(5.0);
+        let step = val.get("step").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let plot_points = val
+            .get("plotPoints")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(240)
+            .clamp(16, MAX_PLOT_POINTS);
+
+        let err_json = |msg: &str| -> String {
+            let mut w = JsonWriter::with_capacity(128);
+            w.obj(|w, first| {
+                w.field_bool("ok", false, first);
+                w.field_str("error", msg, first);
+                w.field_bool("isEquation", false, first);
+                w.push_key("table", first);
+                w.arr(|_| {});
+                w.push_key("curve", first);
+                w.arr(|_| {});
+                w.push_key("roots", first);
+                w.arr(|_| {});
+            });
+            w.into_string()
+        };
+
+        if !start.is_finite() || !end.is_finite() || !step.is_finite() || start >= end || step <= 0.0
+        {
+            return err_json("Rango o paso inválido");
+        }
+
+        let target_slot: Option<&Slot> = if self.system.active {
+            self.system.equations.get(self.system.active_eq).map(|d| &d.root)
+        } else if self.view_mode == ViewMode::ResultView {
+            self.history.get(self.history_index).and_then(|e| match &e.kind {
+                HistoryKind::Numeric(_) | HistoryKind::Equation { .. } => Some(&e.input),
+                HistoryKind::System { equations, .. } => equations.first(),
+            })
+        } else {
+            Some(&self.doc.root)
+        };
+
+        let Some(slot) = target_slot else {
+            return err_json("Introduce una expresión o función de x");
+        };
+
+        // Strip trailing Sto nodes
+        let mut nodes = slot.nodes.as_slice();
+        while matches!(nodes.last(), Some(Node::Sto(_))) {
+            nodes = &nodes[..nodes.len() - 1];
+        }
+        if nodes.is_empty() {
+            return err_json("Introduce una expresión o función de x");
+        }
+
+        let eq_positions: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| if matches!(n, Node::Eq) { Some(i) } else { None })
+            .collect();
+
+        let (expr, is_equation) = if eq_positions.is_empty() {
+            match compile_nodes(nodes, 0) {
+                Ok(e) => (e, false),
+                Err(e) => return err_json(e.message_es()),
+            }
+        } else if eq_positions.len() == 1 {
+            let eq_pos = eq_positions[0];
+            let lhs = match compile_nodes(&nodes[..eq_pos], 0) {
+                Ok(e) => e,
+                Err(e) => return err_json(e.message_es()),
+            };
+            let rhs = match compile_nodes(&nodes[eq_pos + 1..], 0) {
+                Ok(e) => e,
+                Err(e) => return err_json(e.message_es()),
+            };
+            (Expr::Sub(Box::new(lhs), Box::new(rhs)), true)
+        } else {
+            return err_json("La expresión tiene más de un signo =");
+        };
+
+        let env = EvalEnv {
+            vars: &self.vars,
+            angle_mode: self.angle_mode,
+            cmplx_mode: false,
+            cancel: self.cancel_flag.as_deref(),
+        };
+
+        let eval_real_at = |x: f64| -> Result<Option<f64>, MathError> {
+            match eval_expr(&expr, &env, Some(Complex::real(x))) {
+                Ok(c) => {
+                    let clean = c.clean_tiny();
+                    if clean.is_finite() && clean.im == 0.0 {
+                        Ok(Some(clean.re))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Err(MathError::Timeout) => Err(MathError::Timeout),
+                Err(_) => Ok(None),
+            }
+        };
+
+        // 1. Evaluate table rows (capped at MAX_TABLE_ROWS)
+        let mut table_rows: Vec<(f64, f64, bool, String, String)> = Vec::new();
+        for i in 0..MAX_TABLE_ROWS {
+            if env.is_cancelled() {
+                return err_json(MathError::Timeout.message_es());
+            }
+            let mut x = start + (i as f64) * step;
+            if x > end + 1e-9 * step {
+                break;
+            }
+            if x > end {
+                x = end;
+            }
+            if x.abs() < 1e-12 * step {
+                x = 0.0;
+            }
+            let x_str = format_complex(
+                Complex::real(x),
+                FormatMode::Decimal,
+                self.rounding_mode,
+                &self.decimal_separator,
+            )
+            .copy_text;
+
+            match eval_real_at(x) {
+                Ok(Some(y)) => {
+                    let y_str = format_complex(
+                        Complex::real(y),
+                        FormatMode::Decimal,
+                        self.rounding_mode,
+                        &self.decimal_separator,
+                    )
+                    .copy_text;
+                    table_rows.push((x, y, true, x_str, y_str));
+                }
+                Ok(None) => {
+                    table_rows.push((x, 0.0, false, x_str, "Indef.".to_string()));
+                }
+                Err(e) => return err_json(e.message_es()),
+            }
+        }
+
+        // 2. Evaluate curve points
+        let mut curve: Vec<(f64, f64, bool)> = Vec::with_capacity(plot_points);
+        let dx = (end - start) / ((plot_points - 1) as f64);
+        for i in 0..plot_points {
+            if env.is_cancelled() {
+                return err_json(MathError::Timeout.message_es());
+            }
+            let x = if i + 1 == plot_points {
+                end
+            } else {
+                start + (i as f64) * dx
+            };
+            match eval_real_at(x) {
+                Ok(Some(y)) => curve.push((x, y, true)),
+                Ok(None) => curve.push((x, 0.0, false)),
+                Err(e) => return err_json(e.message_es()),
+            }
+        }
+
+        // 3. Detect sign-change root hints on the visible range (rejecting poles)
+        let mut roots: Vec<f64> = Vec::new();
+        let dedup_tol = (end - start) * 1e-3;
+        let push_root = |roots: &mut Vec<f64>, r: f64| {
+            if roots.len() >= MAX_TABLE_ROOTS || !r.is_finite() {
+                return;
+            }
+            let snapped = if r.abs() < 1e-12 * (end - start).max(1.0) {
+                0.0
+            } else {
+                r
+            };
+            if !roots.iter().any(|&old| (old - snapped).abs() <= dedup_tol) {
+                roots.push(snapped);
+            }
+        };
+
+        for win in curve.windows(2) {
+            if env.is_cancelled() || roots.len() >= MAX_TABLE_ROOTS {
+                break;
+            }
+            let (x0, y0, v0) = win[0];
+            let (x1, y1, v1) = win[1];
+            if !v0 {
+                continue;
+            }
+            if y0.abs() <= 1e-9 {
+                push_root(&mut roots, x0);
+                continue;
+            }
+            if v1 && y0 * y1 < 0.0 {
+                let mut a = x0;
+                let mut fa = y0;
+                let mut b = x1;
+                let mut fb = y1;
+                let mut converged = false;
+                for _ in 0..22 {
+                    let mid = 0.5 * (a + b);
+                    match eval_real_at(mid) {
+                        Ok(Some(fm)) => {
+                            if fm == 0.0 || (b - a).abs() <= 1e-10 * (end - start).max(1.0) {
+                                a = mid;
+                                b = mid;
+                                fa = fm;
+                                fb = fm;
+                                converged = true;
+                                break;
+                            }
+                            if fa * fm <= 0.0 {
+                                b = mid;
+                                fb = fm;
+                            } else {
+                                a = mid;
+                                fa = fm;
+                            }
+                        }
+                        _ => {
+                            converged = false;
+                            break;
+                        }
+                    }
+                }
+                let mid = 0.5 * (a + b);
+                let best_f = fa.abs().min(fb.abs());
+                // Reject vertical asymptotes (like 1/x or tan(x)) where |f| explodes instead of shrinking
+                let pole_guard = y0.abs().max(y1.abs()).clamp(1e-3, 1.0);
+                if (converged || best_f < 1e-4 * pole_guard) && best_f < 1e-3 {
+                    push_root(&mut roots, mid);
+                }
+            }
+        }
+        if let Some(&(xl, yl, vl)) = curve.last() {
+            if vl && yl.abs() <= 1e-9 {
+                push_root(&mut roots, xl);
+            }
+        }
+
+        let mut w = JsonWriter::with_capacity(2048 + table_rows.len() * 64 + curve.len() * 32);
+        w.obj(|w, first| {
+            w.field_bool("ok", true, first);
+            w.field_str("error", "", first);
+            w.field_bool("isEquation", is_equation, first);
+            w.push_key("table", first);
+            w.arr(|w| {
+                for (i, (x, y, valid, x_str, y_str)) in table_rows.iter().enumerate() {
+                    if i > 0 {
+                        w.push_char(',');
+                    }
+                    w.obj(|w, fr| {
+                        w.field_f64("x", *x, fr);
+                        w.field_f64("y", if *valid { *y } else { 0.0 }, fr);
+                        w.field_bool("valid", *valid, fr);
+                        w.field_str("xStr", x_str, fr);
+                        w.field_str("yStr", y_str, fr);
+                    });
+                }
+            });
+            w.push_key("curve", first);
+            w.arr(|w| {
+                for (i, (x, y, valid)) in curve.iter().enumerate() {
+                    if i > 0 {
+                        w.push_char(',');
+                    }
+                    w.obj(|w, fp| {
+                        w.field_f64("x", *x, fp);
+                        w.field_f64("y", if *valid { *y } else { 0.0 }, fp);
+                        w.field_bool("valid", *valid, fp);
+                    });
+                }
+            });
+            w.push_key("roots", first);
+            w.arr(|w| {
+                for (i, &r) in roots.iter().enumerate() {
+                    if i > 0 {
+                        w.push_char(',');
+                    }
+                    w.push_f64(r);
+                }
+            });
+        });
+        w.into_string()
+    }
+
+    pub fn export_session_state(&self) -> String {
+        let mut w = JsonWriter::with_capacity(1024);
+        w.obj(|w, first| {
+            w.field_i64("v", 1, first);
+            // Variables (Ans + A..F, X, Y, M + defined flags)
+            w.push_key("vars", first);
+            w.obj(|w, fv| {
+                write_complex_field(w, "Ans", self.vars.ans, fv);
+                for &var in &VarKind::USER_VARS {
+                    write_complex_field(w, var.tag(), self.vars.get(var), fv);
+                }
+                w.push_key("def", fv);
+                w.arr(|w| {
+                    for (i, &d) in self.vars.defined.iter().enumerate() {
+                        if i > 0 {
+                            w.push_char(',');
+                        }
+                        w.push_bool(d);
+                    }
+                });
+            });
+
+            // Document (root slot + cursor path/offset)
+            w.push_key("doc", first);
+            self.doc.write_compact_json(w);
+
+            // View mode & format mode
+            let vm = match self.view_mode {
+                ViewMode::ResultView => "result",
+                ViewMode::Edit | ViewMode::Error(_) => "edit",
+            };
+            w.field_str("viewMode", vm, first);
+
+            let fm = match self.format_mode {
+                FormatMode::Fraction => "frac".to_string(),
+                FormatMode::Decimal => "dec".to_string(),
+                FormatMode::Sexagesimal => "sex".to_string(),
+                FormatMode::Eng(lvl) => format!("eng:{}", lvl),
+                FormatMode::Polar => "polar".to_string(),
+            };
+            w.field_str("formatMode", &fm, first);
+            w.field_usize("historyIndex", self.history_index, first);
+
+            // System mode state
+            w.push_key("system", first);
+            w.obj(|w, fs| {
+                w.field_bool("active", self.system.active, fs);
+                w.field_usize("activeEq", self.system.active_eq, fs);
+                w.field_bool("useExact", self.system.use_exact, fs);
+                w.push_key("equations", fs);
+                w.arr(|w| {
+                    for (i, eq_doc) in self.system.equations.iter().enumerate() {
+                        if i > 0 {
+                            w.push_char(',');
+                        }
+                        eq_doc.write_compact_json(w);
+                    }
+                });
+                if let Some(ref res) = self.system.result {
+                    w.push_key("result", fs);
+                    res.write_compact_json(w);
+                }
+            });
+        });
+        w.into_string()
+    }
+
+    fn render_export_session_json(&self) -> String {
+        let session = self.export_session_state();
+        let mut w = JsonWriter::with_capacity(session.len() + 32);
+        w.obj(|w, first| {
+            w.field_str("sessionState", &session, first);
+        });
+        w.into_string()
+    }
+
+    pub fn import_session_state(&mut self, data: &str) {
+        let Ok(val) = parse_json(data) else {
+            return;
+        };
+
+        // 1. Restore variables
+        if let Some(vars_val) = val.get("vars") {
+            if let Some(ans) = read_complex_field(vars_val, "Ans") {
+                self.vars.ans = ans;
+            }
+            for &var in &VarKind::USER_VARS {
+                if let Some(c) = read_complex_field(vars_val, var.tag()) {
+                    match var {
+                        VarKind::A => self.vars.a = c,
+                        VarKind::B => self.vars.b = c,
+                        VarKind::C => self.vars.c = c,
+                        VarKind::D => self.vars.d = c,
+                        VarKind::E => self.vars.e = c,
+                        VarKind::F => self.vars.f = c,
+                        VarKind::X => self.vars.x = c,
+                        VarKind::Y => self.vars.y = c,
+                        VarKind::M => self.vars.m = c,
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(def_arr) = vars_val.get("def").and_then(|v| v.as_array()) {
+                for (i, item) in def_arr.iter().enumerate().take(9) {
+                    if let Some(b) = item.as_bool() {
+                        self.vars.defined[i] = b;
+                    }
+                }
+            }
+        }
+
+        // 2. Restore document + cursor
+        if let Some(doc_val) = val.get("doc") {
+            if let Some(doc) = Document::from_compact_json(doc_val) {
+                self.doc = doc;
+            }
+        }
+
+        // 3. Restore historyIndex, viewMode, formatMode
+        if let Some(hi) = val.get("historyIndex").and_then(|v| v.as_usize()) {
+            self.history_index = if self.history.is_empty() {
+                0
+            } else {
+                hi.min(self.history.len() - 1)
+            };
+        }
+
+        if let Some(vm) = val.get("viewMode").and_then(|v| v.as_str()) {
+            self.view_mode = match vm {
+                "result" if !self.history.is_empty() => ViewMode::ResultView,
+                _ => ViewMode::Edit,
+            };
+        }
+
+        if let Some(fm) = val.get("formatMode").and_then(|v| v.as_str()) {
+            self.format_mode = if fm == "frac" {
+                FormatMode::Fraction
+            } else if fm == "dec" {
+                FormatMode::Decimal
+            } else if fm == "sex" {
+                FormatMode::Sexagesimal
+            } else if fm == "polar" {
+                FormatMode::Polar
+            } else if let Some(lvl_str) = fm.strip_prefix("eng:") {
+                let lvl = lvl_str.parse::<i32>().unwrap_or(4).clamp(1, 9);
+                FormatMode::Eng(lvl)
+            } else {
+                self.default_format_mode()
+            };
+        }
+
+        // 4. Restore system state
+        if let Some(sys_val) = val.get("system") {
+            if let Some(eq_arr) = sys_val.get("equations").and_then(|v| v.as_array()) {
+                let mut eqs: Vec<Document> = eq_arr
+                    .iter()
+                    .filter_map(Document::from_compact_json)
+                    .take(4)
+                    .collect();
+                while eqs.len() < 2 {
+                    eqs.push(Document::new());
+                }
+                self.system.equations = eqs;
+            }
+            if let Some(ae) = sys_val.get("activeEq").and_then(|v| v.as_usize()) {
+                self.system.active_eq = ae.min(self.system.equations.len().saturating_sub(1));
+            }
+            if let Some(ue) = sys_val.get("useExact").and_then(|v| v.as_bool()) {
+                self.system.use_exact = ue;
+            }
+            self.system.result = sys_val
+                .get("result")
+                .and_then(SystemSolveOutput::from_compact_json);
+            if let Some(active) = sys_val.get("active").and_then(|v| v.as_bool()) {
+                self.system.active = active;
+            }
+        }
+
+        self.shift = false;
+        self.last_emitted_history_version = 0;
     }
 
     fn is_current_result_numeric(&self) -> bool {
@@ -535,14 +1102,17 @@ impl CalculatorEngine {
     }
 
     fn apply_settings(&mut self, val: &JsonValue) {
+        let mut fmt_changed = false;
         if let Some(sep) = val.get("decimalSeparator").and_then(|v| v.as_str()) {
-            if sep == "." || sep == "," {
+            if (sep == "." || sep == ",") && self.decimal_separator != sep {
                 self.decimal_separator = sep.to_string();
+                fmt_changed = true;
             }
         }
         if let Some(pref) = val.get("preferDecimals").and_then(|v| v.as_bool()) {
             if self.prefer_decimals != pref {
                 self.prefer_decimals = pref;
+                fmt_changed = true;
                 if matches!(self.format_mode, FormatMode::Fraction | FormatMode::Decimal) {
                     self.format_mode = self.default_format_mode();
                 }
@@ -560,8 +1130,17 @@ impl CalculatorEngine {
         }
         if let Some(rm) = val.get("roundingMode").and_then(|v| v.as_str()) {
             if let Some(mode) = RoundingMode::from_str(rm) {
-                self.rounding_mode = mode;
+                if self.rounding_mode != mode {
+                    self.rounding_mode = mode;
+                    fmt_changed = true;
+                }
             }
+        }
+        if let Some(compact) = val.get("compactUpdates").and_then(|v| v.as_bool()) {
+            self.compact_updates = compact;
+        }
+        if fmt_changed {
+            self.bump_history_version();
         }
     }
 
@@ -571,12 +1150,32 @@ impl CalculatorEngine {
         };
         self.shift = false;
         self.history_index = index;
-        self.format_mode = self.default_format_mode();
-        if enter_edit {
-            self.doc = Document::from_slot_at_end(entry.input);
-            self.view_mode = ViewMode::Edit;
-        } else {
-            self.view_mode = ViewMode::ResultView;
+        match entry.kind {
+            HistoryKind::System { equations, output } => {
+                let mut docs: Vec<Document> = equations
+                    .into_iter()
+                    .map(Document::from_slot_at_end)
+                    .take(4)
+                    .collect();
+                while docs.len() < 2 {
+                    docs.push(Document::new());
+                }
+                self.system.equations = docs;
+                self.system.active_eq = 0;
+                self.system.result = Some(output);
+                self.system.use_exact = !self.prefer_decimals;
+                self.system.active = true;
+            }
+            HistoryKind::Numeric(_) | HistoryKind::Equation { .. } => {
+                self.system.active = false;
+                self.format_mode = self.default_format_mode();
+                if enter_edit {
+                    self.doc = Document::from_slot_at_end(entry.input);
+                    self.view_mode = ViewMode::Edit;
+                } else {
+                    self.view_mode = ViewMode::ResultView;
+                }
+            }
         }
     }
 
@@ -673,8 +1272,12 @@ impl CalculatorEngine {
             }
             "key_equals" => {
                 if let Some(entry) = self.history.get(self.history_index).cloned() {
-                    self.doc = Document::from_slot_at_end(entry.input);
-                    self.evaluate_current_doc();
+                    if matches!(entry.kind, HistoryKind::System { .. }) {
+                        self.select_history_entry(self.history_index, false);
+                    } else {
+                        self.doc = Document::from_slot_at_end(entry.input);
+                        self.evaluate_current_doc();
+                    }
                 }
             }
             other => {
@@ -689,6 +1292,9 @@ impl CalculatorEngine {
                         | "key_minus"
                         | "key_x"
                         | "key_div"
+                        | "key_mod"
+                        | "key_ncr"
+                        | "key_npr"
                         | "key_frac"
                         | "key_pow2"
                         | "key_pow3"
@@ -758,6 +1364,26 @@ impl CalculatorEngine {
         let env = self.eval_env();
         let out = solve_unordered_system(&slots, &env);
         self.system.use_exact = !self.prefer_decimals;
+
+        if matches!(
+            out.status.as_str(),
+            "unique" | "multiple" | "inconsistent" | "infinite"
+        ) {
+            let primary_slot = slots
+                .iter()
+                .find(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(Slot::empty);
+            let entry = HistoryEntry {
+                input: primary_slot,
+                kind: HistoryKind::System {
+                    equations: slots,
+                    output: out.clone(),
+                },
+            };
+            self.append_history_entry(entry);
+        }
+
         self.system.result = Some(out);
     }
 
@@ -849,6 +1475,7 @@ impl CalculatorEngine {
                 "key_pown" => Some("key_sqrtn"),
                 "key_pow_minus1" => Some("key_faculty"),
                 "key_integ" => Some("key_deriv"),
+                "key_sum" => Some("key_prod"),
                 "key_ln" => Some("key_epow"),
                 "key_sin" => Some("key_sin_minus1"),
                 "key_cos" => Some("key_cos_minus1"),
@@ -896,6 +1523,9 @@ impl CalculatorEngine {
             "key_minus" | "key_neg" => doc.insert_leaf(Node::Op(OpKind::Minus)),
             "key_x" => doc.insert_leaf(Node::Op(OpKind::Mul)),
             "key_div" => doc.insert_leaf(Node::Op(OpKind::Div)),
+            "key_mod" => doc.insert_leaf(Node::Op(OpKind::Mod)),
+            "key_ncr" => doc.insert_leaf(Node::Op(OpKind::Ncr)),
+            "key_npr" => doc.insert_leaf(Node::Op(OpKind::Npr)),
             "key_eq_sign" => doc.insert_eq(),
             "key_lparen" => doc.insert_leaf(Node::LParen),
             "key_rparen" => doc.insert_leaf(Node::RParen),
@@ -935,6 +1565,10 @@ impl CalculatorEngine {
             "key_atanh" => doc.insert_leaf(Node::Func(FuncKind::Atanh)),
             "key_log" => doc.insert_leaf(Node::Func(FuncKind::Log)),
             "key_ln" => doc.insert_leaf(Node::Func(FuncKind::Ln)),
+            "key_arg" => doc.insert_leaf(Node::Func(FuncKind::Arg)),
+            "key_conj" => doc.insert_leaf(Node::Func(FuncKind::Conj)),
+            "key_re" => doc.insert_leaf(Node::Func(FuncKind::RealPart)),
+            "key_im" => doc.insert_leaf(Node::Func(FuncKind::ImagPart)),
 
             // 2D Structured Nodes
             "key_frac" => doc.insert_frac(),
@@ -952,6 +1586,9 @@ impl CalculatorEngine {
             "key_logn" => doc.insert_logn(),
             "key_deriv" => doc.insert_deriv(),
             "key_integ" => doc.insert_integ(),
+            "key_abs" => doc.insert_abs(),
+            "key_sum" => doc.insert_sum(),
+            "key_prod" => doc.insert_prod(),
 
             // Navigation & deletion
             "key_dir0" => doc.move_left(),
@@ -1005,10 +1642,8 @@ impl CalculatorEngine {
             "key_M_minus" => self.append_sto_and_eval(StoKind::MemMinus),
 
             // Evaluate or Solve
-            "key_equals" => {
-                if !self.doc.is_empty() {
-                    self.evaluate_current_doc();
-                }
+            "key_equals" if !self.doc.is_empty() => {
+                self.evaluate_current_doc();
             }
 
             _ => {}
@@ -1091,13 +1726,18 @@ impl CalculatorEngine {
         }
     }
 
-    fn push_history_entry(&mut self, entry: HistoryEntry) {
+    fn append_history_entry(&mut self, entry: HistoryEntry) {
         self.history.push(entry);
         if self.history.len() > MAX_HISTORY {
             let excess = self.history.len() - MAX_HISTORY;
             self.history.drain(0..excess);
         }
         self.history_index = self.history.len() - 1;
+        self.bump_history_version();
+    }
+
+    fn push_history_entry(&mut self, entry: HistoryEntry) {
+        self.append_history_entry(entry);
         self.format_mode = self.default_format_mode();
         self.view_mode = ViewMode::ResultView;
     }
@@ -1108,7 +1748,7 @@ impl CalculatorEngine {
         }
         if self.doc.is_empty()
             || self.is_slot_equation_mode(&self.doc.root)
-            || self.doc.root.has_integ()
+            || self.doc.root.has_heavy_calc()
             || self.doc.root.has_sto()
         {
             return None;
@@ -1150,18 +1790,23 @@ impl CalculatorEngine {
                                     if j > 0 {
                                         w.push_char(',');
                                     }
-                                    w.obj(|w, fs| {
-                                        w.field_str("l", &sol.label, fs);
-                                        w.field_f64("re", sol.value.re, fs);
-                                        w.field_f64("im", sol.value.im, fs);
-                                        w.field_bool("cx", sol.is_complex, fs);
-                                        if let Some(ref sym) = sol.symbolic {
-                                            w.push_key("sym", fs);
-                                            sym.write_compact_json(w);
-                                        }
-                                    });
+                                    sol.write_compact_json(w);
                                 }
                             });
+                        }
+                        HistoryKind::System { equations, output } => {
+                            w.field_bool("sys", true, first);
+                            w.push_key("eqs", first);
+                            w.arr(|w| {
+                                for (j, eq_slot) in equations.iter().enumerate() {
+                                    if j > 0 {
+                                        w.push_char(',');
+                                    }
+                                    write_slot_compact_json(w, eq_slot);
+                                }
+                            });
+                            w.push_key("res", first);
+                            output.write_compact_json(w);
                         }
                     }
                 });
@@ -1179,6 +1824,36 @@ impl CalculatorEngine {
         };
         let mut restored = Vec::new();
         for item in arr {
+            let is_sys = item.get("sys").and_then(|v| v.as_bool()).unwrap_or(false);
+            if is_sys {
+                let eqs: Vec<Slot> = item
+                    .get("eqs")
+                    .and_then(|v| v.as_array())
+                    .map(|earr| earr.iter().filter_map(slot_from_compact_json).collect())
+                    .unwrap_or_default();
+                let Some(output) = item
+                    .get("res")
+                    .and_then(SystemSolveOutput::from_compact_json)
+                else {
+                    continue;
+                };
+                if eqs.is_empty() {
+                    continue;
+                }
+                let primary = item
+                    .get("slot")
+                    .and_then(slot_from_compact_json)
+                    .unwrap_or_else(|| eqs[0].clone());
+                restored.push(HistoryEntry {
+                    input: primary,
+                    kind: HistoryKind::System {
+                        equations: eqs,
+                        output,
+                    },
+                });
+                continue;
+            }
+
             let Some(slot_val) = item.get("slot") else {
                 continue;
             };
@@ -1195,27 +1870,9 @@ impl CalculatorEngine {
                 let mut solutions = Vec::new();
                 if let Some(sarr) = item.get("sols").and_then(|v| v.as_array()) {
                     for sitem in sarr {
-                        let label = sitem
-                            .get("l")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("x")
-                            .to_string();
-                        let re = sitem.get("re").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let im = sitem.get("im").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        if !re.is_finite() || !im.is_finite() {
-                            continue;
+                        if let Some(sol) = SolvedRoot::from_compact_json(sitem) {
+                            solutions.push(sol);
                         }
-                        let is_complex =
-                            sitem.get("cx").and_then(|v| v.as_bool()).unwrap_or(im != 0.0);
-                        let symbolic = sitem
-                            .get("sym")
-                            .and_then(SymbolicRoot::from_compact_json);
-                        solutions.push(SolvedRoot {
-                            label,
-                            value: Complex::new(re, im),
-                            symbolic,
-                            is_complex,
-                        });
                     }
                 }
                 restored.push(HistoryEntry {
@@ -1248,15 +1905,17 @@ impl CalculatorEngine {
                         }
                     }
                 }
+                HistoryKind::System { .. } => {}
             }
         }
         self.history = restored;
         self.history_index = self.history.len().saturating_sub(1);
+        self.bump_history_version();
     }
 
-    /// Serializes the complete v3.0 calculator UI state JSON.
-    pub fn render_state_json(&self) -> String {
-        let mut w = JsonWriter::with_capacity(2560);
+    /// Serializes the calculator UI state JSON (with incremental history elision when `compact_updates` is active).
+    pub fn render_state_json(&mut self) -> String {
+        let mut w = JsonWriter::with_capacity(2048);
 
         let is_error = matches!(self.view_mode, ViewMode::Error(_));
         let error_msg = match self.view_mode {
@@ -1281,14 +1940,20 @@ impl CalculatorEngine {
             if let Some(entry) = self.history.get(self.history_index) {
                 match &entry.kind {
                     HistoryKind::Numeric(val) => {
-                        let out = format_complex(
+                        let out = format_complex_with_angle(
                             *val,
                             self.format_mode,
+                            self.angle_mode,
                             self.rounding_mode,
                             &self.decimal_separator,
                         );
-                        let export_out =
-                            format_complex(*val, self.format_mode, self.rounding_mode, ".");
+                        let export_out = format_complex_with_angle(
+                            *val,
+                            self.format_mode,
+                            self.angle_mode,
+                            self.rounding_mode,
+                            ".",
+                        );
                         let copy_latex = format_numeric_copy_latex(&entry.input, &export_out);
                         let copy_typst = format_numeric_copy_typst(&entry.input, &export_out);
                         is_fraction_output = out.is_fraction;
@@ -1332,6 +1997,42 @@ impl CalculatorEngine {
                         (
                             entry.input.clone(),
                             summary,
+                            true,
+                            false,
+                            0,
+                            0,
+                            copy_latex,
+                            copy_typst,
+                        )
+                    }
+                    HistoryKind::System { equations, output } => {
+                        let use_exact = !self.prefer_decimals;
+                        let plain = format_system_copy_plain(
+                            output,
+                            use_exact,
+                            self.rounding_mode,
+                            &self.decimal_separator,
+                        );
+                        let copy_latex = format_system_copy_latex(
+                            equations,
+                            output,
+                            use_exact,
+                            self.rounding_mode,
+                        );
+                        let copy_typst = format_system_copy_typst(
+                            equations,
+                            output,
+                            use_exact,
+                            self.rounding_mode,
+                        );
+                        let out = FormattedOutput::from_nodes(
+                            vec![OutputNode::Text(plain.clone())],
+                            plain,
+                            false,
+                        );
+                        (
+                            entry.input.clone(),
+                            out,
                             true,
                             false,
                             0,
@@ -1386,7 +2087,13 @@ impl CalculatorEngine {
         let has_preview = preview.is_some();
         let preview_out = preview.unwrap_or_else(FormattedOutput::empty);
 
-        let serialized_history = self.export_serialized_history();
+        let skip_history =
+            self.compact_updates && self.history_version == self.last_emitted_history_version;
+        let serialized_history = if skip_history {
+            String::new()
+        } else {
+            self.export_serialized_history()
+        };
 
         w.obj(|w, first| {
             // inputSlot with sequential slotIds 0, 1, 2, ...
@@ -1403,7 +2110,7 @@ impl CalculatorEngine {
             w.field_bool("hasResult", has_result, first);
             w.field_bool("isFractionOutput", has_result && is_fraction_output, first);
 
-            // v3.0 Equation Mode, Live Preview, Solutions & Variables
+            // Equation Mode, Live Preview, Solutions & Variables
             w.field_bool("isEquationMode", is_equation_mode, first);
             w.field_bool("hasPreview", has_preview, first);
             w.push_key("previewSlot", first);
@@ -1453,123 +2160,188 @@ impl CalculatorEngine {
 
             w.field_bool("isError", is_error, first);
             w.field_str("errorMessage", error_msg, first);
-            w.field_bool("isOff", false, first);
-            w.field_str("action", "none", first);
-
-            // activeMenu (always none in v3.0 touch-first architecture)
-            w.push_key("activeMenu", first);
-            w.obj(|w, fm| {
-                w.field_str("type", "none", fm);
-                w.field_str("title", "", fm);
-                w.field_str("inputPreview", "", fm);
-                w.push_key("options", fm);
-                w.arr(|_| {});
-            });
 
             // indicators
             w.push_key("indicators", first);
             w.obj(|w, f2| {
                 w.field_bool("shift", self.shift, f2);
-                w.field_bool("alpha", false, f2);
-                w.field_bool("sto", false, f2);
                 w.field_bool("mem", self.vars.has_nonzero_mem(), f2);
                 w.field_bool("cmplx", self.calc_mode == CalcMode::Cmplx, f2);
                 w.field_str("angleMode", self.angle_mode.as_str(), f2);
                 w.field_str("roundingMode", self.rounding_mode.as_str(), f2);
                 w.field_str("decimalSeparator", &self.decimal_separator, f2);
                 w.field_bool("preferDecimals", self.prefer_decimals, f2);
-                w.field_bool("turnOffClose", false, f2);
+                w.field_bool(
+                    "polarOutput",
+                    has_result && self.format_mode == FormatMode::Polar,
+                    f2,
+                );
             });
 
-            // history
-            w.push_key("history", first);
-            w.arr(|w| {
-                let default_fmt = self.default_format_mode();
-                let use_exact = !self.prefer_decimals;
-                for (idx, entry) in self.history.iter().enumerate() {
-                    if idx > 0 {
-                        w.push_char(',');
-                    }
-                    w.obj(|w, fh| {
-                        w.field_usize("index", idx, fh);
-                        w.push_key("inputSlot", fh);
-                        let mut no_id = None;
-                        write_input_slot_json(w, &entry.input, &self.decimal_separator, &mut no_id);
-                        match &entry.kind {
-                            HistoryKind::Numeric(val) => {
-                                let out = format_complex(
-                                    *val,
-                                    default_fmt,
-                                    self.rounding_mode,
-                                    &self.decimal_separator,
-                                );
-                                let export_out =
-                                    format_complex(*val, default_fmt, self.rounding_mode, ".");
-                                let copy_latex =
-                                    format_numeric_copy_latex(&entry.input, &export_out);
-                                let copy_typst =
-                                    format_numeric_copy_typst(&entry.input, &export_out);
-                                w.push_key("outputSlot", fh);
-                                out.write_slot_json(w);
-                                w.field_str("outputCopyText", &out.copy_text, fh);
-                                w.field_str("outputCopyLatex", &copy_latex, fh);
-                                w.field_str("outputCopyTypst", &copy_typst, fh);
-                                w.field_bool("isEquation", false, fh);
-                                w.field_str("solutionNote", "", fh);
-                                w.push_key("solutions", fh);
-                                w.arr(|_| {});
-                            }
-                            HistoryKind::Equation { solutions, note } => {
-                                let summary = format_equation_summary(
-                                    solutions,
-                                    note,
-                                    use_exact,
-                                    self.rounding_mode,
-                                    &self.decimal_separator,
-                                );
-                                let copy_latex = format_equation_copy_latex(
-                                    &entry.input,
-                                    solutions,
-                                    note,
-                                    use_exact,
-                                    self.rounding_mode,
-                                );
-                                let copy_typst = format_equation_copy_typst(
-                                    &entry.input,
-                                    solutions,
-                                    note,
-                                    use_exact,
-                                    self.rounding_mode,
-                                );
-                                w.push_key("outputSlot", fh);
-                                summary.write_slot_json(w);
-                                w.field_str("outputCopyText", &summary.copy_text, fh);
-                                w.field_str("outputCopyLatex", &copy_latex, fh);
-                                w.field_str("outputCopyTypst", &copy_typst, fh);
-                                w.field_bool("isEquation", true, fh);
-                                w.field_str("solutionNote", note, fh);
-                                w.push_key("solutions", fh);
-                                w.arr(|w| {
-                                    for (j, sol) in solutions.iter().enumerate() {
-                                        if j > 0 {
-                                            w.push_char(',');
-                                        }
-                                        sol.write_json(
-                                            w,
-                                            self.rounding_mode,
-                                            &self.decimal_separator,
-                                        );
-                                    }
-                                });
-                            }
+            // Incremental history version & optional full history payload
+            w.field_u64("historyVersion", self.history_version, first);
+            w.field_bool("historyUnchanged", skip_history, first);
+
+            if !skip_history {
+                w.push_key("history", first);
+                w.arr(|w| {
+                    let default_fmt = self.default_format_mode();
+                    let use_exact = !self.prefer_decimals;
+                    for (idx, entry) in self.history.iter().enumerate() {
+                        if idx > 0 {
+                            w.push_char(',');
                         }
-                    });
-                }
-            });
+                        w.obj(|w, fh| {
+                            w.field_usize("index", idx, fh);
+                            w.push_key("inputSlot", fh);
+                            let mut no_id = None;
+                            write_input_slot_json(
+                                w,
+                                &entry.input,
+                                &self.decimal_separator,
+                                &mut no_id,
+                            );
+                            match &entry.kind {
+                                HistoryKind::Numeric(val) => {
+                                    let out = format_complex(
+                                        *val,
+                                        default_fmt,
+                                        self.rounding_mode,
+                                        &self.decimal_separator,
+                                    );
+                                    let export_out =
+                                        format_complex(*val, default_fmt, self.rounding_mode, ".");
+                                    let copy_latex =
+                                        format_numeric_copy_latex(&entry.input, &export_out);
+                                    let copy_typst =
+                                        format_numeric_copy_typst(&entry.input, &export_out);
+                                    w.push_key("outputSlot", fh);
+                                    out.write_slot_json(w);
+                                    w.field_str("outputCopyText", &out.copy_text, fh);
+                                    w.field_str("outputCopyLatex", &copy_latex, fh);
+                                    w.field_str("outputCopyTypst", &copy_typst, fh);
+                                    w.field_bool("isEquation", false, fh);
+                                    w.field_bool("isSystem", false, fh);
+                                    w.field_str("solutionNote", "", fh);
+                                    w.push_key("solutions", fh);
+                                    w.arr(|_| {});
+                                }
+                                HistoryKind::Equation { solutions, note } => {
+                                    let summary = format_equation_summary(
+                                        solutions,
+                                        note,
+                                        use_exact,
+                                        self.rounding_mode,
+                                        &self.decimal_separator,
+                                    );
+                                    let copy_latex = format_equation_copy_latex(
+                                        &entry.input,
+                                        solutions,
+                                        note,
+                                        use_exact,
+                                        self.rounding_mode,
+                                    );
+                                    let copy_typst = format_equation_copy_typst(
+                                        &entry.input,
+                                        solutions,
+                                        note,
+                                        use_exact,
+                                        self.rounding_mode,
+                                    );
+                                    w.push_key("outputSlot", fh);
+                                    summary.write_slot_json(w);
+                                    w.field_str("outputCopyText", &summary.copy_text, fh);
+                                    w.field_str("outputCopyLatex", &copy_latex, fh);
+                                    w.field_str("outputCopyTypst", &copy_typst, fh);
+                                    w.field_bool("isEquation", true, fh);
+                                    w.field_bool("isSystem", false, fh);
+                                    w.field_str("solutionNote", note, fh);
+                                    w.push_key("solutions", fh);
+                                    w.arr(|w| {
+                                        for (j, sol) in solutions.iter().enumerate() {
+                                            if j > 0 {
+                                                w.push_char(',');
+                                            }
+                                            sol.write_json(
+                                                w,
+                                                self.rounding_mode,
+                                                &self.decimal_separator,
+                                            );
+                                        }
+                                    });
+                                }
+                                HistoryKind::System { equations, output } => {
+                                    let plain = format_system_copy_plain(
+                                        output,
+                                        use_exact,
+                                        self.rounding_mode,
+                                        &self.decimal_separator,
+                                    );
+                                    let copy_latex = format_system_copy_latex(
+                                        equations,
+                                        output,
+                                        use_exact,
+                                        self.rounding_mode,
+                                    );
+                                    let copy_typst = format_system_copy_typst(
+                                        equations,
+                                        output,
+                                        use_exact,
+                                        self.rounding_mode,
+                                    );
+                                    let summary_out = FormattedOutput::from_nodes(
+                                        vec![OutputNode::Text(plain.clone())],
+                                        plain.clone(),
+                                        false,
+                                    );
+                                    w.push_key("outputSlot", fh);
+                                    summary_out.write_slot_json(w);
+                                    w.field_str("outputCopyText", &plain, fh);
+                                    w.field_str("outputCopyLatex", &copy_latex, fh);
+                                    w.field_str("outputCopyTypst", &copy_typst, fh);
+                                    w.field_bool("isEquation", false, fh);
+                                    w.field_bool("isSystem", true, fh);
+                                    w.field_str("solutionNote", &output.message, fh);
+                                    w.push_key("solutions", fh);
+                                    w.arr(|_| {});
+                                    w.push_key("systemEquations", fh);
+                                    w.arr(|w| {
+                                        let mut first_eq = true;
+                                        for eq_slot in equations {
+                                            if eq_slot.is_empty() {
+                                                continue;
+                                            }
+                                            if !first_eq {
+                                                w.push_char(',');
+                                            }
+                                            first_eq = false;
+                                            let mut no_id = None;
+                                            write_input_slot_json(
+                                                w,
+                                                eq_slot,
+                                                &self.decimal_separator,
+                                                &mut no_id,
+                                            );
+                                        }
+                                    });
+                                    w.push_key("systemResult", fh);
+                                    output.write_json(
+                                        w,
+                                        equations,
+                                        use_exact,
+                                        self.rounding_mode,
+                                        &self.decimal_separator,
+                                    );
+                                }
+                            }
+                        });
+                    }
+                });
 
-            w.field_str("serializedHistory", &serialized_history, first);
+                w.field_str("serializedHistory", &serialized_history, first);
+            }
 
-            // v3.1 Integrated Unordered Systems Mode state
+            // Integrated Unordered Systems Mode state
             w.push_key("system", first);
             w.obj(|w, fs| {
                 w.field_bool("active", self.system.active, fs);
@@ -1642,6 +2414,33 @@ impl CalculatorEngine {
             }
         });
 
+        if !skip_history {
+            self.last_emitted_history_version = self.history_version;
+        }
+
         w.into_string()
+    }
+}
+
+fn write_complex_field(w: &mut JsonWriter, key: &str, c: Complex, first: &mut bool) {
+    w.push_key(key, first);
+    w.arr(|w| {
+        w.push_f64(c.re);
+        w.push_char(',');
+        w.push_f64(c.im);
+    });
+}
+
+fn read_complex_field(obj: &JsonValue, key: &str) -> Option<Complex> {
+    let pair = obj.get(key)?.as_array()?;
+    if pair.len() != 2 {
+        return None;
+    }
+    let re = pair[0].as_f64()?;
+    let im = pair[1].as_f64()?;
+    if re.is_finite() && im.is_finite() {
+        Some(Complex::new(re, im))
+    } else {
+        None
     }
 }

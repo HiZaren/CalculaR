@@ -15,7 +15,7 @@ import android.widget.TextView
 
 /**
  * Integrated touch-first Linear & Non-Linear Systems view rendered inside DisplayCardView.
- * Uses compact `MathDisplayView` rows driven by CalculaR's native keypad — zero EditText,
+ * Uses auto-expanding `MathDisplayView` rows driven by CalculaR's native keypad — zero EditText,
  * zero Android soft keyboard.
  */
 class SystemsModeView(context: Context) : LinearLayout(context) {
@@ -26,6 +26,7 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
     var onClear: (() -> Unit)? = null
     var onExit: (() -> Unit)? = null
     var onToggleSd: (() -> Unit)? = null
+    var onUseAsAns: ((setIndex: Int, varIndex: Int) -> Unit)? = null
     var onLongPressPaste: ((rawX: Float, rawY: Float) -> Unit)? = null
     var onCopyText: ((String) -> Unit)? = null
     var onLongPressCopy: ((plain: String, latex: String, typst: String) -> Unit)? = null
@@ -34,7 +35,10 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
     private fun dp(v: Float): Float = v * density
     private fun dpInt(v: Float): Int = (v * density).toInt()
 
+    private val titleBadge: TextView
     private val countPill: TextView
+    private val clearBtn: TextView
+    private val exitBtn: TextView
     private val eqScroll: ScrollView
     private val eqContainer: LinearLayout
     private val divider: View
@@ -48,13 +52,15 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
         val card: LinearLayout,
         val indexBadge: TextView,
         val mathView: MathDisplayView,
-        val removeBtn: VectorIconButton
+        val removeBtn: VectorIconButton,
+        var lastActive: Boolean? = null
     )
 
     private val rowHolders = ArrayList<EqRowHolder>(4)
     private var lastRenderedResult: SystemModeResult? = null
     private var lastRenderedExact: Boolean = true
     private var lastHasResultLayout: Boolean? = null
+    private var lastSystemState: SystemModeState? = null
 
     private val placeholders = arrayOf(
         "Ej: 2x + y = 5",
@@ -73,31 +79,24 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val badge = TextView(context).apply {
+        titleBadge = TextView(context).apply {
             text = "SISTEMAS"
             typeface = AppFonts.sansBold
-            setTextColor(Theme.ACCENT_PURPLE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             setPadding(dpInt(8f), dpInt(3f), dpInt(8f), dpInt(3f))
-            background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(7f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
         }
 
         countPill = TextView(context).apply {
             text = "2 ec."
             typeface = AppFonts.sansSemiBold
-            setTextColor(Theme.TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setPadding(dpInt(6f), 0, 0, 0)
         }
 
-        val clearBtn = makeHeaderChip("Limpiar", Theme.ACTION_TEXT, Theme.ACTION_KEY, Theme.ACTION_KEY_RIM) {
-            onClear?.invoke()
-        }
-        val exitBtn = makeHeaderChip("Salir", Theme.TEXT_SECONDARY, Theme.PILL_IDLE_BG, Theme.PILL_IDLE_BORDER) {
-            onExit?.invoke()
-        }
+        clearBtn = makeHeaderChip("Limpiar") { onClear?.invoke() }
+        exitBtn = makeHeaderChip("Salir") { onExit?.invoke() }
 
-        header.addView(badge)
+        header.addView(titleBadge)
         header.addView(countPill)
         header.addView(View(context), LayoutParams(0, 1, 1f))
         header.addView(clearBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
@@ -122,7 +121,6 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
 
         // Subtle divider between equations and solution section
         divider = View(context).apply {
-            setBackgroundColor(0xFF231D3A.toInt())
             visibility = GONE
         }
         addView(divider, LayoutParams(LayoutParams.MATCH_PARENT, dpInt(1f)).apply {
@@ -153,7 +151,7 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 onToggleSd?.invoke()
             }
         }
@@ -174,9 +172,35 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
             addView(resultBody, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
         addView(resultScroll, LayoutParams(LayoutParams.MATCH_PARENT, 0, 0.90f))
+
+        applyTheme()
+    }
+
+    fun applyTheme() {
+        titleBadge.setTextColor(Theme.ACCENT_PURPLE)
+        titleBadge.background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(7f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
+        countPill.setTextColor(Theme.TEXT_MUTED)
+
+        clearBtn.setTextColor(Theme.ACTION_TEXT)
+        clearBtn.background = Theme.roundedDrawable(Theme.ACTION_KEY, dp(8f), dpInt(1f), Theme.ACTION_KEY_RIM)
+
+        exitBtn.setTextColor(Theme.TEXT_SECONDARY)
+        exitBtn.background = Theme.roundedDrawable(Theme.PILL_IDLE_BG, dp(8f), dpInt(1f), Theme.PILL_IDLE_BORDER)
+
+        divider.setBackgroundColor(Theme.DIVIDER)
+
+        for (holder in rowHolders) {
+            holder.lastActive = null
+            holder.mathView.applyTheme()
+            holder.removeBtn.applyTheme(Theme.TEXT_MUTED)
+        }
+
+        lastRenderedResult = null
+        lastSystemState?.let { updateState(it) }
     }
 
     fun updateState(sys: SystemModeState) {
+        lastSystemState = sys
         val eqs = sys.equations
         countPill.text = "${eqs.size} ec."
 
@@ -197,24 +221,28 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
         }
 
         val canRemove = eqs.size > 2
+        val activeRowBg = Theme.blend(Theme.CARD_ELEVATED, Theme.ACCENT_PURPLE, if (Theme.IS_LIGHT) 0.10f else 0.13f)
         for (i in eqs.indices) {
             val item = eqs[i]
             val holder = rowHolders[i]
             val isActive = i == sys.activeEqIndex
 
-            holder.card.background = Theme.roundedDrawable(
-                fillColor = if (isActive) 0xFF1D1733.toInt() else Theme.CARD_ELEVATED,
-                radiusPx = dp(11f),
-                strokeWidthPx = dpInt(if (isActive) 1.35f else 1f),
-                strokeColor = if (isActive) Theme.ACCENT_PURPLE else Theme.CARD_BORDER
-            )
-            holder.indexBadge.setTextColor(if (isActive) Color.WHITE else Theme.TEXT_SECONDARY)
-            holder.indexBadge.background = Theme.roundedDrawable(
-                fillColor = if (isActive) Theme.EQUALS_END else Theme.PILL_IDLE_BG,
-                radiusPx = dp(7f),
-                strokeWidthPx = if (isActive) 0 else dpInt(1f),
-                strokeColor = Theme.PILL_IDLE_BORDER
-            )
+            if (holder.lastActive != isActive) {
+                holder.lastActive = isActive
+                holder.card.background = Theme.roundedDrawable(
+                    fillColor = if (isActive) activeRowBg else Theme.CARD_ELEVATED,
+                    radiusPx = dp(11f),
+                    strokeWidthPx = dpInt(if (isActive) 1.35f else 1f),
+                    strokeColor = if (isActive) Theme.ACCENT_PURPLE else Theme.CARD_BORDER
+                )
+                holder.indexBadge.setTextColor(if (isActive) Color.WHITE else Theme.TEXT_SECONDARY)
+                holder.indexBadge.background = Theme.roundedDrawable(
+                    fillColor = if (isActive) Theme.EQUALS_END else Theme.PILL_IDLE_BG,
+                    radiusPx = dp(7f),
+                    strokeWidthPx = if (isActive) 0 else dpInt(1f),
+                    strokeColor = Theme.PILL_IDLE_BORDER
+                )
+            }
             holder.indexBadge.text = (i + 1).toString()
 
             holder.mathView.placeholderText = placeholders.getOrElse(i) { "Ecuación ${i + 1}" }
@@ -269,7 +297,7 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                Theme.performHaptic(this, HapticFeedbackConstants.CLOCK_TICK)
                 onSelectEq?.invoke(index)
             }
         }
@@ -283,6 +311,7 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
 
         val mathView = MathDisplayView(context).apply {
             compactMode = true
+            wrapContentHeight = true
             onSetCursor = { slotId, offset ->
                 this@SystemsModeView.onSetCursor?.invoke(slotId, offset)
             }
@@ -296,7 +325,7 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
             drawPillBackground = false
             contentDescription = "Quitar ecuación ${index + 1}"
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 onRemoveEq?.invoke(index)
             }
         }
@@ -304,7 +333,7 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
         card.addView(indexBadge, LayoutParams(dpInt(22f), dpInt(22f)).apply {
             rightMargin = dpInt(4f)
         })
-        card.addView(mathView, LayoutParams(0, dpInt(44f), 1f))
+        card.addView(mathView, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         card.addView(removeBtn, LayoutParams(dpInt(28f), dpInt(28f)).apply {
             leftMargin = dpInt(2f)
         })
@@ -348,7 +377,14 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
                     val values = res.sets[0].values
                     for (j in values.indices) {
                         resultBody.addView(
-                            createSolutionValueRow(values[j], showExact, res.copyLatex, res.copyTypst),
+                            createSolutionValueRow(
+                                setIndex = 0,
+                                varIndex = j,
+                                sol = values[j],
+                                showExact = showExact,
+                                fullLatex = res.copyLatex,
+                                fullTypst = res.copyTypst
+                            ),
                             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                                 if (j < values.lastIndex) bottomMargin = dpInt(4f)
                             }
@@ -373,7 +409,15 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
                         })
                         for (vIdx in set.values.indices) {
                             groupCard.addView(
-                                createSolutionValueRow(set.values[vIdx], showExact, res.copyLatex, res.copyTypst, nested = true),
+                                createSolutionValueRow(
+                                    setIndex = sIdx,
+                                    varIndex = vIdx,
+                                    sol = set.values[vIdx],
+                                    showExact = showExact,
+                                    fullLatex = res.copyLatex,
+                                    fullTypst = res.copyTypst,
+                                    nested = true
+                                ),
                                 LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                                     if (vIdx < set.values.lastIndex) bottomMargin = dpInt(3f)
                                 }
@@ -419,7 +463,7 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
         banner.isClickable = true
         banner.isLongClickable = true
         banner.setOnLongClickListener {
-            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            Theme.performHaptic(banner, HapticFeedbackConstants.LONG_PRESS)
             onLongPressCopy?.invoke(plain, latex, typst)
             true
         }
@@ -432,6 +476,8 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
     }
 
     private fun createSolutionValueRow(
+        setIndex: Int,
+        varIndex: Int,
         sol: SolutionItem,
         showExact: Boolean,
         fullLatex: String,
@@ -448,7 +494,7 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dpInt(if (nested) 6f else 8f), dpInt(if (nested) 4f else 6f), dpInt(8f), dpInt(if (nested) 4f else 6f))
             background = if (nested) {
-                Theme.roundedDrawable(0xFF161227.toInt(), dp(8f), dpInt(1f), 0xFF282043.toInt())
+                Theme.roundedDrawable(Theme.DISPLAY_CARD, dp(8f), dpInt(1f), Theme.CARD_BORDER)
             } else {
                 Theme.roundedDrawable(
                     Theme.CARD_ELEVATED,
@@ -460,11 +506,11 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 onCopyText?.invoke(plain)
             }
             setOnLongClickListener {
-                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                Theme.performHaptic(this, HapticFeedbackConstants.LONG_PRESS)
                 onLongPressCopy?.invoke(plain, latex, typst)
                 true
             }
@@ -487,11 +533,11 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
             setSlot(slot)
             isClickable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 onCopyText?.invoke(plain)
             }
             setOnLongClickListener {
-                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                Theme.performHaptic(this, HapticFeedbackConstants.LONG_PRESS)
                 onLongPressCopy?.invoke(plain, latex, typst)
                 true
             }
@@ -503,35 +549,39 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
             addView(mv, FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         }
 
-        val copyChip = TextView(context).apply {
-            text = "Copiar"
+        val ansChip = TextView(context).apply {
+            text = "→ Ans"
             typeface = AppFonts.sansSemiBold
-            setTextColor(Theme.TEXT_MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            setPadding(dpInt(7f), dpInt(3f), dpInt(7f), dpInt(3f))
-            background = Theme.roundedDrawable(Theme.PILL_IDLE_BG, dp(7f), dpInt(1f), Theme.PILL_IDLE_BORDER)
+            setTextColor(Theme.ACCENT_PURPLE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(dpInt(8f), dpInt(4f), dpInt(8f), dpInt(4f))
+            background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(8f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                onUseAsAns?.invoke(setIndex, varIndex)
+            }
         }
 
         row.addView(lbl, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         row.addView(scroll, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
             rightMargin = dpInt(6f)
         })
-        row.addView(copyChip, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        row.addView(ansChip, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         return row
     }
 
-    private fun makeHeaderChip(label: String, textColor: Int, bg: Int, border: Int, onClick: () -> Unit): TextView =
+    private fun makeHeaderChip(label: String, onClick: () -> Unit): TextView =
         TextView(context).apply {
             text = label
             typeface = AppFonts.sansSemiBold
-            setTextColor(textColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(dpInt(9f), dpInt(4f), dpInt(9f), dpInt(4f))
-            background = Theme.roundedDrawable(bg, dp(8f), dpInt(1f), border)
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 onClick()
             }
         }

@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.Build
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
@@ -56,10 +57,16 @@ class PurpleToggleSwitch(context: Context) : View(context) {
         isClickable = true
         isFocusable = true
         setOnClickListener {
-            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
             setChecked(!isChecked, animate = true)
             onCheckedChange?.invoke(isChecked)
         }
+    }
+
+    override fun onDetachedFromWindow() {
+        animator?.cancel()
+        animator = null
+        super.onDetachedFromWindow()
     }
 
     fun setChecked(checked: Boolean, animate: Boolean = false) {
@@ -100,10 +107,10 @@ class PurpleToggleSwitch(context: Context) : View(context) {
         rectF.set(pad, pad, w - pad, h - pad)
         val r = (h - pad * 2f) * 0.5f
 
-        trackPaint.color = blendColor(Theme.PILL_IDLE_BG, Theme.EQUALS_END, progress)
+        trackPaint.color = Theme.blend(Theme.PILL_IDLE_BG, Theme.EQUALS_END, progress)
         canvas.drawRoundRect(rectF, r, r, trackPaint)
 
-        strokePaint.color = blendColor(Theme.PILL_IDLE_BORDER, Theme.ACCENT_PURPLE, progress)
+        strokePaint.color = Theme.blend(Theme.PILL_IDLE_BORDER, Theme.ACCENT_PURPLE, progress)
         canvas.drawRoundRect(rectF, r, r, strokePaint)
 
         val thumbR = r - dp(3.2f)
@@ -111,27 +118,22 @@ class PurpleToggleSwitch(context: Context) : View(context) {
         val maxCx = w - pad - r
         val cx = minCx + (maxCx - minCx) * progress
         val cy = h * 0.5f
-        thumbPaint.color = blendColor(Theme.TEXT_SECONDARY, Color.WHITE, progress)
+        thumbPaint.color = Theme.blend(Theme.TEXT_SECONDARY, Color.WHITE, progress)
         canvas.drawCircle(cx, cy, thumbR, thumbPaint)
-    }
-
-    private fun blendColor(from: Int, to: Int, t: Float): Int {
-        val clamped = t.coerceIn(0f, 1f)
-        val a = (Color.alpha(from) + (Color.alpha(to) - Color.alpha(from)) * clamped).toInt()
-        val r = (Color.red(from) + (Color.red(to) - Color.red(from)) * clamped).toInt()
-        val g = (Color.green(from) + (Color.green(to) - Color.green(from)) * clamped).toInt()
-        val b = (Color.blue(from) + (Color.blue(to) - Color.blue(from)) * clamped).toInt()
-        return Color.argb(a, r, g, b)
     }
 }
 
 /**
- * Sleek floating inline 1-tap hyperbolic popup bar directly above the utility strip:
- * `sinh | cosh | tanh | sinh⁻¹ | cosh⁻¹ | tanh⁻¹`
+ * Multi-row floating `f(x)` popup card directly above the utility strip:
+ * - Row 1 (Hiperbólicas): `sinh | cosh | tanh | sinh⁻¹ | cosh⁻¹ | tanh⁻¹`
+ * - Row 2 (Álgebra y exploración): `|□| | mod | nCr | nPr | Gráfica`
+ * - Row 3 (when CMPLX active): `arg | conj | Re | Im | r∠θ`
  */
-class HypPopupBar(context: Context) : LinearLayout(context) {
+class FuncPopupBar(context: Context) : LinearLayout(context) {
 
     var onSelectKey: ((String) -> Unit)? = null
+    var onOpenGraph: (() -> Unit)? = null
+    var onTogglePolar: (() -> Unit)? = null
     var onVisibilityChanged: ((Boolean) -> Unit)? = null
 
     var isOpen: Boolean = false
@@ -141,55 +143,173 @@ class HypPopupBar(context: Context) : LinearLayout(context) {
     private fun dp(v: Float): Float = v * density
     private fun dpInt(v: Float): Int = (v * density).toInt()
 
+    private val standardButtons = ArrayList<TextView>(10)
+    private val complexButtons = ArrayList<TextView>(4)
+    private val graphButton: TextView
+    private val polarButton: TextView
+    private val complexRow: LinearLayout
+
+    private var isCmplxActive = false
+    private var isPolarOutput = false
+
     init {
-        orientation = HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
+        orientation = VERTICAL
         visibility = GONE
         isClickable = true
         isFocusable = true
         elevation = dp(10f)
-        setPadding(dpInt(6f), dpInt(6f), dpInt(6f), dpInt(6f))
+        setPadding(dpInt(7f), dpInt(7f), dpInt(7f), dpInt(7f))
+
+        val gap = dpInt(4.5f)
+
+        // Row 1: Hyperbolic functions
+        val row1 = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val hypItems = listOf(
+            "sinh" to "key_sinh",
+            "cosh" to "key_cosh",
+            "tanh" to "key_tanh",
+            "sinh⁻¹" to "key_asinh",
+            "cosh⁻¹" to "key_acosh",
+            "tanh⁻¹" to "key_atanh"
+        )
+        for (i in hypItems.indices) {
+            val (label, keyCode) = hypItems[i]
+            val btn = makeFuncButton(label) {
+                close()
+                onSelectKey?.invoke(keyCode)
+            }
+            standardButtons.add(btn)
+            row1.addView(btn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (i < hypItems.lastIndex) rightMargin = gap
+            })
+        }
+        addView(row1, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dpInt(5f)
+        })
+
+        // Row 2: Algebra & Exploration
+        val row2 = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val algItems = listOf(
+            "|□|" to "key_abs",
+            "mod" to "key_mod",
+            "nCr" to "key_ncr",
+            "nPr" to "key_npr"
+        )
+        for (i in algItems.indices) {
+            val (label, keyCode) = algItems[i]
+            val btn = makeFuncButton(label) {
+                close()
+                onSelectKey?.invoke(keyCode)
+            }
+            standardButtons.add(btn)
+            row2.addView(btn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = gap
+            })
+        }
+        graphButton = makeFuncButton("Gráfica") {
+            close()
+            onOpenGraph?.invoke()
+        }
+        row2.addView(graphButton, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.28f))
+        addView(row2, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        // Row 3: Complex utilities (shown when CMPLX mode is active)
+        complexRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = GONE
+        }
+        val cmplxItems = listOf(
+            "arg" to "key_arg",
+            "conj" to "key_conj",
+            "Re" to "key_re",
+            "Im" to "key_im"
+        )
+        for (i in cmplxItems.indices) {
+            val (label, keyCode) = cmplxItems[i]
+            val btn = makeFuncButton(label) {
+                close()
+                onSelectKey?.invoke(keyCode)
+            }
+            complexButtons.add(btn)
+            complexRow.addView(btn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = gap
+            })
+        }
+        polarButton = makeFuncButton("r∠θ") {
+            close()
+            onTogglePolar?.invoke()
+        }
+        complexRow.addView(polarButton, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.15f))
+        addView(complexRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dpInt(5f)
+        })
+
+        applyTheme()
+    }
+
+    fun updateIndicators(ind: Indicators) {
+        isCmplxActive = ind.cmplx
+        isPolarOutput = ind.polarOutput
+        complexRow.visibility = if (isCmplxActive) VISIBLE else GONE
+        stylePolarButton()
+    }
+
+    fun applyTheme() {
         background = Theme.roundedDrawable(
             fillColor = Theme.CARD_ELEVATED,
             radiusPx = dp(16f),
             strokeWidthPx = dpInt(1.2f),
             strokeColor = Theme.ACCENT_PURPLE_BORDER
         )
+        for (btn in standardButtons) {
+            btn.setTextColor(Theme.TEXT_PRIMARY)
+            btn.background = Theme.roundedDrawable(Theme.SCI_KEY, dp(10f), dpInt(1f), Theme.SCI_KEY_RIM)
+        }
+        graphButton.setTextColor(Theme.ACCENT_PURPLE)
+        graphButton.background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(10f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
 
-        val items = listOf(
-            Pair("sinh", "key_sinh"),
-            Pair("cosh", "key_cosh"),
-            Pair("tanh", "key_tanh"),
-            Pair("sinh⁻¹", "key_asinh"),
-            Pair("cosh⁻¹", "key_acosh"),
-            Pair("tanh⁻¹", "key_atanh")
-        )
-        val gap = dpInt(4f)
-        for (i in items.indices) {
-            val (label, keyCode) = items[i]
-            val btn = TextView(context).apply {
-                text = label
-                typeface = AppFonts.sansSemiBold
-                setTextColor(Theme.TEXT_PRIMARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                gravity = Gravity.CENTER
-                maxLines = 1
-                setPadding(dpInt(2f), dpInt(8f), dpInt(2f), dpInt(8f))
-                background = Theme.roundedDrawable(Theme.SCI_KEY, dp(10f), dpInt(1f), Theme.SCI_KEY_RIM)
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    close()
-                    onSelectKey?.invoke(keyCode)
-                }
+        for (btn in complexButtons) {
+            btn.setTextColor(Theme.CMPLX_CYAN)
+            btn.background = Theme.roundedDrawable(Theme.CMPLX_BG, dp(10f), dpInt(1f), Theme.CMPLX_BORDER)
+        }
+        stylePolarButton()
+    }
+
+    private fun stylePolarButton() {
+        if (isPolarOutput) {
+            polarButton.setTextColor(Color.WHITE)
+            polarButton.background = Theme.roundedDrawable(Theme.CMPLX_CYAN, dp(10f), dpInt(1.2f), Theme.CMPLX_CYAN)
+            if (Theme.IS_LIGHT) {
+                polarButton.setTextColor(Color.WHITE)
+            } else {
+                polarButton.setTextColor(0xFF0A1620.toInt())
             }
-            addView(
-                btn,
-                LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (i < items.lastIndex) rightMargin = gap
-                }
-            )
+        } else {
+            polarButton.setTextColor(Theme.CMPLX_CYAN)
+            polarButton.background = Theme.roundedDrawable(Theme.CMPLX_BG, dp(10f), dpInt(1f), Theme.CMPLX_BORDER)
+        }
+    }
+
+    private fun makeFuncButton(label: String, onClick: () -> Unit): TextView = TextView(context).apply {
+        text = label
+        typeface = AppFonts.sansSemiBold
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        gravity = Gravity.CENTER
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        setPadding(dpInt(3f), dpInt(8.5f), dpInt(3f), dpInt(8.5f))
+        isClickable = true
+        isFocusable = true
+        setOnClickListener {
+            Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+            onClick()
         }
     }
 
@@ -240,6 +360,7 @@ abstract class BaseBottomSheet(context: Context) : FrameLayout(context) {
 
     protected val backdrop: View
     protected val panel: LinearLayout
+    protected val handleView: View
     protected var bottomInsetPx: Int = 0
 
     var isOpen: Boolean = false
@@ -269,11 +390,11 @@ abstract class BaseBottomSheet(context: Context) : FrameLayout(context) {
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
         )
 
-        val handle = View(context).apply {
+        handleView = View(context).apply {
             background = Theme.roundedDrawable(Theme.CARD_BORDER, dp(3f))
         }
         panel.addView(
-            handle,
+            handleView,
             LinearLayout.LayoutParams(dpInt(38f), dpInt(4.5f)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 bottomMargin = dpInt(10f)
@@ -281,15 +402,41 @@ abstract class BaseBottomSheet(context: Context) : FrameLayout(context) {
         )
     }
 
+    open fun applyTheme() {
+        backdrop.setBackgroundColor(Theme.BACKDROP)
+        panel.background = Theme.topRoundedDrawable(Theme.SHEET_BG, dp(24f), dpInt(1f), Theme.DISPLAY_RIM)
+        handleView.background = Theme.roundedDrawable(Theme.CARD_BORDER, dp(3f))
+    }
+
     fun applyBottomInset(insetPx: Int) {
         if (bottomInsetPx != insetPx) {
             bottomInsetPx = insetPx
             panel.setPadding(dpInt(16f), dpInt(10f), dpInt(16f), dpInt(16f) + insetPx)
             onBottomInsetChanged(insetPx)
+            onViewportChanged(width, height, bottomInsetPx)
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0) {
+            onViewportChanged(w, h, bottomInsetPx)
         }
     }
 
     protected open fun onBottomInsetChanged(insetPx: Int) {}
+    protected open fun onViewportChanged(w: Int, h: Int, bottomInsetPx: Int) {}
+
+    protected fun computeDynamicScrollMaxHeight(
+        viewportH: Int,
+        insetPx: Int,
+        chromeOverheadDp: Float,
+        ratio: Float
+    ): Int {
+        val refH = if (viewportH > 0) viewportH else context.resources.displayMetrics.heightPixels
+        val avail = (refH - insetPx - dpInt(chromeOverheadDp)).coerceAtLeast(dpInt(110f))
+        return minOf((refH * ratio).toInt(), avail)
+    }
 
     protected fun hideKeyboard() {
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
@@ -339,17 +486,18 @@ abstract class BaseBottomSheet(context: Context) : FrameLayout(context) {
 
 /**
  * ScrollView that wraps content cleanly up to a dynamic max height, adapting automatically
- * whenever the soft keyboard (IME) opens or closes.
+ * whenever screen orientation, split-screen size, or the soft keyboard (IME) changes.
  */
-private class MaxHeightScrollView(
+internal class MaxHeightScrollView(
     context: Context,
     initialMaxHeightPx: Int
 ) : ScrollView(context) {
 
     var maxHeightPx: Int = initialMaxHeightPx
         set(value) {
-            if (field != value) {
-                field = value.coerceAtLeast(1)
+            val coerced = value.coerceAtLeast(1)
+            if (field != coerced) {
+                field = coerced
                 requestLayout()
             }
         }
@@ -372,55 +520,76 @@ class VariablesSheetView(context: Context) : BaseBottomSheet(context) {
     var onClearVar: ((String) -> Unit)? = null
     var onMemOp: ((String) -> Unit)? = null
 
+    private val titleTv: TextView
+    private val subtitleTv: TextView
+    private val closeBtn: VectorIconButton
     private val listContainer: LinearLayout
+    private val scrollView: MaxHeightScrollView
     private val preferredOrder = listOf("X", "Y", "M", "A", "B", "C", "D", "E", "F")
+    private var lastVariables: List<VariableItem> = emptyList()
 
     init {
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val title = TextView(context).apply {
+        titleTv = TextView(context).apply {
             text = "Variables y memoria"
             typeface = AppFonts.sansBold
-            setTextColor(Theme.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f)
         }
-        val closeBtn = VectorIconButton(context, VectorIconButton.IconKind.CLOSE, Theme.TEXT_SECONDARY).apply {
+        closeBtn = VectorIconButton(context, VectorIconButton.IconKind.CLOSE, Theme.TEXT_SECONDARY).apply {
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 close()
             }
         }
-        header.addView(title, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(titleTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         header.addView(closeBtn, LinearLayout.LayoutParams(dpInt(32f), dpInt(32f)))
         panel.addView(header, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dpInt(6f)
         })
 
-        val subtitle = TextView(context).apply {
+        subtitleTv = TextView(context).apply {
             text = "Toca una variable para insertarla · Guardar almacena el resultado o Ans"
             typeface = AppFonts.sansRegular
-            setTextColor(Theme.TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         }
-        panel.addView(subtitle, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+        panel.addView(subtitleTv, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dpInt(12f)
         })
 
         listContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
-        val scroll = ScrollView(context).apply {
+        val initialMaxH = (context.resources.displayMetrics.heightPixels * 0.62f).toInt()
+        scrollView = MaxHeightScrollView(context, initialMaxH).apply {
             isVerticalScrollBarEnabled = true
             overScrollMode = OVER_SCROLL_NEVER
             addView(listContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
-        val maxH = (context.resources.displayMetrics.heightPixels * 0.62f).toInt()
-        panel.addView(scroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, maxH))
+        panel.addView(scrollView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        applyTheme()
+    }
+
+    override fun onViewportChanged(w: Int, h: Int, bottomInsetPx: Int) {
+        val ratio = if (w > h && w > 0) 0.68f else 0.62f
+        scrollView.maxHeightPx = computeDynamicScrollMaxHeight(h, bottomInsetPx, 150f, ratio)
+    }
+
+    override fun applyTheme() {
+        super.applyTheme()
+        titleTv.setTextColor(Theme.TEXT_PRIMARY)
+        subtitleTv.setTextColor(Theme.TEXT_MUTED)
+        closeBtn.applyTheme(Theme.TEXT_SECONDARY)
+        if (lastVariables.isNotEmpty() || listContainer.childCount > 0) {
+            updateVariables(lastVariables)
+        }
     }
 
     fun updateVariables(variables: List<VariableItem>) {
+        lastVariables = variables
         listContainer.removeAllViews()
         val byName = variables.associateBy { it.name }
         val ordered = preferredOrder.map { name ->
@@ -454,7 +623,7 @@ class VariablesSheetView(context: Context) : BaseBottomSheet(context) {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 onInsertVar?.invoke(item.name)
                 close()
             }
@@ -547,7 +716,7 @@ class VariablesSheetView(context: Context) : BaseBottomSheet(context) {
         }
 
         actions.addView(
-            makeActionChip("Guardar", Theme.TEXT_PRIMARY, Theme.OP_KEY, Theme.OP_KEY_RIM) {
+            makeActionChip("Guardar", Theme.OP_KEY_TEXT, Theme.OP_KEY, Theme.OP_KEY_RIM) {
                 onStoreVar?.invoke(item.name)
             }
         )
@@ -575,108 +744,63 @@ class VariablesSheetView(context: Context) : BaseBottomSheet(context) {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 onClick()
             }
         }
 }
 
 /**
- * Searchable 40 Physical Constants Sheet (`Constantes físicas`):
- * Real-time Spanish accent-insensitive search by name, symbol, SI unit, or index.
- * 1 tap inserts the constant directly into the active formula.
+ * Searchable Physical Constants Sheet (`Constantes físicas`):
+ * Populated from Rust's CODATA 2018/2022 single source of truth via `setConstants`.
+ * Pre-creates card views once and toggles visibility during accent-insensitive search.
  */
 class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
 
-    data class PhysicalConstantEntry(
-        val number: Int,
-        val symbol: String,
-        val asciiAlias: String,
-        val spanishName: String,
-        val valueAndUnits: String
-    )
-
     var onSelectConstant: ((Int) -> Unit)? = null
 
+    private class ConstantCardHolder(
+        val item: PhysicalConstantItem,
+        val searchHaystack: String,
+        val cardView: View
+    )
+
+    private val titleTv: TextView
+    private val closeBtn: VectorIconButton
+    private val searchBox: LinearLayout
     private val searchEdit: EditText
     private val clearSearchBtn: TextView
     private val countPill: TextView
     private val listContainer: LinearLayout
+    private val emptyLabel: TextView
     private val scrollView: MaxHeightScrollView
 
-    private val allConstants = listOf(
-        PhysicalConstantEntry(1,  "mₚ",  "mp",  "Masa del protón",                       "1.672621637×10⁻²⁷ kg"),
-        PhysicalConstantEntry(2,  "mₙ",  "mn",  "Masa del neutrón",                      "1.674927211×10⁻²⁷ kg"),
-        PhysicalConstantEntry(3,  "mₑ",  "me",  "Masa del electrón",                     "9.10938215×10⁻³¹ kg"),
-        PhysicalConstantEntry(4,  "mμ",  "mmu", "Masa del muón",                         "1.8835313×10⁻²⁸ kg"),
-        PhysicalConstantEntry(5,  "a₀",  "a0",  "Radio de Bohr",                         "5.291772086×10⁻¹¹ m"),
-        PhysicalConstantEntry(6,  "h",   "h",   "Constante de Planck",                   "6.62606896×10⁻³⁴ J·s"),
-        PhysicalConstantEntry(7,  "μN",  "mun", "Magnetón nuclear",                      "5.05078324×10⁻²⁷ J/T"),
-        PhysicalConstantEntry(8,  "μB",  "mub", "Magnetón de Bohr",                      "9.27400915×10⁻²⁴ J/T"),
-        PhysicalConstantEntry(9,  "ħ",   "hbar","Constante de Dirac (Planck reducida)",  "1.054571628×10⁻³⁴ J·s"),
-        PhysicalConstantEntry(10, "α",   "alpha","Constante de estructura fina",         "7.297352538×10⁻³"),
-        PhysicalConstantEntry(11, "rₑ",  "re",  "Radio clásico del electrón",            "2.817940289×10⁻¹⁵ m"),
-        PhysicalConstantEntry(12, "λc",  "lc",  "Longitud de onda Compton",              "2.426310218×10⁻¹² m"),
-        PhysicalConstantEntry(13, "γₚ",  "gp",  "Relación giromagnética del protón",     "2.675222099×10⁸ s⁻¹·T⁻¹"),
-        PhysicalConstantEntry(14, "λcp", "lcp", "Longitud de onda Compton del protón",   "1.321409845×10⁻¹⁵ m"),
-        PhysicalConstantEntry(15, "λcn", "lcn", "Longitud de onda Compton del neutrón",  "1.319590895×10⁻¹⁵ m"),
-        PhysicalConstantEntry(16, "R∞",  "rinf","Constante de Rydberg",                  "1.097373157×10⁷ m⁻¹"),
-        PhysicalConstantEntry(17, "u",   "u",   "Unidad de masa atómica unificada",      "1.660538782×10⁻²⁷ kg"),
-        PhysicalConstantEntry(18, "μₚ",  "mup", "Momento magnético del protón",         "1.410606662×10⁻²⁶ J/T"),
-        PhysicalConstantEntry(19, "μₑ",  "mue", "Momento magnético del electrón",       "−9.28476377×10⁻²⁴ J/T"),
-        PhysicalConstantEntry(20, "μₙ",  "mun", "Momento magnético del neutrón",        "−9.6623641×10⁻²⁷ J/T"),
-        PhysicalConstantEntry(21, "μμ",  "mumu","Momento magnético del muón",           "−4.49044786×10⁻²⁶ J/T"),
-        PhysicalConstantEntry(22, "F",   "f",   "Constante de Faraday",                  "96 485.3399 C/mol"),
-        PhysicalConstantEntry(23, "e",   "e",   "Carga elemental",                       "1.602176487×10⁻¹⁹ C"),
-        PhysicalConstantEntry(24, "Nₐ",  "na",  "Número de Avogadro",                    "6.02214179×10²³ mol⁻¹"),
-        PhysicalConstantEntry(25, "k",   "k",   "Constante de Boltzmann",                "1.3806504×10⁻²³ J/K"),
-        PhysicalConstantEntry(26, "Vₘ",  "vm",  "Volumen molar de gas ideal",            "0.022413996 m³/mol"),
-        PhysicalConstantEntry(27, "R",   "r",   "Constante universal de los gases",      "8.314472 J/(mol·K)"),
-        PhysicalConstantEntry(28, "c₀",  "c0",  "Velocidad de la luz en el vacío",       "299 792 458 m/s"),
-        PhysicalConstantEntry(29, "c₁",  "c1",  "Primera constante de radiación",        "3.74177118×10⁻¹⁶ W·m²"),
-        PhysicalConstantEntry(30, "c₂",  "c2",  "Segunda constante de radiación",        "0.014387752 m·K"),
-        PhysicalConstantEntry(31, "σ",   "sigma","Constante de Stefan-Boltzmann",        "5.6704×10⁻⁸ W/(m²·K⁴)"),
-        PhysicalConstantEntry(32, "ε₀",  "e0",  "Permitividad eléctrica del vacío",      "8.854187817×10⁻¹² F/m"),
-        PhysicalConstantEntry(33, "μ₀",  "mu0", "Permeabilidad magnética del vacío",     "1.256637061×10⁻⁶ N/A²"),
-        PhysicalConstantEntry(34, "Φ₀",  "phi0","Cuanto de flujo magnético",             "2.067833667×10⁻¹⁵ Wb"),
-        PhysicalConstantEntry(35, "g",   "g",   "Gravedad estándar",                     "9.80665 m/s²"),
-        PhysicalConstantEntry(36, "G₀",  "g0",  "Cuanto de conductancia",                "7.7480917×10⁻⁵ S"),
-        PhysicalConstantEntry(37, "Z₀",  "z0",  "Impedancia característica del vacío",   "376.7303134 Ω"),
-        PhysicalConstantEntry(38, "t",   "t",   "Cero de la escala Celsius",             "273.15 K"),
-        PhysicalConstantEntry(39, "G",   "g",   "Constante de gravitación universal",    "6.67428×10⁻¹¹ m³/(kg·s²)"),
-        PhysicalConstantEntry(40, "atm", "atm", "Atmósfera estándar",                    "101 325 Pa")
-    )
-
-    private val searchIndex = allConstants.map { entry ->
-        normalizeQuery("${entry.number} ${entry.symbol} ${entry.asciiAlias} ${entry.spanishName} ${entry.valueAndUnits}")
-    }
+    private var currentItems: List<PhysicalConstantItem> = emptyList()
+    private val cardHolders = ArrayList<ConstantCardHolder>(40)
 
     init {
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val title = TextView(context).apply {
+        titleTv = TextView(context).apply {
             text = "Constantes físicas"
             typeface = AppFonts.sansBold
-            setTextColor(Theme.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f)
         }
         countPill = TextView(context).apply {
-            text = "40"
+            text = "0"
             typeface = AppFonts.sansBold
-            setTextColor(Theme.ACCENT_PURPLE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setPadding(dpInt(8f), dpInt(3f), dpInt(8f), dpInt(3f))
-            background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(8f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
         }
-        val closeBtn = VectorIconButton(context, VectorIconButton.IconKind.CLOSE, Theme.TEXT_SECONDARY).apply {
+        closeBtn = VectorIconButton(context, VectorIconButton.IconKind.CLOSE, Theme.TEXT_SECONDARY).apply {
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 close()
             }
         }
-        header.addView(title, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(titleTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         header.addView(countPill, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
             rightMargin = dpInt(8f)
         })
@@ -686,17 +810,14 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
         })
 
         // Search Bar
-        val searchBox = LinearLayout(context).apply {
+        searchBox = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dpInt(12f), dpInt(2f), dpInt(8f), dpInt(2f))
-            background = Theme.roundedDrawable(Theme.INPUT_BG, dp(12f), dpInt(1f), Theme.INPUT_BORDER)
         }
 
         searchEdit = EditText(context).apply {
             hint = "Buscar constante (ej. gravedad, luz, Planck)..."
-            setHintTextColor(Theme.TEXT_MUTED)
-            setTextColor(Theme.TEXT_PRIMARY)
             typeface = AppFonts.sansRegular
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             isSingleLine = true
@@ -705,19 +826,13 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             setPadding(0, dpInt(9f), dpInt(6f), dpInt(9f))
             setOnFocusChangeListener { _, hasFocus ->
-                searchBox.background = Theme.roundedDrawable(
-                    fillColor = Theme.INPUT_BG,
-                    radiusPx = dp(12f),
-                    strokeWidthPx = dpInt(if (hasFocus) 1.3f else 1f),
-                    strokeColor = if (hasFocus) Theme.INPUT_BORDER_FOCUSED else Theme.INPUT_BORDER
-                )
+                styleSearchBox(hasFocus)
             }
         }
 
         clearSearchBtn = TextView(context).apply {
             text = "×"
             typeface = AppFonts.sansBold
-            setTextColor(Theme.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             gravity = Gravity.CENTER
             setPadding(dpInt(8f), dpInt(4f), dpInt(8f), dpInt(4f))
@@ -735,7 +850,7 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
             override fun afterTextChanged(s: Editable?) {
                 val query = s?.toString() ?: ""
                 clearSearchBtn.visibility = if (query.isNotEmpty()) VISIBLE else GONE
-                renderFiltered(query)
+                applyFilter(query)
             }
         })
 
@@ -748,6 +863,15 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
         listContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
+        emptyLabel = TextView(context).apply {
+            typeface = AppFonts.sansRegular
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            gravity = Gravity.CENTER
+            setPadding(0, dpInt(28f), 0, dpInt(28f))
+            visibility = GONE
+        }
+        listContainer.addView(emptyLabel, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
         val screenH = context.resources.displayMetrics.heightPixels
         scrollView = MaxHeightScrollView(context, (screenH * 0.56f).toInt()).apply {
             isVerticalScrollBarEnabled = true
@@ -756,13 +880,44 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
         }
         panel.addView(scrollView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        renderFiltered("")
+        applyTheme()
     }
 
-    override fun onBottomInsetChanged(insetPx: Int) {
-        val screenH = context.resources.displayMetrics.heightPixels
-        val avail = (screenH - insetPx - dpInt(170f)).coerceAtLeast(dpInt(140f))
-        scrollView.maxHeightPx = minOf((screenH * 0.56f).toInt(), avail)
+    fun setConstants(items: List<PhysicalConstantItem>) {
+        currentItems = items
+        rebuildCardViews()
+        applyFilter(searchEdit.text?.toString() ?: "")
+    }
+
+    override fun onViewportChanged(w: Int, h: Int, bottomInsetPx: Int) {
+        val ratio = if (w > h && w > 0) 0.62f else 0.56f
+        scrollView.maxHeightPx = computeDynamicScrollMaxHeight(h, bottomInsetPx, 170f, ratio)
+    }
+
+    override fun applyTheme() {
+        super.applyTheme()
+        titleTv.setTextColor(Theme.TEXT_PRIMARY)
+        countPill.setTextColor(Theme.ACCENT_PURPLE)
+        countPill.background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(8f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
+        closeBtn.applyTheme(Theme.TEXT_SECONDARY)
+        styleSearchBox(searchEdit.hasFocus())
+        searchEdit.setHintTextColor(Theme.TEXT_MUTED)
+        searchEdit.setTextColor(Theme.TEXT_PRIMARY)
+        clearSearchBtn.setTextColor(Theme.TEXT_SECONDARY)
+        emptyLabel.setTextColor(Theme.TEXT_MUTED)
+        if (currentItems.isNotEmpty()) {
+            rebuildCardViews()
+            applyFilter(searchEdit.text?.toString() ?: "")
+        }
+    }
+
+    private fun styleSearchBox(focused: Boolean) {
+        searchBox.background = Theme.roundedDrawable(
+            fillColor = Theme.INPUT_BG,
+            radiusPx = dp(12f),
+            strokeWidthPx = dpInt(if (focused) 1.3f else 1f),
+            strokeColor = if (focused) Theme.INPUT_BORDER_FOCUSED else Theme.INPUT_BORDER
+        )
     }
 
     override fun onOpened() {
@@ -783,42 +938,51 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
         return sb.toString()
     }
 
-    private fun renderFiltered(query: String) {
+    private fun rebuildCardViews() {
+        listContainer.removeAllViews()
+        cardHolders.clear()
+        for (item in currentItems) {
+            val card = createConstantCard(item)
+            val haystack = normalizeQuery(
+                "${item.number} ${item.symbol} ${item.text}${item.sub} ${item.asciiAlias} ${item.name} ${item.displayValueAndUnit}"
+            )
+            cardHolders.add(ConstantCardHolder(item, haystack, card))
+            listContainer.addView(
+                card,
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dpInt(7f)
+                }
+            )
+        }
+        listContainer.addView(emptyLabel, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+    }
+
+    private fun applyFilter(query: String) {
         val normalized = normalizeQuery(query.trim())
         val tokens = if (normalized.isEmpty()) emptyList() else normalized.split(' ').filter { it.isNotEmpty() }
 
-        listContainer.removeAllViews()
         var matches = 0
-        for (i in allConstants.indices) {
-            val hay = searchIndex[i]
-            if (tokens.isEmpty() || tokens.all { hay.contains(it) }) {
-                val entry = allConstants[i]
-                matches++
-                listContainer.addView(
-                    createConstantCard(entry),
-                    LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = dpInt(7f)
-                    }
-                )
-            }
+        for (holder in cardHolders) {
+            val matched = tokens.isEmpty() || tokens.all { holder.searchHaystack.contains(it) }
+            holder.cardView.visibility = if (matched) VISIBLE else GONE
+            if (matched) matches++
         }
 
         countPill.text = matches.toString()
         if (matches == 0) {
-            val empty = TextView(context).apply {
-                text = "No se encontraron constantes para «$query»."
-                typeface = AppFonts.sansRegular
-                setTextColor(Theme.TEXT_MUTED)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                gravity = Gravity.CENTER
-                setPadding(0, dpInt(28f), 0, dpInt(28f))
+            emptyLabel.text = if (query.isBlank()) {
+                "No hay constantes disponibles."
+            } else {
+                "No se encontraron constantes para «$query»."
             }
-            listContainer.addView(empty, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            emptyLabel.visibility = VISIBLE
+        } else {
+            emptyLabel.visibility = GONE
         }
         scrollView.scrollTo(0, 0)
     }
 
-    private fun createConstantCard(entry: PhysicalConstantEntry): View {
+    private fun createConstantCard(entry: PhysicalConstantItem): View {
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -827,17 +991,18 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 onSelectConstant?.invoke(entry.number)
                 close()
             }
         }
 
+        val symDisplay = entry.symbol.ifEmpty { entry.text + entry.sub }
         val symBadge = TextView(context).apply {
-            text = entry.symbol
-            typeface = if (entry.symbol == "atm") AppFonts.monoBold else AppFonts.monoItalic
+            text = symDisplay
+            typeface = if (!entry.italic || symDisplay == "atm") AppFonts.monoBold else AppFonts.monoItalic
             setTextColor(Theme.MATH_CONST)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (entry.symbol.length >= 3) 12.5f else 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (symDisplay.length >= 3) 12.5f else 15f)
             gravity = Gravity.CENTER
             background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(9f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
         }
@@ -846,7 +1011,7 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
             orientation = LinearLayout.VERTICAL
         }
         val nameTv = TextView(context).apply {
-            text = entry.spanishName
+            text = entry.name
             typeface = AppFonts.sansSemiBold
             setTextColor(Theme.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
@@ -854,7 +1019,7 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
             ellipsize = TextUtils.TruncateAt.END
         }
         val valueTv = TextView(context).apply {
-            text = entry.valueAndUnits
+            text = entry.displayValueAndUnit
             typeface = AppFonts.monoRegular
             setTextColor(Theme.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -875,7 +1040,8 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
 }
 
 /**
- * Visual History bottom sheet rendering both numeric calculations and solved equations natively in 2D math.
+ * Visual History bottom sheet rendering numeric calculations, solved equations,
+ * and solved systems natively in 2D math.
  */
 class HistorySheetView(context: Context) : BaseBottomSheet(context) {
 
@@ -884,9 +1050,15 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
     var onLongPressCopy: ((plain: String, latex: String, typst: String) -> Unit)? = null
     var onClearHistory: (() -> Unit)? = null
 
+    private val titleTv: TextView
+    private val closeBtn: VectorIconButton
     private val listContainer: LinearLayout
     private val emptyLabel: TextView
     private val clearBtn: TextView
+    private val scrollView: MaxHeightScrollView
+
+    private var lastItems: List<HistoryItem> = emptyList()
+    private var lastPreferDecimals: Boolean = false
 
     init {
         val header = LinearLayout(context).apply {
@@ -894,34 +1066,31 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val title = TextView(context).apply {
+        titleTv = TextView(context).apply {
             text = "Historial"
             typeface = AppFonts.sansBold
-            setTextColor(Theme.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
         }
 
         clearBtn = TextView(context).apply {
             text = "Limpiar"
             typeface = AppFonts.sansSemiBold
-            setTextColor(Theme.ACTION_TEXT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setPadding(dpInt(12f), dpInt(6f), dpInt(12f), dpInt(6f))
-            background = Theme.roundedDrawable(Theme.ACTION_KEY, dp(10f))
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 onClearHistory?.invoke()
             }
         }
 
-        val closeBtn = VectorIconButton(context, VectorIconButton.IconKind.CLOSE, Theme.TEXT_SECONDARY).apply {
+        closeBtn = VectorIconButton(context, VectorIconButton.IconKind.CLOSE, Theme.TEXT_SECONDARY).apply {
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 close()
             }
         }
 
-        header.addView(title, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(titleTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         header.addView(clearBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
             rightMargin = dpInt(8f)
         })
@@ -934,7 +1103,6 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
         emptyLabel = TextView(context).apply {
             text = "Aún no hay cálculos guardados."
             typeface = AppFonts.sansRegular
-            setTextColor(Theme.TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             gravity = Gravity.CENTER
             setPadding(0, dpInt(36f), 0, dpInt(36f))
@@ -944,34 +1112,268 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
             orientation = LinearLayout.VERTICAL
         }
 
-        val scroll = ScrollView(context).apply {
+        val initialMaxH = (context.resources.displayMetrics.heightPixels * 0.62f).toInt()
+        scrollView = MaxHeightScrollView(context, initialMaxH).apply {
             isVerticalScrollBarEnabled = true
             overScrollMode = OVER_SCROLL_NEVER
+            visibility = GONE
             addView(listContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
 
-        val maxH = (context.resources.displayMetrics.heightPixels * 0.62f).toInt()
         panel.addView(emptyLabel, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        panel.addView(scroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, maxH))
+        panel.addView(scrollView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        applyTheme()
     }
 
-    fun updateHistory(items: List<HistoryItem>) {
+    override fun onViewportChanged(w: Int, h: Int, bottomInsetPx: Int) {
+        val ratio = if (w > h && w > 0) 0.68f else 0.62f
+        scrollView.maxHeightPx = computeDynamicScrollMaxHeight(h, bottomInsetPx, 130f, ratio)
+    }
+
+    override fun applyTheme() {
+        super.applyTheme()
+        titleTv.setTextColor(Theme.TEXT_PRIMARY)
+        clearBtn.setTextColor(Theme.ACTION_TEXT)
+        clearBtn.background = Theme.roundedDrawable(Theme.ACTION_KEY, dp(10f))
+        closeBtn.applyTheme(Theme.TEXT_SECONDARY)
+        emptyLabel.setTextColor(Theme.TEXT_MUTED)
+        updateHistory(lastItems, lastPreferDecimals)
+    }
+
+    fun updateHistory(items: List<HistoryItem>, preferDecimals: Boolean = false) {
+        lastItems = items
+        lastPreferDecimals = preferDecimals
         listContainer.removeAllViews()
         val hasItems = items.isNotEmpty()
         emptyLabel.visibility = if (hasItems) GONE else VISIBLE
+        scrollView.visibility = if (hasItems) VISIBLE else GONE
         clearBtn.visibility = if (hasItems) VISIBLE else GONE
 
         for (i in items.indices.reversed()) {
             val item = items[i]
-            val card = createHistoryCard(item)
+            val card = if (item.isSystem) {
+                createSystemHistoryCard(item, preferDecimals)
+            } else {
+                createHistoryCard(item, preferDecimals)
+            }
             listContainer.addView(card, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dpInt(10f)
             })
         }
     }
 
-    private fun createHistoryCard(item: HistoryItem): View {
+    private fun wrapMathScroll(view: MiniMathView, rightAlign: Boolean = false): HorizontalScrollView =
+        HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = OVER_SCROLL_NEVER
+            isFillViewport = rightAlign
+            val gravity = if (rightAlign) Gravity.END or Gravity.CENTER_VERTICAL else Gravity.START or Gravity.CENTER_VERTICAL
+            addView(view, FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, gravity))
+        }
+
+    private fun createSystemHistoryCard(item: HistoryItem, preferDecimals: Boolean): View {
+        val res = item.systemResult
+        val showExact = !preferDecimals
+        val onSelect: () -> Unit = {
+            onSelectHistory?.invoke(item.index)
+            close()
+        }
+
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Theme.roundedDrawable(
+                fillColor = Theme.CARD_ELEVATED,
+                radiusPx = dp(14f),
+                strokeWidthPx = dpInt(1f),
+                strokeColor = Theme.ACCENT_PURPLE_BORDER
+            )
+            setPadding(dpInt(14f), dpInt(11f), dpInt(14f), dpInt(11f))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                onSelect()
+            }
+        }
+
+        val badgeRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val sysTag = TextView(context).apply {
+            text = "Sistema"
+            typeface = AppFonts.sansBold
+            setTextColor(Theme.ACCENT_PURPLE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setPadding(dpInt(7f), dpInt(2.5f), dpInt(7f), dpInt(2.5f))
+            background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(7f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
+        }
+        badgeRow.addView(sysTag)
+
+        val statusMsg = res.message.ifEmpty {
+            when (res.status) {
+                "unique" -> "Solución única"
+                "multiple" -> "${res.sets.size} soluciones"
+                "inconsistent" -> "Sin solución"
+                "infinite" -> "Infinitas soluciones"
+                else -> item.solutionNote
+            }
+        }
+        if (statusMsg.isNotEmpty()) {
+            val isComplex = res.sets.any { s -> s.values.any { it.isComplex } }
+            val (fg, bg, border) = when {
+                res.status == "inconsistent" -> Triple(Theme.ERROR_TEXT, Theme.ERROR_BG, Theme.ERROR_BORDER)
+                res.status == "infinite" -> Triple(Theme.SHIFT_GOLD, Theme.SHIFT_BG, Theme.SHIFT_BORDER)
+                isComplex -> Triple(Theme.CMPLX_CYAN, Theme.CMPLX_BG, Theme.CMPLX_BORDER)
+                else -> Triple(Theme.TEXT_SECONDARY, Theme.PILL_IDLE_BG, Theme.PILL_IDLE_BORDER)
+            }
+            val noteTag = TextView(context).apply {
+                text = statusMsg
+                typeface = AppFonts.sansSemiBold
+                setTextColor(fg)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dpInt(7f), dpInt(2.5f), dpInt(7f), dpInt(2.5f))
+                background = Theme.roundedDrawable(bg, dp(7f), dpInt(1f), border)
+            }
+            badgeRow.addView(noteTag, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = dpInt(6f)
+            })
+        }
+        card.addView(badgeRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dpInt(6f)
+        })
+
+        // Stacked system equations in scrollable 2D math
+        for (eqIdx in item.systemEquations.indices) {
+            val eqSlot = item.systemEquations[eqIdx]
+            val eqRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val idxTv = TextView(context).apply {
+                text = "${eqIdx + 1}."
+                typeface = AppFonts.sansSemiBold
+                setTextColor(Theme.TEXT_MUTED)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(0, 0, dpInt(6f), 0)
+            }
+            val eqMath = MiniMathView(context, textSizeSp = 14.5f, textColor = Theme.TEXT_SECONDARY, rightAlign = false).apply {
+                setSlot(eqSlot)
+                isClickable = true
+                setOnClickListener {
+                    Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                    onSelect()
+                }
+            }
+            eqRow.addView(idxTv, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            eqRow.addView(wrapMathScroll(eqMath), LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            card.addView(eqRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = if (eqIdx < item.systemEquations.lastIndex) dpInt(3f) else dpInt(7f)
+            })
+        }
+
+        val bottomRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val hasCopy = item.outputCopyText.isNotEmpty() || res.copyLatex.isNotEmpty() || res.copyTypst.isNotEmpty()
+        if (hasCopy) {
+            val copyPlain = item.outputCopyText.ifEmpty { statusMsg }
+            val copyLatex = item.outputCopyLatex.ifEmpty { res.copyLatex.ifEmpty { copyPlain } }
+            val copyTypst = item.outputCopyTypst.ifEmpty { res.copyTypst.ifEmpty { copyPlain } }
+            bottomRow.addView(
+                makeCopyChip(copyPlain, copyLatex, copyTypst),
+                LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    rightMargin = dpInt(10f)
+                }
+            )
+        }
+
+        if (res.sets.isNotEmpty()) {
+            val solsBox = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            val maxSets = minOf(res.sets.size, 2)
+            for (sIdx in 0 until maxSets) {
+                val set = res.sets[sIdx]
+                if (res.sets.size > 1) {
+                    val setHdr = TextView(context).apply {
+                        text = "Solución ${sIdx + 1}"
+                        typeface = AppFonts.sansSemiBold
+                        setTextColor(Theme.TEXT_MUTED)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                    }
+                    solsBox.addView(setHdr, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        if (sIdx > 0) topMargin = dpInt(4f)
+                        bottomMargin = dpInt(2f)
+                    })
+                }
+                for (vIdx in set.values.indices) {
+                    val sol = set.values[vIdx]
+                    val solRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val lbl = TextView(context).apply {
+                        text = "${sol.label} ="
+                        typeface = AppFonts.monoBold
+                        setTextColor(if (sol.isComplex) Theme.CMPLX_CYAN else Theme.ACCENT_PURPLE)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        setPadding(0, 0, dpInt(7f), 0)
+                    }
+                    val slotToShow = if (showExact && sol.exactSlot.nodes.isNotEmpty()) sol.exactSlot else sol.decimalSlot
+                    val mv = MiniMathView(context, textSizeSp = 15.5f, textColor = Theme.TEXT_RESULT, rightAlign = false).apply {
+                        setSlot(slotToShow)
+                        isClickable = true
+                        setOnClickListener {
+                            Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                            onSelect()
+                        }
+                    }
+                    solRow.addView(lbl, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+                    solRow.addView(wrapMathScroll(mv), LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+                    solsBox.addView(solRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        if (vIdx < set.values.lastIndex) bottomMargin = dpInt(2f)
+                    })
+                }
+            }
+            if (res.sets.size > maxSets) {
+                val moreTv = TextView(context).apply {
+                    text = "+${res.sets.size - maxSets} soluciones más…"
+                    typeface = AppFonts.sansRegular
+                    setTextColor(Theme.TEXT_MUTED)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                }
+                solsBox.addView(moreTv, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dpInt(3f)
+                })
+            }
+            bottomRow.addView(solsBox, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        } else if (statusMsg.isNotEmpty()) {
+            val noteTv = TextView(context).apply {
+                text = statusMsg
+                typeface = AppFonts.sansMedium
+                setTextColor(if (res.status == "inconsistent") Theme.ERROR_TEXT else Theme.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                gravity = Gravity.END
+            }
+            bottomRow.addView(noteTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        }
+        card.addView(bottomRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        return card
+    }
+
+    private fun createHistoryCard(item: HistoryItem, preferDecimals: Boolean): View {
         val isEq = item.isEquation || item.solutions.isNotEmpty() || item.solutionNote.isNotEmpty()
+        val showExact = !preferDecimals
+        val onSelect: () -> Unit = {
+            onSelectHistory?.invoke(item.index)
+            close()
+        }
 
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -985,9 +1387,8 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                onSelectHistory?.invoke(item.index)
-                close()
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                onSelect()
             }
         }
 
@@ -1032,10 +1433,18 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
 
         val exprView = MiniMathView(context, textSizeSp = 15.5f, textColor = Theme.TEXT_SECONDARY, rightAlign = false).apply {
             setSlot(item.inputSlot)
+            isClickable = true
+            setOnClickListener {
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                onSelect()
+            }
         }
-        card.addView(exprView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = dpInt(6f)
-        })
+        card.addView(
+            wrapMathScroll(exprView, rightAlign = false),
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dpInt(6f)
+            }
+        )
 
         if (item.solutions.isNotEmpty()) {
             val solsBox = LinearLayout(context).apply {
@@ -1054,12 +1463,17 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                     setPadding(0, 0, dpInt(8f), 0)
                 }
-                val slotToShow = if (sol.exactSlot.nodes.isNotEmpty()) sol.exactSlot else sol.decimalSlot
+                val slotToShow = if (showExact && sol.exactSlot.nodes.isNotEmpty()) sol.exactSlot else sol.decimalSlot
                 val mv = MiniMathView(context, textSizeSp = 16.5f, textColor = Theme.TEXT_RESULT, rightAlign = false).apply {
                     setSlot(slotToShow)
+                    isClickable = true
+                    setOnClickListener {
+                        Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                        onSelect()
+                    }
                 }
                 solRow.addView(lbl, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-                solRow.addView(mv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+                solRow.addView(wrapMathScroll(mv, rightAlign = false), LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
                 solsBox.addView(solRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                     if (sIdx < item.solutions.lastIndex) bottomMargin = dpInt(3f)
                 })
@@ -1070,9 +1484,16 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
                 gravity = Gravity.CENTER_VERTICAL
             }
             if (item.outputCopyText.isNotEmpty()) {
-                bottomRow.addView(makeCopyChip(item), LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                    rightMargin = dpInt(10f)
-                })
+                bottomRow.addView(
+                    makeCopyChip(
+                        item.outputCopyText,
+                        item.outputCopyLatex.ifEmpty { item.outputCopyText },
+                        item.outputCopyTypst.ifEmpty { item.outputCopyText }
+                    ),
+                    LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                        rightMargin = dpInt(10f)
+                    }
+                )
             }
             bottomRow.addView(solsBox, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
             card.addView(bottomRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
@@ -1082,15 +1503,27 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
                 gravity = Gravity.CENTER_VERTICAL
             }
             if (item.outputCopyText.isNotEmpty()) {
-                bottomRow.addView(makeCopyChip(item), LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                    rightMargin = dpInt(10f)
-                })
+                bottomRow.addView(
+                    makeCopyChip(
+                        item.outputCopyText,
+                        item.outputCopyLatex.ifEmpty { item.outputCopyText },
+                        item.outputCopyTypst.ifEmpty { item.outputCopyText }
+                    ),
+                    LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                        rightMargin = dpInt(10f)
+                    }
+                )
             }
             if (item.outputSlot.nodes.isNotEmpty()) {
                 val resultView = MiniMathView(context, textSizeSp = 18f, textColor = Theme.TEXT_RESULT, rightAlign = true).apply {
                     setSlot(item.outputSlot)
+                    isClickable = true
+                    setOnClickListener {
+                        Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                        onSelect()
+                    }
                 }
-                bottomRow.addView(resultView, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+                bottomRow.addView(wrapMathScroll(resultView, rightAlign = true), LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
             } else if (item.solutionNote.isNotEmpty()) {
                 val noteTv = TextView(context).apply {
                     text = item.solutionNote
@@ -1107,10 +1540,7 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
         return card
     }
 
-    private fun makeCopyChip(item: HistoryItem): TextView = TextView(context).apply {
-        val plain = item.outputCopyText
-        val latex = item.outputCopyLatex.ifEmpty { plain }
-        val typst = item.outputCopyTypst.ifEmpty { plain }
+    private fun makeCopyChip(plain: String, latex: String, typst: String): TextView = TextView(context).apply {
         text = "Copiar"
         typeface = AppFonts.sansSemiBold
         setTextColor(Theme.ACCENT_PURPLE)
@@ -1120,11 +1550,11 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
         isClickable = true
         isLongClickable = true
         setOnClickListener {
-            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
             onCopyText?.invoke(plain)
         }
         setOnLongClickListener {
-            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            Theme.performHaptic(this, HapticFeedbackConstants.LONG_PRESS)
             onLongPressCopy?.invoke(plain, latex, typst)
             true
         }
@@ -1132,13 +1562,15 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
 }
 
 /**
- * Spanish Settings bottom sheet (Ajustes) for CalculaR v3.1.1:
+ * Spanish Settings bottom sheet (Ajustes) for CalculaR:
+ * Theme selector (Oscuro / AMOLED / Claro / Dinámico), Haptics toggle,
  * Decimal separator, Prefer decimals toggle, Angle mode, Calculation mode,
- * clear Rounding modes (Automático / Científico / Fijo 0–9) with dynamic examples,
- * Tutorial replay row, and About CalculaR v3.1.1.
+ * Rounding modes (Automático / Científico / Fijo 0–9), Tutorial replay, and dynamic About card.
  */
 class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
 
+    var onThemeChanged: ((AppTheme) -> Unit)? = null
+    var onHapticsChanged: ((Boolean) -> Unit)? = null
     var onDecimalSeparatorChanged: ((String) -> Unit)? = null
     var onPreferDecimalsChanged: ((Boolean) -> Unit)? = null
     var onAngleModeChanged: ((String) -> Unit)? = null
@@ -1146,6 +1578,18 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
     var onRoundingModeChanged: ((String) -> Unit)? = null
     var onReplayTutorial: (() -> Unit)? = null
     var onOpenUrl: ((String) -> Unit)? = null
+
+    private val titleTv: TextView
+    private val closeBtn: VectorIconButton
+    private val scrollView: MaxHeightScrollView
+
+    private val sectionLabels = ArrayList<TextView>(8)
+    private val toggleCardViews = ArrayList<LinearLayout>(2)
+    private val toggleTitleViews = ArrayList<TextView>(2)
+    private val toggleSubViews = ArrayList<TextView>(2)
+
+    private val themePills = LinkedHashMap<AppTheme, TextView>(4)
+    private val hapticsSwitch: PurpleToggleSwitch
 
     private val dotPill: TextView
     private val commaPill: TextView
@@ -1165,26 +1609,38 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
     private val fixDigitsRow: LinearLayout
     private val fixDigitPills = ArrayList<TextView>(10)
 
+    private lateinit var tutorialRow: LinearLayout
+    private lateinit var tutorialTitleTv: TextView
+    private lateinit var tutorialSubTv: TextView
+    private lateinit var tutorialBadgeTv: TextView
+
+    private lateinit var aboutCard: LinearLayout
+    private lateinit var aboutTitleTv: TextView
+    private lateinit var aboutDescTv: TextView
+    private val linkButtons = ArrayList<TextView>(4)
+    private val linkDots = ArrayList<TextView>(3)
+
     private var currentIndicators = Indicators()
+    private var currentThemeSelection = Theme.currentTheme
+    private var currentHapticsEnabled = Theme.hapticsEnabled
 
     init {
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val title = TextView(context).apply {
+        titleTv = TextView(context).apply {
             text = "Ajustes"
             typeface = AppFonts.sansBold
-            setTextColor(Theme.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
         }
-        val closeBtn = VectorIconButton(context, VectorIconButton.IconKind.CLOSE, Theme.TEXT_SECONDARY).apply {
+        closeBtn = VectorIconButton(context, VectorIconButton.IconKind.CLOSE, Theme.TEXT_SECONDARY).apply {
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 close()
             }
         }
-        header.addView(title, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(titleTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         header.addView(closeBtn, LinearLayout.LayoutParams(dpInt(32f), dpInt(32f)))
         panel.addView(header, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dpInt(12f)
@@ -1194,7 +1650,39 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             orientation = LinearLayout.VERTICAL
         }
 
-        // 1. Decimal Separator
+        // 1. Theme selector
+        body.addView(makeSectionLabel("Tema visual"))
+        val themeRow = makePillRow()
+        val allThemes = AppTheme.entries
+        for (i in allThemes.indices) {
+            val t = allThemes[i]
+            val pill = makeSegmentPill(t.labelEs, compact = true) {
+                currentThemeSelection = t
+                onThemeChanged?.invoke(t)
+            }
+            themePills[t] = pill
+            themeRow.addView(pill, segmentParams(marginEnd = if (i < allThemes.lastIndex) dpInt(5f) else 0))
+        }
+        body.addView(themeRow, rowParams())
+
+        // 2. Haptics toggle
+        hapticsSwitch = PurpleToggleSwitch(context).apply {
+            setChecked(Theme.hapticsEnabled, animate = false)
+            onCheckedChange = { checked ->
+                currentHapticsEnabled = checked
+                onHapticsChanged?.invoke(checked)
+            }
+        }
+        body.addView(
+            makeToggleRow(
+                "Vibración háptica",
+                "Respuesta táctil suave al pulsar teclas y controles",
+                hapticsSwitch
+            ),
+            rowParams()
+        )
+
+        // 3. Decimal Separator
         body.addView(makeSectionLabel("Separador decimal"))
         val decRow = makePillRow()
         dotPill = makeSegmentPill("Punto (3.14)") { onDecimalSeparatorChanged?.invoke(".") }
@@ -1203,7 +1691,7 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
         decRow.addView(commaPill, segmentParams())
         body.addView(decRow, rowParams())
 
-        // 2. Prefer Decimals toggle
+        // 4. Prefer Decimals toggle
         preferDecimalsSwitch = PurpleToggleSwitch(context).apply {
             onCheckedChange = { checked -> onPreferDecimalsChanged?.invoke(checked) }
         }
@@ -1216,7 +1704,7 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             rowParams()
         )
 
-        // 3. Quick Angle Mode pills
+        // 5. Quick Angle Mode pills
         body.addView(makeSectionLabel("Unidad de ángulo"))
         val angleRow = makePillRow()
         degPill = makeSegmentPill("Deg") { onAngleModeChanged?.invoke("Deg") }
@@ -1227,7 +1715,7 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
         angleRow.addView(graPill, segmentParams())
         body.addView(angleRow, rowParams())
 
-        // 4. Quick Calculation Mode pills
+        // 6. Quick Calculation Mode pills
         body.addView(makeSectionLabel("Modo de cálculo"))
         val modeRow = makePillRow()
         compPill = makeSegmentPill("COMP (Real)") { onCalcModeChanged?.invoke("COMP") }
@@ -1236,7 +1724,7 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
         modeRow.addView(cmplxPill, segmentParams())
         body.addView(modeRow, rowParams())
 
-        // 5. Clear Spanish Rounding Mode pills + dynamic explanation & example
+        // 7. Clear Spanish Rounding Mode pills + dynamic explanation & example
         body.addView(makeSectionLabel("Redondeo y formato numérico"))
         val roundRow = makePillRow()
         autoPill = makeSegmentPill("Automático") { onRoundingModeChanged?.invoke("Norm_2") }
@@ -1254,11 +1742,9 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
 
         roundingDescText = TextView(context).apply {
             typeface = AppFonts.sansRegular
-            setTextColor(Theme.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f)
             setLineSpacing(dp(1.5f), 1f)
             setPadding(dpInt(11f), dpInt(8f), dpInt(11f), dpInt(8f))
-            background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(10f), dpInt(1f), Theme.CARD_BORDER)
         }
         body.addView(roundingDescText, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dpInt(8f)
@@ -1280,24 +1766,83 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             bottomMargin = dpInt(12f)
         })
 
-        // 6. Replay interactive gesture tutorial row
+        // 8. Replay interactive gesture tutorial row
         body.addView(buildTutorialRow(), LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dpInt(10f)
         })
 
-        // 7. About CalculaR v3.1.1 card
+        // 9. About CalculaR card (version read dynamically)
         body.addView(buildAboutCard(), LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             topMargin = dpInt(2f)
             bottomMargin = dpInt(6f)
         })
 
-        val scroll = ScrollView(context).apply {
+        val initialMaxH = (context.resources.displayMetrics.heightPixels * 0.72f).toInt()
+        scrollView = MaxHeightScrollView(context, initialMaxH).apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = OVER_SCROLL_NEVER
             addView(body, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
-        val maxH = (context.resources.displayMetrics.heightPixels * 0.72f).toInt()
-        panel.addView(scroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, maxH))
+        panel.addView(scrollView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        applyTheme()
+    }
+
+    override fun onViewportChanged(w: Int, h: Int, bottomInsetPx: Int) {
+        val ratio = if (w > h && w > 0) 0.74f else 0.72f
+        scrollView.maxHeightPx = computeDynamicScrollMaxHeight(h, bottomInsetPx, 120f, ratio)
+    }
+
+    override fun applyTheme() {
+        super.applyTheme()
+        titleTv.setTextColor(Theme.TEXT_PRIMARY)
+        closeBtn.applyTheme(Theme.TEXT_SECONDARY)
+
+        for (lbl in sectionLabels) {
+            lbl.setTextColor(Theme.TEXT_SECONDARY)
+        }
+        for (card in toggleCardViews) {
+            card.background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(13f), dpInt(1f), Theme.CARD_BORDER)
+        }
+        for (tv in toggleTitleViews) {
+            tv.setTextColor(Theme.TEXT_PRIMARY)
+        }
+        for (tv in toggleSubViews) {
+            tv.setTextColor(Theme.TEXT_MUTED)
+        }
+        hapticsSwitch.invalidate()
+        preferDecimalsSwitch.invalidate()
+
+        roundingDescText.setTextColor(Theme.TEXT_SECONDARY)
+        roundingDescText.background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(10f), dpInt(1f), Theme.CARD_BORDER)
+
+        tutorialRow.background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(13f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
+        tutorialTitleTv.setTextColor(Theme.TEXT_PRIMARY)
+        tutorialSubTv.setTextColor(Theme.TEXT_MUTED)
+        tutorialBadgeTv.setTextColor(Theme.ACCENT_PURPLE)
+        tutorialBadgeTv.background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(9f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
+
+        aboutCard.background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(14f), dpInt(1f), Theme.CARD_BORDER)
+        aboutTitleTv.setTextColor(Theme.ACCENT_PURPLE)
+        aboutDescTv.setTextColor(Theme.TEXT_SECONDARY)
+        for (lnk in linkButtons) {
+            lnk.setTextColor(Theme.ACCENT_PURPLE)
+        }
+        for (dot in linkDots) {
+            dot.setTextColor(Theme.TEXT_MUTED)
+        }
+
+        updatePreferences(currentThemeSelection, currentHapticsEnabled)
+        updateIndicators(currentIndicators)
+    }
+
+    fun updatePreferences(theme: AppTheme, hapticsEnabled: Boolean) {
+        currentThemeSelection = theme
+        currentHapticsEnabled = hapticsEnabled
+        for ((t, pill) in themePills) {
+            stylePill(pill, t == theme)
+        }
+        hapticsSwitch.setChecked(hapticsEnabled, animate = false)
     }
 
     fun updateIndicators(ind: Indicators) {
@@ -1341,60 +1886,55 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
     }
 
     private fun buildTutorialRow(): View {
-        val row = LinearLayout(context).apply {
+        tutorialRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(13f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
             setPadding(dpInt(13f), dpInt(11f), dpInt(13f), dpInt(11f))
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 close()
                 onReplayTutorial?.invoke()
             }
         }
 
         val textCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val titleTv = TextView(context).apply {
+        tutorialTitleTv = TextView(context).apply {
             text = "Tutorial interactivo de gestos"
             typeface = AppFonts.sansSemiBold
-            setTextColor(Theme.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
         }
-        val subTv = TextView(context).apply {
-            text = "Repetir la guía de deslizar hacia arriba, cursor 2D, sistemas y LaTeX/Typst"
+        tutorialSubTv = TextView(context).apply {
+            text = "Repetir la guía de deslizar hacia arriba, cursor 2D, sistemas, f(x) y LaTeX/Typst"
             typeface = AppFonts.sansRegular
-            setTextColor(Theme.TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
         }
-        textCol.addView(titleTv)
-        textCol.addView(subTv, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+        textCol.addView(tutorialTitleTv)
+        textCol.addView(tutorialSubTv, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             topMargin = dpInt(2f)
         })
 
-        val badge = TextView(context).apply {
+        tutorialBadgeTv = TextView(context).apply {
             text = "Ver"
             typeface = AppFonts.sansBold
-            setTextColor(Theme.ACCENT_PURPLE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dpInt(12f), dpInt(6f), dpInt(12f), dpInt(6f))
-            background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(9f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
         }
 
-        row.addView(textCol, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+        tutorialRow.addView(textCol, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
             rightMargin = dpInt(12f)
         })
-        row.addView(badge, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        return row
+        tutorialRow.addView(tutorialBadgeTv, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        return tutorialRow
     }
 
     private fun makeSectionLabel(text: String): TextView = TextView(context).apply {
         this.text = text
         typeface = AppFonts.sansSemiBold
-        setTextColor(Theme.TEXT_SECONDARY)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
         setPadding(dpInt(2f), dpInt(2f), 0, dpInt(6f))
+        sectionLabels.add(this)
     }
 
     private fun makePillRow(): LinearLayout = LinearLayout(context).apply {
@@ -1409,11 +1949,11 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(dpInt(if (compact) 2f else 6f), dpInt(if (compact) 6f else 9f), dpInt(if (compact) 2f else 6f), dpInt(if (compact) 6f else 9f))
+            setPadding(dpInt(if (compact) 2f else 6f), dpInt(if (compact) 6.5f else 9f), dpInt(if (compact) 2f else 6f), dpInt(if (compact) 6.5f else 9f))
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 onClick()
             }
         }
@@ -1438,25 +1978,25 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(13f), dpInt(1f), Theme.CARD_BORDER)
             setPadding(dpInt(13f), dpInt(11f), dpInt(13f), dpInt(11f))
             isClickable = true
             setOnClickListener { toggle.performClick() }
         }
+        toggleCardViews.add(row)
 
         val textCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val titleTv = TextView(context).apply {
             text = title
             typeface = AppFonts.sansSemiBold
-            setTextColor(Theme.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
         }
+        toggleTitleViews.add(titleTv)
         val subTv = TextView(context).apply {
             text = subtitle
             typeface = AppFonts.sansRegular
-            setTextColor(Theme.TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         }
+        toggleSubViews.add(subTv)
         textCol.addView(titleTv)
         textCol.addView(subTv, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             topMargin = dpInt(2f)
@@ -1469,26 +2009,39 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
         return row
     }
 
+    @Suppress("DEPRECATION")
+    private fun resolveVersionName(): String {
+        return try {
+            val pm = context.packageManager
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(context.packageName, android.content.pm.PackageManager.PackageInfoFlags.of(0))
+            } else {
+                pm.getPackageInfo(context.packageName, 0)
+            }
+            info.versionName?.takeIf { it.isNotBlank() } ?: "3.2.0"
+        } catch (_: Exception) {
+            "3.2.0"
+        }
+    }
+
     private fun buildAboutCard(): View {
-        val card = LinearLayout(context).apply {
+        aboutCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(14f), dpInt(1f), Theme.CARD_BORDER)
             setPadding(dpInt(14f), dpInt(13f), dpInt(14f), dpInt(13f))
         }
 
-        val title = TextView(context).apply {
-            text = "Acerca de CalculaR v3.1.1"
+        val ver = resolveVersionName()
+        aboutTitleTv = TextView(context).apply {
+            text = "Acerca de CalculaR v$ver"
             typeface = AppFonts.sansBold
-            setTextColor(Theme.ACCENT_PURPLE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
         }
-        val desc = TextView(context).apply {
+        aboutDescTv = TextView(context).apply {
             text = "Motor matemático nativo en Rust + interfaz táctil nativa en Kotlin a 120 Hz. " +
-                "Ecuaciones exactas y numéricas, sistemas lineales y no lineales sin ordenar (sin teclado del móvil), " +
-                "pegar y copiar en LaTeX y Typst, tutorial táctil y 40 constantes físicas. " +
+                "Ecuaciones exactas y numéricas, sistemas lineales y no lineales, Σ/Π, |x|, gráfica y tabla f(x), " +
+                "pegar y copiar en LaTeX y Typst, temas adaptativos y 40 constantes CODATA. " +
                 "Basada en Schulrechner (GPL-3.0). 100% sin conexión y sin permisos."
             typeface = AppFonts.sansRegular
-            setTextColor(Theme.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setLineSpacing(dp(2f), 1f)
         }
@@ -1497,38 +2050,46 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        linksRow.addView(makeLinkButton("GitHub", "https://github.com/HiZaren/CalculaR"))
+        linksRow.addView(makeLinkDot())
         linksRow.addView(makeLinkButton("Schulrechner", "https://github.com/CardiJey/schulrechner"))
         linksRow.addView(makeLinkDot())
         linksRow.addView(makeLinkButton("F-Droid", "https://f-droid.org/packages/io.cardijey.schulrechner/"))
         linksRow.addView(makeLinkDot())
-        linksRow.addView(makeLinkButton("Licencia GPL-3.0", "https://github.com/CardiJey/schulrechner/blob/main/LICENSE"))
+        linksRow.addView(makeLinkButton("GPL-3.0", "https://github.com/CardiJey/schulrechner/blob/main/LICENSE"))
 
-        card.addView(title)
-        card.addView(desc, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+        val linksScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = OVER_SCROLL_NEVER
+            addView(linksRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        }
+
+        aboutCard.addView(aboutTitleTv)
+        aboutCard.addView(aboutDescTv, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             topMargin = dpInt(5f)
             bottomMargin = dpInt(9f)
         })
-        card.addView(linksRow)
-        return card
+        aboutCard.addView(linksScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        return aboutCard
     }
 
     private fun makeLinkButton(label: String, url: String): TextView = TextView(context).apply {
         text = label
         typeface = AppFonts.sansSemiBold
-        setTextColor(Theme.ACCENT_PURPLE)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         setPadding(dpInt(2f), dpInt(4f), dpInt(2f), dpInt(4f))
         isClickable = true
         setOnClickListener {
-            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
             onOpenUrl?.invoke(url)
         }
+        linkButtons.add(this)
     }
 
     private fun makeLinkDot(): TextView = TextView(context).apply {
         text = "  ·  "
-        setTextColor(Theme.TEXT_MUTED)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        linkDots.add(this)
     }
 
     private fun segmentParams(marginEnd: Int = 0): LinearLayout.LayoutParams =
@@ -1559,6 +2120,11 @@ class CopyFormatOverlayView(context: Context) : FrameLayout(context) {
 
     private val backdrop: View
     private val card: LinearLayout
+    private val titleTv: TextView
+    private val closeBtn: VectorIconButton
+    private val optionRows = ArrayList<LinearLayout>(3)
+    private val optionTitles = ArrayList<TextView>(3)
+    private val optionSubtitles = ArrayList<TextView>(3)
     private val plainPreview: TextView
     private val latexPreview: TextView
     private val typstPreview: TextView
@@ -1573,7 +2139,6 @@ class CopyFormatOverlayView(context: Context) : FrameLayout(context) {
         isFocusable = true
 
         backdrop = View(context).apply {
-            setBackgroundColor(Theme.BACKDROP)
             alpha = 0f
             setOnClickListener { close() }
         }
@@ -1585,26 +2150,24 @@ class CopyFormatOverlayView(context: Context) : FrameLayout(context) {
             isFocusable = true
             elevation = dp(12f)
             setPadding(dpInt(16f), dpInt(14f), dpInt(16f), dpInt(14f))
-            background = Theme.roundedDrawable(Theme.SHEET_BG, dp(20f), dpInt(1.2f), Theme.ACCENT_PURPLE_BORDER)
         }
 
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val title = TextView(context).apply {
+        titleTv = TextView(context).apply {
             text = "Copiar como…"
             typeface = AppFonts.sansBold
-            setTextColor(Theme.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
         }
-        val closeBtn = VectorIconButton(context, VectorIconButton.IconKind.CLOSE, Theme.TEXT_SECONDARY).apply {
+        closeBtn = VectorIconButton(context, VectorIconButton.IconKind.CLOSE, Theme.TEXT_SECONDARY).apply {
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 close()
             }
         }
-        header.addView(title, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(titleTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         header.addView(closeBtn, LinearLayout.LayoutParams(dpInt(30f), dpInt(30f)))
         card.addView(header, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dpInt(12f)
@@ -1634,6 +2197,27 @@ class CopyFormatOverlayView(context: Context) : FrameLayout(context) {
                 rightMargin = dpInt(22f)
             }
         )
+
+        applyTheme()
+    }
+
+    fun applyTheme() {
+        backdrop.setBackgroundColor(Theme.BACKDROP)
+        card.background = Theme.roundedDrawable(Theme.SHEET_BG, dp(20f), dpInt(1.2f), Theme.ACCENT_PURPLE_BORDER)
+        titleTv.setTextColor(Theme.TEXT_PRIMARY)
+        closeBtn.applyTheme(Theme.TEXT_SECONDARY)
+        for (row in optionRows) {
+            row.background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(12f), dpInt(1f), Theme.CARD_BORDER)
+        }
+        for (tv in optionTitles) {
+            tv.setTextColor(Theme.TEXT_PRIMARY)
+        }
+        for (tv in optionSubtitles) {
+            tv.setTextColor(Theme.TEXT_MUTED)
+        }
+        plainPreview.setTextColor(Theme.ACCENT_PURPLE)
+        latexPreview.setTextColor(Theme.ACCENT_PURPLE)
+        typstPreview.setTextColor(Theme.ACCENT_PURPLE)
     }
 
     fun show(plain: String, latex: String, typst: String) {
@@ -1673,7 +2257,6 @@ class CopyFormatOverlayView(context: Context) : FrameLayout(context) {
 
     private fun makePreviewView(): TextView = TextView(context).apply {
         typeface = AppFonts.monoMedium
-        setTextColor(Theme.ACCENT_PURPLE)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
         maxLines = 6
         ellipsize = TextUtils.TruncateAt.END
@@ -1683,14 +2266,14 @@ class CopyFormatOverlayView(context: Context) : FrameLayout(context) {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dpInt(13f), dpInt(10f), dpInt(13f), dpInt(10f))
-            background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(12f), dpInt(1f), Theme.CARD_BORDER)
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 onClick()
             }
         }
+        optionRows.add(row)
         val top = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1698,15 +2281,15 @@ class CopyFormatOverlayView(context: Context) : FrameLayout(context) {
         val labelTv = TextView(context).apply {
             text = label
             typeface = AppFonts.sansSemiBold
-            setTextColor(Theme.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
         }
+        optionTitles.add(labelTv)
         val subTv = TextView(context).apply {
             text = subtitle
             typeface = AppFonts.sansRegular
-            setTextColor(Theme.TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
         }
+        optionSubtitles.add(subTv)
         top.addView(labelTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         top.addView(subTv, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
 

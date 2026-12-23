@@ -11,6 +11,7 @@ use std::f64::consts::{FRAC_PI_2, LN_10, PI};
 pub enum MathError {
     Syntax,
     Calc,
+    Timeout,
 }
 
 impl MathError {
@@ -18,6 +19,7 @@ impl MathError {
         match self {
             MathError::Syntax => "Error de sintaxis",
             MathError::Calc => "Error de cálculo",
+            MathError::Timeout => "Cálculo demasiado complejo o cancelado",
         }
     }
 }
@@ -38,6 +40,7 @@ impl AngleMode {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "Deg" => Some(AngleMode::Deg),
@@ -117,23 +120,174 @@ impl Complex {
     }
 
     #[inline]
+    pub fn conj(self) -> Self {
+        Self::new(self.re, -self.im)
+    }
+
+    /// Returns the principal argument `arg(z)` in the requested angle mode.
+    pub fn arg_in_mode(self, angle: AngleMode) -> Result<Self, MathError> {
+        let c = self.clean_tiny();
+        let rad = c.arg();
+        check_finite(from_radians(Self::real(rad), angle))
+    }
+
+    /// Modulo operator `a mod b` (floor-based Euclidean remainder for real values).
+    pub fn rem_mod(self, rhs: Self) -> Result<Self, MathError> {
+        let a = self.clean_tiny();
+        let b = rhs.clean_tiny();
+        if a.im != 0.0 || b.im != 0.0 || b.re == 0.0 {
+            return Err(MathError::Calc);
+        }
+        let q = a.re / b.re;
+        if !q.is_finite() {
+            return Err(MathError::Calc);
+        }
+        let q_round = q.round();
+        if (q - q_round).abs() <= 1e-12 * q.abs().max(1.0) {
+            return Ok(Self::ZERO);
+        }
+        let mut r = a.re - b.re * q.floor();
+        let scale = b.re.abs().max(a.re.abs());
+        if r.abs() <= 1e-12 * scale || (r - b.re).abs() <= 1e-12 * b.re.abs() {
+            r = 0.0;
+        }
+        check_finite(Self::real(r))
+    }
+
+    /// Combinations `nCr` for non-negative integers `0 <= r <= n`.
+    /// Uses exact `u128` multiplicative arithmetic when possible, falling back to
+    /// overflow-safe `f64` multiplicative computation so `170 nCr 85` succeeds without overflow.
+    pub fn ncr(self, rhs: Self) -> Result<Self, MathError> {
+        let a = self.clean_tiny();
+        let b = rhs.clean_tiny();
+        if a.im != 0.0 || b.im != 0.0 || !is_exact_int(a.re) || !is_exact_int(b.re) {
+            return Err(MathError::Calc);
+        }
+        if a.re < 0.0 || b.re < 0.0 || b.re > a.re {
+            return Err(MathError::Calc);
+        }
+        if a.re > 1e15 {
+            return Err(MathError::Calc);
+        }
+        let n = a.re as u64;
+        let r = b.re as u64;
+        let k = r.min(n - r);
+        if k == 0 {
+            return Ok(Self::ONE);
+        }
+        if k == 1 {
+            return check_finite(Self::real(n as f64));
+        }
+        if k > 2000 {
+            // Even C(4000, 2000) >> f64::MAX
+            return Err(MathError::Calc);
+        }
+        // Try exact u128 multiplicative formula first
+        let mut exact: Option<u128> = Some(1u128);
+        for i in 1..=k {
+            let num = (n - k + i) as u128;
+            let den = i as u128;
+            if let Some(acc) = exact {
+                let g = gcd_u128(acc, den);
+                let den_r = den / g;
+                let num_r = num / den_r;
+                exact = (acc / g).checked_mul(num_r);
+            } else {
+                break;
+            }
+        }
+        if let Some(val) = exact {
+            return check_finite(Self::real(val as f64));
+        }
+        // Overflow-safe f64 multiplicative fallback (e.g. 170 nCr 85 ≈ 7.7e49)
+        let mut res = 1.0f64;
+        for i in 1..=k {
+            let num = (n - k + i) as f64;
+            let den = i as f64;
+            res = if res > 1e290 {
+                (res / den) * num
+            } else {
+                (res * num) / den
+            };
+            if !res.is_finite() {
+                return Err(MathError::Calc);
+            }
+        }
+        if res < 9_007_199_254_740_992.0 {
+            res = res.round();
+        }
+        check_finite(Self::real(res))
+    }
+
+    /// Permutations `nPr` for non-negative integers `0 <= r <= n`.
+    pub fn npr(self, rhs: Self) -> Result<Self, MathError> {
+        let a = self.clean_tiny();
+        let b = rhs.clean_tiny();
+        if a.im != 0.0 || b.im != 0.0 || !is_exact_int(a.re) || !is_exact_int(b.re) {
+            return Err(MathError::Calc);
+        }
+        if a.re < 0.0 || b.re < 0.0 || b.re > a.re {
+            return Err(MathError::Calc);
+        }
+        if a.re > 1e15 {
+            return Err(MathError::Calc);
+        }
+        let n = a.re as u64;
+        let r = b.re as u64;
+        if r == 0 {
+            return Ok(Self::ONE);
+        }
+        if r > 170 && n >= 2 {
+            // For r > 170, product of >170 distinct positive integers >= 171! > f64::MAX
+            return Err(MathError::Calc);
+        }
+        // Exact u128 first
+        let mut exact: Option<u128> = Some(1u128);
+        for i in 0..r {
+            if let Some(acc) = exact {
+                exact = acc.checked_mul((n - i) as u128);
+            } else {
+                break;
+            }
+        }
+        if let Some(val) = exact {
+            return check_finite(Self::real(val as f64));
+        }
+        let mut res = 1.0f64;
+        for i in 0..r {
+            res *= (n - i) as f64;
+            if !res.is_finite() {
+                return Err(MathError::Calc);
+            }
+        }
+        if res < 9_007_199_254_740_992.0 {
+            res = res.round();
+        }
+        check_finite(Self::real(res))
+    }
+
+    #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn neg(self) -> Self {
         Self::new(-self.re, -self.im)
     }
 
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, rhs: Self) -> Result<Self, MathError> {
         let out = Self::new(self.re + rhs.re, self.im + rhs.im);
         check_finite(out)
     }
 
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn sub(self, rhs: Self) -> Result<Self, MathError> {
         let out = Self::new(self.re - rhs.re, self.im - rhs.im);
         check_finite(out)
     }
 
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn mul(self, rhs: Self) -> Result<Self, MathError> {
         let out = if self.im == 0.0 && rhs.im == 0.0 {
             Self::real(self.re * rhs.re)
@@ -147,6 +301,7 @@ impl Complex {
     }
 
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn div(self, rhs: Self) -> Result<Self, MathError> {
         if rhs.re == 0.0 && rhs.im == 0.0 {
             return Err(MathError::Calc);
@@ -280,57 +435,74 @@ impl Complex {
     }
 
     pub fn sin(self, angle: AngleMode) -> Result<Self, MathError> {
-        let z = to_radians(self, angle);
-        let out = if z.im == 0.0 {
-            let v = z.re.sin();
-            Self::real(match angle {
-                AngleMode::Deg | AngleMode::Gra => round_decimals(v, 15),
-                AngleMode::Rad => clean_trig_rad(v),
-            })
+        if !self.is_finite() {
+            return Err(MathError::Calc);
+        }
+        let out = if self.im == 0.0 {
+            let v = match angle {
+                AngleMode::Deg => sin_cos_deg_or_gra(self.re, 90.0).0,
+                AngleMode::Gra => sin_cos_deg_or_gra(self.re, 100.0).0,
+                AngleMode::Rad => clean_trig_rad(self.re.sin()),
+            };
+            Self::real(v)
         } else {
-            let (sa, ca) = z.re.sin_cos();
-            let sb = z.im.sinh();
-            let cb = z.im.cosh();
+            let (sa, ca) = match angle {
+                AngleMode::Deg => sin_cos_deg_or_gra(self.re, 90.0),
+                AngleMode::Gra => sin_cos_deg_or_gra(self.re, 100.0),
+                AngleMode::Rad => self.re.sin_cos(),
+            };
+            let im_rad = match angle {
+                AngleMode::Deg => self.im * (PI / 180.0),
+                AngleMode::Gra => self.im * (PI / 200.0),
+                AngleMode::Rad => self.im,
+            };
+            let sb = im_rad.sinh();
+            let cb = im_rad.cosh();
             Self::new(sa * cb, ca * sb)
         };
         check_finite(out)
     }
 
     pub fn cos(self, angle: AngleMode) -> Result<Self, MathError> {
-        let z = to_radians(self, angle);
-        let out = if z.im == 0.0 {
-            let v = z.re.cos();
-            Self::real(match angle {
-                AngleMode::Deg | AngleMode::Gra => round_decimals(v, 15),
-                AngleMode::Rad => clean_trig_rad(v),
-            })
+        if !self.is_finite() {
+            return Err(MathError::Calc);
+        }
+        let out = if self.im == 0.0 {
+            let v = match angle {
+                AngleMode::Deg => sin_cos_deg_or_gra(self.re, 90.0).1,
+                AngleMode::Gra => sin_cos_deg_or_gra(self.re, 100.0).1,
+                AngleMode::Rad => clean_trig_rad(self.re.cos()),
+            };
+            Self::real(v)
         } else {
-            let (sa, ca) = z.re.sin_cos();
-            let sb = z.im.sinh();
-            let cb = z.im.cosh();
+            let (sa, ca) = match angle {
+                AngleMode::Deg => sin_cos_deg_or_gra(self.re, 90.0),
+                AngleMode::Gra => sin_cos_deg_or_gra(self.re, 100.0),
+                AngleMode::Rad => self.re.sin_cos(),
+            };
+            let im_rad = match angle {
+                AngleMode::Deg => self.im * (PI / 180.0),
+                AngleMode::Gra => self.im * (PI / 200.0),
+                AngleMode::Rad => self.im,
+            };
+            let sb = im_rad.sinh();
+            let cb = im_rad.cosh();
             Self::new(ca * cb, -sa * sb)
         };
         check_finite(out)
     }
 
     pub fn tan(self, angle: AngleMode) -> Result<Self, MathError> {
+        if !self.is_finite() {
+            return Err(MathError::Calc);
+        }
         if self.im == 0.0 {
             match angle {
                 AngleMode::Deg => {
-                    let rem = self.re.rem_euclid(180.0);
-                    if (rem - 90.0).abs() <= 1e-12 {
-                        return Err(MathError::Calc);
-                    }
-                    let v = (self.re * PI / 180.0).tan();
-                    return check_finite(Self::real(round_decimals(v, 15)));
+                    return tan_deg_or_gra(self.re, 90.0);
                 }
                 AngleMode::Gra => {
-                    let rem = self.re.rem_euclid(200.0);
-                    if (rem - 100.0).abs() <= 1e-12 {
-                        return Err(MathError::Calc);
-                    }
-                    let v = (self.re * PI / 200.0).tan();
-                    return check_finite(Self::real(round_decimals(v, 15)));
+                    return tan_deg_or_gra(self.re, 100.0);
                 }
                 AngleMode::Rad => {
                     let v = self.re.tan();
@@ -521,13 +693,62 @@ fn clean_trig_rad(x: f64) -> f64 {
 }
 
 #[inline]
-fn to_radians(z: Complex, angle: AngleMode) -> Complex {
-    let factor = match angle {
-        AngleMode::Deg => PI / 180.0,
-        AngleMode::Rad => return z,
-        AngleMode::Gra => PI / 200.0,
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+#[inline]
+fn reduce_angle_quadrant(x: f64, q_unit: f64) -> (i32, f64) {
+    if x.abs() < q_unit * 0.5 {
+        return (0, x);
+    }
+    let period = 4.0 * q_unit;
+    let d = x.rem_euclid(period);
+    let q = (d / q_unit).round() as i32;
+    let rem = d - (q as f64) * q_unit;
+    (q.rem_euclid(4), rem)
+}
+
+#[inline]
+fn sin_cos_deg_or_gra(x: f64, q_unit: f64) -> (f64, f64) {
+    let (quad, rem) = reduce_angle_quadrant(x, q_unit);
+    if rem == 0.0 {
+        return match quad {
+            0 => (0.0, 1.0),
+            1 => (1.0, 0.0),
+            2 => (0.0, -1.0),
+            _ => (-1.0, 0.0),
+        };
+    }
+    let rad = rem * (PI / (2.0 * q_unit));
+    let (s, c) = rad.sin_cos();
+    match quad {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}
+
+fn tan_deg_or_gra(x: f64, q_unit: f64) -> Result<Complex, MathError> {
+    let (quad, rem) = reduce_angle_quadrant(x, q_unit);
+    if (quad == 1 || quad == 3) && rem.abs() <= 1e-12 {
+        return Err(MathError::Calc);
+    }
+    if rem == 0.0 {
+        return Ok(Complex::ZERO);
+    }
+    let rad = rem * (PI / (2.0 * q_unit));
+    let v = match quad {
+        0 | 2 => rad.tan(),
+        _ => -1.0 / rad.tan(),
     };
-    Complex::new(z.re * factor, z.im * factor)
+    check_finite(Complex::real(v))
 }
 
 #[inline]
@@ -629,15 +850,15 @@ fn nth_root_pos_int(k: u32, input: Complex) -> Result<Complex, MathError> {
 // Lanczos coefficients for g = 7, n = 9 (15+ significant digits accuracy)
 const LANCZOS_G: f64 = 7.0;
 const LANCZOS_P: [f64; 9] = [
-    0.99999999999980993,
-    676.5203681218851,
-    -1259.1392167224028,
-    771.32342877765313,
-    -176.61502916214059,
-    12.507343278686905,
-    -0.13857109526572012,
-    9.9843695780195716e-6,
-    1.5056327351493116e-7,
+    0.999_999_999_999_809_9,
+    676.520_368_121_885_1,
+    -1_259.139_216_722_402_8,
+    771.323_428_777_653_1,
+    -176.615_029_162_140_6,
+    12.507_343_278_686_905,
+    -0.138_571_095_265_720_12,
+    9.984_369_578_019_572e-6,
+    1.505_632_735_149_311_6e-7,
 ];
 const SQRT_2PI: f64 = 2.5066282746310005;
 
@@ -667,7 +888,12 @@ fn gamma_real(z: f64) -> Result<f64, MathError> {
         x += coeff / (zm1 + i as f64);
     }
     let t = zm1 + LANCZOS_G + 0.5;
-    let out = SQRT_2PI * t.powf(zm1 + 0.5) * (-t).exp() * x;
+    let log_g = (zm1 + 0.5) * t.ln() - t;
+    let out = if log_g > 700.0 && x > 0.0 {
+        (log_g + (SQRT_2PI * x).ln()).exp()
+    } else {
+        log_g.exp() * SQRT_2PI * x
+    };
     if out.is_finite() {
         Ok(out)
     } else {
@@ -691,8 +917,12 @@ fn gamma_complex(z: Complex) -> Result<Complex, MathError> {
     }
     let t = Complex::new(zm1.re + LANCZOS_G + 0.5, zm1.im);
     let exp_term = Complex::new(zm1.re + 0.5, zm1.im);
-    let pow_t = t.pow(exp_term)?;
-    let neg_t_exp = t.neg().exp()?;
-    let out = Complex::real(SQRT_2PI).mul(pow_t)?.mul(neg_t_exp)?.mul(x)?;
+    let log_g = exp_term.mul(t.ln()?)?.sub(t)?;
+    let out = if log_g.re > 700.0 {
+        let log_coeff = Complex::real(SQRT_2PI).mul(x)?.ln()?;
+        log_g.add(log_coeff)?.exp()?
+    } else {
+        log_g.exp()?.mul(Complex::real(SQRT_2PI))?.mul(x)?
+    };
     check_finite(out)
 }

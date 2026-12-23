@@ -1,12 +1,18 @@
 //! Fast compiled AST expression compiler and evaluator.
 //!
 //! Compiles 2D `Slot` trees into a compact `Expr` AST once so numerical calculus
-//! (`d/dx` via 4-point Richardson central difference and `∫` via 2000-subinterval
-//! Composite Simpson's rule) evaluates directly on the AST in < 0.5 ms with
-//! 12–15 significant digits of accuracy.
+//! (`d/dx` via 4-point Richardson central difference, `∫` via adaptive Gauss-Kronrod
+//! G7-K15 quadrature, `Σ` summation, and `Π` product) evaluates directly on the AST
+//! with cancellation support and evaluation step budgets.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ast::{ConstKind, FuncKind, Node, OpKind, Slot, StoKind, VarKind};
 use crate::complex::{AngleMode, Complex, MathError};
+
+const MAX_SUM_PROD_ITERS: i64 = 100_000;
+const MAX_TOTAL_EVAL_STEPS: usize = 200_000;
+const MAX_INTEG_SUBDIVISIONS: usize = 400;
 
 #[derive(Clone, Debug)]
 pub struct UserVars {
@@ -118,6 +124,26 @@ pub struct EvalEnv<'a> {
     pub vars: &'a UserVars,
     pub angle_mode: AngleMode,
     pub cmplx_mode: bool,
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+impl<'a> EvalEnv<'a> {
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .map(|flag| flag.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn with_cmplx(&self, cmplx: bool) -> Self {
+        Self {
+            vars: self.vars,
+            angle_mode: self.angle_mode,
+            cmplx_mode: cmplx,
+            cancel: self.cancel,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -129,13 +155,19 @@ pub enum Expr {
     Sub(Box<Expr>, Box<Expr>),
     Mul(Box<Expr>, Box<Expr>),
     Div(Box<Expr>, Box<Expr>),
+    Mod(Box<Expr>, Box<Expr>),
+    Ncr(Box<Expr>, Box<Expr>),
+    Npr(Box<Expr>, Box<Expr>),
     Pow(Box<Expr>, Box<Expr>),
     NthRoot(Box<Expr>, Box<Expr>),
     LogN(Box<Expr>, Box<Expr>),
+    Abs(Box<Expr>),
     Func(FuncKind, Box<Expr>),
     Factorial(Box<Expr>),
     Deriv(Box<Expr>, Box<Expr>),
     Integ(Box<Expr>, Box<Expr>, Box<Expr>),
+    Sum(Box<Expr>, Box<Expr>, Box<Expr>),
+    Prod(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -390,6 +422,25 @@ fn tokenize(nodes: &[Node], depth: usize) -> Result<Vec<Token>, MathError> {
                 out.push(Token::Atom(Expr::Integ(Box::new(f), Box::new(lo), Box::new(hi))));
                 i += 1;
             }
+            Node::Abs { body } => {
+                let b = compile_slot(body, depth + 1)?;
+                out.push(Token::Atom(Expr::Abs(Box::new(b))));
+                i += 1;
+            }
+            Node::Sum { expr, lower, upper } => {
+                let f = compile_slot(expr, depth + 1)?;
+                let lo = compile_slot(lower, depth + 1)?;
+                let hi = compile_slot(upper, depth + 1)?;
+                out.push(Token::Atom(Expr::Sum(Box::new(f), Box::new(lo), Box::new(hi))));
+                i += 1;
+            }
+            Node::Prod { expr, lower, upper } => {
+                let f = compile_slot(expr, depth + 1)?;
+                let lo = compile_slot(lower, depth + 1)?;
+                let hi = compile_slot(upper, depth + 1)?;
+                out.push(Token::Atom(Expr::Prod(Box::new(f), Box::new(lo), Box::new(hi))));
+                i += 1;
+            }
         }
     }
 
@@ -422,12 +473,15 @@ impl Parser {
 
     fn parse_mul(&mut self) -> Result<Expr, MathError> {
         let mut lhs = self.parse_unary()?;
-        while let Some(Token::Op(op @ (OpKind::Mul | OpKind::Div))) = self.peek().copied_op() {
+        while let Some(Token::Op(op @ (OpKind::Mul | OpKind::Div | OpKind::Mod))) =
+            self.peek().copied_op()
+        {
             self.pos += 1;
             let rhs = self.parse_unary()?;
             lhs = match op {
                 OpKind::Mul => Expr::Mul(Box::new(lhs), Box::new(rhs)),
                 OpKind::Div => Expr::Div(Box::new(lhs), Box::new(rhs)),
+                OpKind::Mod => Expr::Mod(Box::new(lhs), Box::new(rhs)),
                 _ => unreachable!(),
             };
         }
@@ -444,7 +498,23 @@ impl Parser {
             let inner = self.parse_unary()?;
             return Ok(Expr::Neg(Box::new(inner)));
         }
-        self.parse_implicit_mul()
+        self.parse_comb()
+    }
+
+    /// Combinatorics (`nCr`, `nPr`) binds tighter than `×`/`÷`/`mod` so
+    /// `5 nCr 2 ÷ 10 nCr 2 = (5 nCr 2) ÷ (10 nCr 2) = 2/9`.
+    fn parse_comb(&mut self) -> Result<Expr, MathError> {
+        let mut lhs = self.parse_implicit_mul()?;
+        while let Some(Token::Op(op @ (OpKind::Ncr | OpKind::Npr))) = self.peek().copied_op() {
+            self.pos += 1;
+            let rhs = self.parse_unary()?;
+            lhs = match op {
+                OpKind::Ncr => Expr::Ncr(Box::new(lhs), Box::new(rhs)),
+                OpKind::Npr => Expr::Npr(Box::new(lhs), Box::new(rhs)),
+                _ => unreachable!(),
+            };
+        }
+        Ok(lhs)
     }
 
     fn parse_implicit_mul(&mut self) -> Result<Expr, MathError> {
@@ -562,6 +632,16 @@ pub fn eval_expr_vars(
     env: &EvalEnv<'_>,
     bindings: &[(VarKind, Complex)],
 ) -> Result<Complex, MathError> {
+    let mut budget = MAX_TOTAL_EVAL_STEPS;
+    eval_expr_inner(expr, env, bindings, &mut budget)
+}
+
+fn eval_expr_inner(
+    expr: &Expr,
+    env: &EvalEnv<'_>,
+    bindings: &[(VarKind, Complex)],
+    budget: &mut usize,
+) -> Result<Complex, MathError> {
     match expr {
         Expr::Num(c) => Ok(*c),
         Expr::Var(v) => {
@@ -572,23 +652,43 @@ pub fn eval_expr_vars(
             }
             Ok(env.vars.get(*v))
         }
-        Expr::Neg(inner) => Ok(eval_expr_vars(inner, env, bindings)?.neg()),
-        Expr::Add(a, b) => eval_expr_vars(a, env, bindings)?.add(eval_expr_vars(b, env, bindings)?),
-        Expr::Sub(a, b) => eval_expr_vars(a, env, bindings)?.sub(eval_expr_vars(b, env, bindings)?),
-        Expr::Mul(a, b) => eval_expr_vars(a, env, bindings)?.mul(eval_expr_vars(b, env, bindings)?),
-        Expr::Div(a, b) => eval_expr_vars(a, env, bindings)?.div(eval_expr_vars(b, env, bindings)?),
-        Expr::Pow(b, e) => eval_expr_vars(b, env, bindings)?.pow(eval_expr_vars(e, env, bindings)?),
+        Expr::Neg(inner) => Ok(eval_expr_inner(inner, env, bindings, budget)?.neg()),
+        Expr::Add(a, b) => eval_expr_inner(a, env, bindings, budget)?
+            .add(eval_expr_inner(b, env, bindings, budget)?),
+        Expr::Sub(a, b) => eval_expr_inner(a, env, bindings, budget)?
+            .sub(eval_expr_inner(b, env, bindings, budget)?),
+        Expr::Mul(a, b) => eval_expr_inner(a, env, bindings, budget)?
+            .mul(eval_expr_inner(b, env, bindings, budget)?),
+        Expr::Div(a, b) => eval_expr_inner(a, env, bindings, budget)?
+            .div(eval_expr_inner(b, env, bindings, budget)?),
+        Expr::Mod(a, b) => eval_expr_inner(a, env, bindings, budget)?
+            .rem_mod(eval_expr_inner(b, env, bindings, budget)?),
+        Expr::Ncr(a, b) => eval_expr_inner(a, env, bindings, budget)?
+            .ncr(eval_expr_inner(b, env, bindings, budget)?),
+        Expr::Npr(a, b) => eval_expr_inner(a, env, bindings, budget)?
+            .npr(eval_expr_inner(b, env, bindings, budget)?),
+        Expr::Pow(b, e) => eval_expr_inner(b, env, bindings, budget)?
+            .pow(eval_expr_inner(e, env, bindings, budget)?),
         Expr::NthRoot(n, x) => Complex::nth_root_complex(
-            eval_expr_vars(n, env, bindings)?,
-            eval_expr_vars(x, env, bindings)?,
+            eval_expr_inner(n, env, bindings, budget)?,
+            eval_expr_inner(x, env, bindings, budget)?,
         ),
         Expr::LogN(b, a) => Complex::log_base(
-            eval_expr_vars(b, env, bindings)?,
-            eval_expr_vars(a, env, bindings)?,
+            eval_expr_inner(b, env, bindings, budget)?,
+            eval_expr_inner(a, env, bindings, budget)?,
         ),
-        Expr::Factorial(x) => eval_expr_vars(x, env, bindings)?.factorial(),
+        Expr::Abs(inner) => {
+            let z = eval_expr_inner(inner, env, bindings, budget)?;
+            let m = z.abs();
+            if m.is_finite() {
+                Ok(Complex::real(m))
+            } else {
+                Err(MathError::Calc)
+            }
+        }
+        Expr::Factorial(x) => eval_expr_inner(x, env, bindings, budget)?.factorial(),
         Expr::Func(f, arg) => {
-            let v = eval_expr_vars(arg, env, bindings)?;
+            let v = eval_expr_inner(arg, env, bindings, budget)?;
             match f {
                 FuncKind::Sin => v.sin(env.angle_mode),
                 FuncKind::Cos => v.cos(env.angle_mode),
@@ -604,17 +704,61 @@ pub fn eval_expr_vars(
                 FuncKind::Atanh => v.atanh(),
                 FuncKind::Log => v.log10(),
                 FuncKind::Ln => v.ln(),
+                FuncKind::Arg => v.arg_in_mode(env.angle_mode),
+                FuncKind::Conj => Ok(v.conj()),
+                FuncKind::RealPart => Ok(Complex::real(v.clean_tiny().re)),
+                FuncKind::ImagPart => Ok(Complex::real(v.clean_tiny().im)),
             }
         }
-        Expr::Deriv(body, at_expr) => {
-            let x_override = bindings.iter().find(|(v, _)| *v == VarKind::X).map(|(_, c)| *c);
-            eval_deriv(body, at_expr, env, x_override)
-        }
+        Expr::Deriv(body, at_expr) => eval_deriv(body, at_expr, env, bindings, budget),
         Expr::Integ(body, lower_expr, upper_expr) => {
-            let x_override = bindings.iter().find(|(v, _)| *v == VarKind::X).map(|(_, c)| *c);
-            eval_integ(body, lower_expr, upper_expr, env, x_override)
+            eval_integ(body, lower_expr, upper_expr, env, bindings, budget)
+        }
+        Expr::Sum(body, lower_expr, upper_expr) => {
+            eval_sum_or_prod(body, lower_expr, upper_expr, env, bindings, budget, true)
+        }
+        Expr::Prod(body, lower_expr, upper_expr) => {
+            eval_sum_or_prod(body, lower_expr, upper_expr, env, bindings, budget, false)
         }
     }
+}
+
+/// Builds a stack-allocated bindings slice overriding only `VarKind::X` while preserving
+/// all other bound variables (e.g. `y, z, w` inside systems of equations).
+#[inline]
+fn make_x_bindings(
+    parent: &[(VarKind, Complex)],
+    x_val: Complex,
+    buf: &mut [(VarKind, Complex); 8],
+) -> usize {
+    let mut len = 0usize;
+    let mut replaced = false;
+    for &(k, v) in parent {
+        if len >= buf.len() {
+            break;
+        }
+        if k == VarKind::X {
+            buf[len] = (VarKind::X, x_val);
+            replaced = true;
+        } else {
+            buf[len] = (k, v);
+        }
+        len += 1;
+    }
+    if !replaced && len < buf.len() {
+        buf[len] = (VarKind::X, x_val);
+        len += 1;
+    }
+    len
+}
+
+#[inline]
+fn consume_budget(env: &EvalEnv<'_>, budget: &mut usize) -> Result<(), MathError> {
+    if env.is_cancelled() || *budget == 0 {
+        return Err(MathError::Timeout);
+    }
+    *budget -= 1;
+    Ok(())
 }
 
 /// 4-point Richardson central difference with 2-point fallback near domain edges.
@@ -622,20 +766,29 @@ fn eval_deriv(
     body: &Expr,
     at_expr: &Expr,
     env: &EvalEnv<'_>,
-    x_override: Option<Complex>,
+    bindings: &[(VarKind, Complex)],
+    budget: &mut usize,
 ) -> Result<Complex, MathError> {
-    let at_val = eval_expr(at_expr, env, x_override)?.clean_tiny();
+    consume_budget(env, budget)?;
+    let at_val = eval_expr_inner(at_expr, env, bindings, budget)?.clean_tiny();
     if at_val.im != 0.0 || !at_val.re.is_finite() {
         return Err(MathError::Calc);
     }
     let a = at_val.re;
     let h = 1e-4 * a.abs().max(1.0);
+    let mut local = [(VarKind::X, Complex::ZERO); 8];
+
+    let mut eval_at = |x: f64| -> Result<Complex, MathError> {
+        consume_budget(env, budget)?;
+        let len = make_x_bindings(bindings, Complex::real(x), &mut local);
+        eval_expr_inner(body, env, &local[..len], budget)
+    };
 
     let r4 = (|| -> Result<(Complex, f64), MathError> {
-        let fp2 = eval_expr(body, env, Some(Complex::real(a + 2.0 * h)))?;
-        let fp1 = eval_expr(body, env, Some(Complex::real(a + h)))?;
-        let fm1 = eval_expr(body, env, Some(Complex::real(a - h)))?;
-        let fm2 = eval_expr(body, env, Some(Complex::real(a - 2.0 * h)))?;
+        let fp2 = eval_at(a + 2.0 * h)?;
+        let fp1 = eval_at(a + h)?;
+        let fm1 = eval_at(a - h)?;
+        let fm2 = eval_at(a - 2.0 * h)?;
         let max_y = fp2.abs().max(fp1.abs()).max(fm1.abs()).max(fm2.abs());
         let re = (-fp2.re + 8.0 * fp1.re - 8.0 * fm1.re + fm2.re) / (12.0 * h);
         let im = (-fp2.im + 8.0 * fp1.im - 8.0 * fm1.im + fm2.im) / (12.0 * h);
@@ -644,10 +797,11 @@ fn eval_deriv(
 
     let (mut res, max_y) = match r4 {
         Ok(v) if v.0.is_finite() => v,
+        Err(MathError::Timeout) => return Err(MathError::Timeout),
         _ => {
             let h2 = 1e-6 * a.abs().max(1.0);
-            let fp = eval_expr(body, env, Some(Complex::real(a + h2)))?;
-            let fm = eval_expr(body, env, Some(Complex::real(a - h2)))?;
+            let fp = eval_at(a + h2)?;
+            let fm = eval_at(a - h2)?;
             let max_y = fp.abs().max(fm.abs());
             let re = (fp.re - fm.re) / (2.0 * h2);
             let im = (fp.im - fm.im) / (2.0 * h2);
@@ -670,16 +824,129 @@ fn eval_deriv(
     Ok(res.clean_tiny())
 }
 
-/// Composite Simpson's rule with 2000 subintervals evaluated directly on the compiled AST.
+// ---------------------------------------------------------------------------
+// Adaptive Gauss-Kronrod G7-K15 Numerical Integration (QUADPACK QK15 nodes)
+// ---------------------------------------------------------------------------
+
+const XGK: [f64; 8] = [
+    0.991_455_371_120_812_6,
+    0.949_107_912_342_758_5,
+    0.864_864_423_359_769_1,
+    0.741_531_185_599_394_4,
+    0.586_087_235_467_691_1,
+    0.405_845_151_377_397_2,
+    0.207_784_955_007_898_5,
+    0.0,
+];
+
+const WGK: [f64; 8] = [
+    0.022_935_322_010_529_224,
+    0.063_092_092_629_978_56,
+    0.104_790_010_322_250_18,
+    0.140_653_259_715_525_92,
+    0.169_004_726_639_267_9,
+    0.190_350_578_064_785_4,
+    0.204_432_940_075_298_9,
+    0.209_482_141_084_727_82,
+];
+
+const WG: [f64; 4] = [
+    0.129_484_966_168_869_7,
+    0.279_705_391_489_276_7,
+    0.381_830_050_505_119,
+    0.417_959_183_673_469_4,
+];
+
+#[derive(Clone, Copy)]
+struct GkPanel {
+    a: f64,
+    b: f64,
+    val: Complex,
+    abs_val: f64,
+    err: f64,
+}
+
+fn eval_gk15_panel(
+    body: &Expr,
+    a: f64,
+    b: f64,
+    env: &EvalEnv<'_>,
+    bindings: &[(VarKind, Complex)],
+    budget: &mut usize,
+) -> Result<GkPanel, MathError> {
+    if env.is_cancelled() || *budget < 15 {
+        return Err(MathError::Timeout);
+    }
+    *budget -= 15;
+
+    let center = 0.5 * (a + b);
+    let half = 0.5 * (b - a);
+    let abs_half = half.abs();
+    let mut local = [(VarKind::X, Complex::ZERO); 8];
+
+    let mut eval_at = |x: f64| -> Result<Complex, MathError> {
+        let len = make_x_bindings(bindings, Complex::real(x), &mut local);
+        let v = eval_expr_inner(body, env, &local[..len], budget)?;
+        if !v.is_finite() {
+            return Err(MathError::Calc);
+        }
+        Ok(v)
+    };
+
+    let fc = eval_at(center)?;
+    let mut res_g_re = WG[3] * fc.re;
+    let mut res_g_im = WG[3] * fc.im;
+    let mut res_k_re = WGK[7] * fc.re;
+    let mut res_k_im = WGK[7] * fc.im;
+    let mut res_abs = WGK[7] * fc.abs();
+
+    for j in 0..7 {
+        let dx = half * XGK[j];
+        let f1 = eval_at(center - dx)?;
+        let f2 = eval_at(center + dx)?;
+        let fsum_re = f1.re + f2.re;
+        let fsum_im = f1.im + f2.im;
+        res_k_re += WGK[j] * fsum_re;
+        res_k_im += WGK[j] * fsum_im;
+        res_abs += WGK[j] * (f1.abs() + f2.abs());
+        if j & 1 == 1 {
+            let wg = WG[j / 2];
+            res_g_re += wg * fsum_re;
+            res_g_im += wg * fsum_im;
+        }
+    }
+
+    let val = Complex::new(res_k_re * half, res_k_im * half);
+    let g_val = Complex::new(res_g_re * half, res_g_im * half);
+    if !val.is_finite() || !g_val.is_finite() {
+        return Err(MathError::Calc);
+    }
+    let err = (val.re - g_val.re).hypot(val.im - g_val.im);
+    let abs_val = res_abs * abs_half;
+
+    Ok(GkPanel {
+        a,
+        b,
+        val,
+        abs_val,
+        err,
+    })
+}
+
+/// Adaptive Gauss-Kronrod G7-K15 quadrature using best-first subdivision.
+/// Open interior abscissae handle integrable endpoint singularities (e.g. `1/√x`, `ln(x)`)
+/// cleanly while step budgets and `env.is_cancelled()` guarantee termination.
 fn eval_integ(
     body: &Expr,
     lower_expr: &Expr,
     upper_expr: &Expr,
     env: &EvalEnv<'_>,
-    x_override: Option<Complex>,
+    bindings: &[(VarKind, Complex)],
+    budget: &mut usize,
 ) -> Result<Complex, MathError> {
-    let lo_val = eval_expr(lower_expr, env, x_override)?.clean_tiny();
-    let hi_val = eval_expr(upper_expr, env, x_override)?.clean_tiny();
+    consume_budget(env, budget)?;
+    let lo_val = eval_expr_inner(lower_expr, env, bindings, budget)?.clean_tiny();
+    let hi_val = eval_expr_inner(upper_expr, env, bindings, budget)?.clean_tiny();
     if lo_val.im != 0.0 || hi_val.im != 0.0 || !lo_val.re.is_finite() || !hi_val.re.is_finite() {
         return Err(MathError::Calc);
     }
@@ -687,44 +954,100 @@ fn eval_integ(
     let b = hi_val.re;
     if a == b {
         // Verify integrand is well-defined at the endpoint
-        let _ = eval_expr(body, env, Some(Complex::real(a)))?;
+        let mut local = [(VarKind::X, Complex::ZERO); 8];
+        let len = make_x_bindings(bindings, Complex::real(a), &mut local);
+        let _ = eval_expr_inner(body, env, &local[..len], budget)?;
         return Ok(Complex::ZERO);
     }
 
-    const N: usize = 2000;
-    let h = (b - a) / (N as f64);
-
-    let y0 = eval_expr(body, env, Some(Complex::real(a)))?;
-    let yn = eval_expr(body, env, Some(Complex::real(b)))?;
-    let mut sum_re = y0.re + yn.re;
-    let mut sum_im = y0.im + yn.im;
-    let mut max_abs_y = y0.abs().max(yn.abs());
-
-    for i in 1..N {
-        let x = a + (i as f64) * h;
-        let y = eval_expr(body, env, Some(Complex::real(x)))?;
-        let w = if i & 1 == 1 { 4.0 } else { 2.0 };
-        sum_re += w * y.re;
-        sum_im += w * y.im;
-        let ay = y.abs();
-        if ay > max_abs_y {
-            max_abs_y = ay;
+    let mut panels: Vec<GkPanel> = Vec::with_capacity(64);
+    match eval_gk15_panel(body, a, b, env, bindings, budget) {
+        Ok(p) => panels.push(p),
+        Err(MathError::Timeout) => return Err(MathError::Timeout),
+        Err(MathError::Calc) => {
+            // Retry once split at midpoint so a symmetric midpoint singularity (e.g. 1/√|x| on [-1,1])
+            // becomes an endpoint avoided by open Gauss-Kronrod nodes.
+            let mid = 0.5 * (a + b);
+            if mid == a || mid == b {
+                return Err(MathError::Calc);
+            }
+            panels.push(eval_gk15_panel(body, a, mid, env, bindings, budget)?);
+            panels.push(eval_gk15_panel(body, mid, b, env, bindings, budget)?);
         }
+        Err(other) => return Err(other),
     }
 
-    let factor = h / 3.0;
-    let mut res = Complex::new(sum_re * factor, sum_im * factor);
+    let mut total_re: f64 = panels.iter().map(|p| p.val.re).sum();
+    let mut total_im: f64 = panels.iter().map(|p| p.val.im).sum();
+    let mut total_abs: f64 = panels.iter().map(|p| p.abs_val).sum();
+    let mut total_err: f64 = panels.iter().map(|p| p.err).sum();
+
+    const EPS_ABS: f64 = 1e-11;
+    const EPS_REL: f64 = 1e-11;
+
+    let mut converged = false;
+
+    for _ in 0..MAX_INTEG_SUBDIVISIONS {
+        if env.is_cancelled() {
+            return Err(MathError::Timeout);
+        }
+        let mag = total_re.hypot(total_im).max(total_abs);
+        let tol = EPS_ABS.max(EPS_REL * mag);
+        if total_err <= tol {
+            converged = true;
+            break;
+        }
+
+        // Select the splittable panel with the largest error estimate
+        let mut best_idx: Option<usize> = None;
+        let mut best_err = -1.0f64;
+        for (idx, p) in panels.iter().enumerate() {
+            let mid = 0.5 * (p.a + p.b);
+            let width = (p.b - p.a).abs();
+            let scale = p.a.abs().max(p.b.abs());
+            let can_split = mid != p.a && mid != p.b && (scale == 0.0 || width > 8.0 * f64::EPSILON * scale);
+            if can_split && p.err > best_err {
+                best_err = p.err;
+                best_idx = Some(idx);
+            }
+        }
+
+        let Some(idx) = best_idx else {
+            break;
+        };
+
+        let panel = panels.swap_remove(idx);
+        let mid = 0.5 * (panel.a + panel.b);
+        let left = eval_gk15_panel(body, panel.a, mid, env, bindings, budget)?;
+        let right = eval_gk15_panel(body, mid, panel.b, env, bindings, budget)?;
+
+        total_re = total_re - panel.val.re + left.val.re + right.val.re;
+        total_im = total_im - panel.val.im + left.val.im + right.val.im;
+        total_abs = total_abs - panel.abs_val + left.abs_val + right.abs_val;
+        total_err = (total_err - panel.err + left.err + right.err).max(0.0);
+
+        panels.push(left);
+        panels.push(right);
+    }
+
+    let mut res = Complex::new(total_re, total_im);
     if !res.is_finite() {
         return Err(MathError::Calc);
     }
 
+    // Reject divergent / non-convergent integrals (e.g. ∫_0^1 1/x dx whose endpoint panel
+    // retains constant O(1) error even after 400 subdivisions).
+    let mag = res.abs().max(total_abs).max(1.0);
+    if !converged && total_err > 1e-4 * mag {
+        return Err(MathError::Calc);
+    }
+
     // Snap pure cancellation noise (e.g. ∫_0^{2π} sin(x) dx = 0) without harming tiny-scale integrals
-    let scale = max_abs_y * (b - a).abs();
-    if scale > 0.0 {
-        if res.re.abs() < 1e-12 * scale {
+    if total_abs > 0.0 {
+        if res.re.abs() < 1e-12 * total_abs {
             res.re = 0.0;
         }
-        if res.im.abs() < 1e-12 * scale {
+        if res.im.abs() < 1e-12 * total_abs {
             res.im = 0.0;
         }
     }
@@ -732,354 +1055,49 @@ fn eval_integ(
     Ok(res.clean_tiny())
 }
 
-// ---------------------------------------------------------------------------
-// Text expression parser (used for linear-system matrix coefficient cells)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-enum TextTok {
-    Num(f64),
-    Plus,
-    Minus,
-    Mul,
-    Div,
-    Pow,
-    LParen,
-    RParen,
-    Bang,
-    SqrtPrefix,
-    Pi,
-    EulerE,
-    Func(FuncKind),
-    SqrtFunc,
-}
-
-impl TextTok {
-    fn can_start_implicit_rhs(&self) -> bool {
-        matches!(
-            self,
-            TextTok::Num(_)
-                | TextTok::LParen
-                | TextTok::SqrtPrefix
-                | TextTok::Pi
-                | TextTok::EulerE
-                | TextTok::Func(_)
-                | TextTok::SqrtFunc
-        )
+/// Evaluates finite summation `Σ_{x=lo}^{hi} body` (`is_sum == true`) or
+/// finite product `Π_{x=lo}^{hi} body` (`is_sum == false`).
+fn eval_sum_or_prod(
+    body: &Expr,
+    lower_expr: &Expr,
+    upper_expr: &Expr,
+    env: &EvalEnv<'_>,
+    bindings: &[(VarKind, Complex)],
+    budget: &mut usize,
+    is_sum: bool,
+) -> Result<Complex, MathError> {
+    consume_budget(env, budget)?;
+    let lo_val = eval_expr_inner(lower_expr, env, bindings, budget)?.clean_tiny();
+    let hi_val = eval_expr_inner(upper_expr, env, bindings, budget)?.clean_tiny();
+    if lo_val.im != 0.0 || hi_val.im != 0.0 || !lo_val.re.is_finite() || !hi_val.re.is_finite() {
+        return Err(MathError::Calc);
     }
-}
-
-/// Parses a plain text math expression (e.g. `"-3/4"`, `"2,5"`, `"π/2"`, `"√2"`, `"(1+√5)/2"`)
-/// into a compiled `Expr`. Empty/whitespace input yields `0`.
-pub fn parse_text_expr(input: &str) -> Result<Expr, MathError> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Ok(Expr::Num(Complex::ZERO));
+    if lo_val.re.abs() > 1e15 || hi_val.re.abs() > 1e15 {
+        return Err(MathError::Calc);
+    }
+    let lo = lo_val.re.round() as i64;
+    let hi = hi_val.re.round() as i64;
+    if lo > hi {
+        return Ok(if is_sum { Complex::ZERO } else { Complex::ONE });
+    }
+    let count = hi - lo + 1;
+    if count > MAX_SUM_PROD_ITERS {
+        return Err(MathError::Timeout);
     }
 
-    let chars: Vec<char> = trimmed.chars().collect();
-    let mut toks = Vec::new();
-    let mut i = 0;
+    let mut acc = if is_sum { Complex::ZERO } else { Complex::ONE };
+    let mut local = [(VarKind::X, Complex::ZERO); 8];
 
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        if ch.is_ascii_digit() || ch == '.' || ch == ',' {
-            let mut s = String::new();
-            let mut has_dot = false;
-            let mut has_digit = false;
-            while i < chars.len() {
-                let c = chars[i];
-                if c.is_ascii_digit() {
-                    s.push(c);
-                    has_digit = true;
-                    i += 1;
-                } else if c == '.' || c == ',' {
-                    if has_dot {
-                        return Err(MathError::Syntax);
-                    }
-                    has_dot = true;
-                    s.push('.');
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            if !has_digit {
-                return Err(MathError::Syntax);
-            }
-            // Optional scientific exponent (only when followed by digit or sign+digit, so "2e" stays 2 * e)
-            if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
-                let mut j = i + 1;
-                if j < chars.len() && (chars[j] == '+' || chars[j] == '-' || chars[j] == '−') {
-                    j += 1;
-                }
-                if j < chars.len() && chars[j].is_ascii_digit() {
-                    s.push('e');
-                    i += 1;
-                    if i < chars.len() && (chars[i] == '+' || chars[i] == '-' || chars[i] == '−') {
-                        s.push(if chars[i] == '+' { '+' } else { '-' });
-                        i += 1;
-                    }
-                    while i < chars.len() && chars[i].is_ascii_digit() {
-                        s.push(chars[i]);
-                        i += 1;
-                    }
-                }
-            }
-            let val: f64 = s.parse().map_err(|_| MathError::Syntax)?;
-            if !val.is_finite() {
-                return Err(MathError::Calc);
-            }
-            toks.push(TextTok::Num(val));
-            continue;
-        }
-
-        match ch {
-            '+' => {
-                toks.push(TextTok::Plus);
-                i += 1;
-            }
-            '-' | '−' => {
-                toks.push(TextTok::Minus);
-                i += 1;
-            }
-            '*' | '×' | '·' => {
-                toks.push(TextTok::Mul);
-                i += 1;
-            }
-            '/' | '÷' => {
-                toks.push(TextTok::Div);
-                i += 1;
-            }
-            '^' => {
-                toks.push(TextTok::Pow);
-                i += 1;
-            }
-            '(' => {
-                toks.push(TextTok::LParen);
-                i += 1;
-            }
-            ')' => {
-                toks.push(TextTok::RParen);
-                i += 1;
-            }
-            '!' => {
-                toks.push(TextTok::Bang);
-                i += 1;
-            }
-            '√' => {
-                toks.push(TextTok::SqrtPrefix);
-                i += 1;
-            }
-            'π' | 'Π' => {
-                toks.push(TextTok::Pi);
-                i += 1;
-            }
-            c if c.is_ascii_alphabetic() => {
-                let start = i;
-                while i < chars.len() && chars[i].is_ascii_alphabetic() {
-                    i += 1;
-                }
-                let word: String = chars[start..i].iter().collect();
-                let lower = word.to_ascii_lowercase();
-                match lower.as_str() {
-                    "pi" => toks.push(TextTok::Pi),
-                    "e" => toks.push(TextTok::EulerE),
-                    "sqrt" => toks.push(TextTok::SqrtFunc),
-                    "sin" => toks.push(TextTok::Func(FuncKind::Sin)),
-                    "cos" => toks.push(TextTok::Func(FuncKind::Cos)),
-                    "tan" => toks.push(TextTok::Func(FuncKind::Tan)),
-                    "asin" => toks.push(TextTok::Func(FuncKind::Asin)),
-                    "acos" => toks.push(TextTok::Func(FuncKind::Acos)),
-                    "atan" => toks.push(TextTok::Func(FuncKind::Atan)),
-                    "sinh" => toks.push(TextTok::Func(FuncKind::Sinh)),
-                    "cosh" => toks.push(TextTok::Func(FuncKind::Cosh)),
-                    "tanh" => toks.push(TextTok::Func(FuncKind::Tanh)),
-                    "asinh" => toks.push(TextTok::Func(FuncKind::Asinh)),
-                    "acosh" => toks.push(TextTok::Func(FuncKind::Acosh)),
-                    "atanh" => toks.push(TextTok::Func(FuncKind::Atanh)),
-                    "ln" => toks.push(TextTok::Func(FuncKind::Ln)),
-                    "log" => toks.push(TextTok::Func(FuncKind::Log)),
-                    _ => return Err(MathError::Syntax),
-                }
-            }
-            _ => return Err(MathError::Syntax),
-        }
-    }
-
-    if toks.is_empty() {
-        return Ok(Expr::Num(Complex::ZERO));
-    }
-
-    let mut parser = TextParser { toks, pos: 0 };
-    let expr = parser.parse_add()?;
-    if parser.pos != parser.toks.len() {
-        return Err(MathError::Syntax);
-    }
-    Ok(expr)
-}
-
-struct TextParser {
-    toks: Vec<TextTok>,
-    pos: usize,
-}
-
-impl TextParser {
-    fn peek(&self) -> Option<&TextTok> {
-        self.toks.get(self.pos)
-    }
-
-    fn parse_add(&mut self) -> Result<Expr, MathError> {
-        let mut lhs = self.parse_mul()?;
-        while let Some(tok) = self.peek() {
-            match tok {
-                TextTok::Plus => {
-                    self.pos += 1;
-                    let rhs = self.parse_mul()?;
-                    lhs = Expr::Add(Box::new(lhs), Box::new(rhs));
-                }
-                TextTok::Minus => {
-                    self.pos += 1;
-                    let rhs = self.parse_mul()?;
-                    lhs = Expr::Sub(Box::new(lhs), Box::new(rhs));
-                }
-                _ => break,
-            }
-        }
-        Ok(lhs)
-    }
-
-    fn parse_mul(&mut self) -> Result<Expr, MathError> {
-        let mut lhs = self.parse_unary()?;
-        loop {
-            match self.peek() {
-                Some(TextTok::Mul) => {
-                    self.pos += 1;
-                    let rhs = self.parse_unary()?;
-                    lhs = Expr::Mul(Box::new(lhs), Box::new(rhs));
-                }
-                Some(TextTok::Div) => {
-                    self.pos += 1;
-                    let rhs = self.parse_unary()?;
-                    lhs = Expr::Div(Box::new(lhs), Box::new(rhs));
-                }
-                Some(t) if t.can_start_implicit_rhs() => {
-                    let rhs = self.parse_pow()?;
-                    lhs = Expr::Mul(Box::new(lhs), Box::new(rhs));
-                }
-                _ => break,
-            }
-        }
-        Ok(lhs)
-    }
-
-    fn parse_unary(&mut self) -> Result<Expr, MathError> {
-        match self.peek() {
-            Some(TextTok::Plus) => {
-                self.pos += 1;
-                self.parse_unary()
-            }
-            Some(TextTok::Minus) => {
-                self.pos += 1;
-                Ok(Expr::Neg(Box::new(self.parse_unary()?)))
-            }
-            _ => self.parse_pow(),
-        }
-    }
-
-    fn parse_pow(&mut self) -> Result<Expr, MathError> {
-        let base = self.parse_postfix()?;
-        if matches!(self.peek(), Some(TextTok::Pow)) {
-            self.pos += 1;
-            let exp = self.parse_unary()?;
-            Ok(Expr::Pow(Box::new(base), Box::new(exp)))
+    for k in lo..=hi {
+        consume_budget(env, budget)?;
+        let len = make_x_bindings(bindings, Complex::real(k as f64), &mut local);
+        let term = eval_expr_inner(body, env, &local[..len], budget)?;
+        acc = if is_sum {
+            acc.add(term)?
         } else {
-            Ok(base)
-        }
+            acc.mul(term)?
+        };
     }
 
-    fn parse_postfix(&mut self) -> Result<Expr, MathError> {
-        let mut expr = self.parse_primary()?;
-        while matches!(self.peek(), Some(TextTok::Bang)) {
-            self.pos += 1;
-            expr = Expr::Factorial(Box::new(expr));
-        }
-        Ok(expr)
-    }
-
-    fn parse_primary(&mut self) -> Result<Expr, MathError> {
-        let tok = self.toks.get(self.pos).cloned().ok_or(MathError::Syntax)?;
-        match tok {
-            TextTok::Num(n) => {
-                self.pos += 1;
-                Ok(Expr::Num(Complex::real(n)))
-            }
-            TextTok::Pi => {
-                self.pos += 1;
-                Ok(Expr::Num(Complex::real(std::f64::consts::PI)))
-            }
-            TextTok::EulerE => {
-                self.pos += 1;
-                Ok(Expr::Num(Complex::real(std::f64::consts::E)))
-            }
-            TextTok::LParen => {
-                self.pos += 1;
-                let inner = self.parse_add()?;
-                if matches!(self.peek(), Some(TextTok::RParen)) {
-                    self.pos += 1;
-                } else {
-                    return Err(MathError::Syntax);
-                }
-                Ok(inner)
-            }
-            TextTok::SqrtPrefix => {
-                self.pos += 1;
-                let inner = self.parse_primary()?;
-                Ok(Expr::NthRoot(
-                    Box::new(Expr::Num(Complex::real(2.0))),
-                    Box::new(inner),
-                ))
-            }
-            TextTok::SqrtFunc => {
-                self.pos += 1;
-                let arg = if matches!(self.peek(), Some(TextTok::LParen)) {
-                    self.pos += 1;
-                    let a = self.parse_add()?;
-                    if matches!(self.peek(), Some(TextTok::RParen)) {
-                        self.pos += 1;
-                    } else {
-                        return Err(MathError::Syntax);
-                    }
-                    a
-                } else {
-                    self.parse_primary()?
-                };
-                Ok(Expr::NthRoot(
-                    Box::new(Expr::Num(Complex::real(2.0))),
-                    Box::new(arg),
-                ))
-            }
-            TextTok::Func(f) => {
-                self.pos += 1;
-                if matches!(self.peek(), Some(TextTok::LParen)) {
-                    self.pos += 1;
-                    let arg = self.parse_add()?;
-                    if matches!(self.peek(), Some(TextTok::RParen)) {
-                        self.pos += 1;
-                    } else {
-                        return Err(MathError::Syntax);
-                    }
-                    Ok(Expr::Func(f, Box::new(arg)))
-                } else {
-                    let arg = self.parse_unary()?;
-                    Ok(Expr::Func(f, Box::new(arg)))
-                }
-            }
-            _ => Err(MathError::Syntax),
-        }
-    }
+    Ok(acc.clean_tiny())
 }

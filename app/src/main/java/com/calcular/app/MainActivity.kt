@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -25,6 +26,7 @@ import android.view.WindowInsetsController
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import java.text.DecimalFormatSymbols
 import java.util.Locale
@@ -39,26 +41,34 @@ class MainActivity : Activity() {
         private const val KEY_CALC_MODE = "calc_mode"
         private const val KEY_ROUNDING_MODE = "rounding_mode"
         private const val KEY_HISTORY = "serialized_history"
+        private const val KEY_SESSION_STATE = "session_state_v32"
+        private const val KEY_THEME = "app_theme"
+        private const val KEY_HAPTICS = "haptics_enabled"
         private const val KEY_TUTORIAL_SEEN = "tutorial_v31_seen"
+        private const val STATE_SESSION_BUNDLE = "bundle_session_state"
     }
 
     private val engine = RustEngine()
     private lateinit var prefs: SharedPreferences
 
+    private var activeTheme: AppTheme = AppTheme.DARK_PURPLE
+
     private lateinit var rootFrame: FrameLayout
     private lateinit var mainContent: LinearLayout
     private lateinit var displayCard: DisplayCardView
+    private lateinit var displayBodyHost: FrameLayout
     private lateinit var topBarView: View
 
     // Top bar pills & actions
     private lateinit var anglePill: TextView
     private lateinit var modePill: TextView
-    private lateinit var shiftChip: TextView
+    private lateinit var polarChip: TextView
     private lateinit var memChip: TextView
     private lateinit var fixChip: TextView
     private lateinit var pasteBtn: VectorIconButton
     private lateinit var historyBtn: VectorIconButton
     private lateinit var settingsBtn: VectorIconButton
+    private var lastModePillCmplx: Boolean? = null
 
     // Display & Keypad
     private lateinit var calcStack: LinearLayout
@@ -71,10 +81,18 @@ class MainActivity : Activity() {
     private lateinit var keypadView: KeypadView
     private var showingSolutionsLayout: Boolean = false
     private var showingSystemLayout: Boolean = false
+    private var isLandscapeLayout: Boolean = false
+
+    // Subtle non-blocking loading / cancel pill for heavy async ops (>150ms)
+    private lateinit var loadingPill: LinearLayout
+    private lateinit var loadingLabel: TextView
+    private lateinit var loadingCancelBtn: TextView
+    private var activeAsyncGen: Long = -1L
 
     // Overlays & Sheets
-    private lateinit var hypDismissLayer: View
-    private lateinit var hypPopupBar: HypPopupBar
+    private lateinit var funcDismissLayer: View
+    private lateinit var funcPopupBar: FuncPopupBar
+    private lateinit var graphTableSheet: GraphTableSheetView
     private lateinit var pasteDismissLayer: View
     private lateinit var pasteBubble: TextView
     private lateinit var copyFormatOverlay: CopyFormatOverlayView
@@ -88,8 +106,24 @@ class MainActivity : Activity() {
     private var currentState: EngineState = EngineState()
     private var lastPersistedHistory: String = ""
     private var lastPersistedIndicators: Indicators? = null
-    private var tutorialInsertedDemoKey = false
+    private var lastConstantsSeparator: String = ""
+    private var tutorialAnyKeyPressed = false
     private var docEmptyBeforeTutorial = true
+    private var tutorialSnapshotSession: String = ""
+
+    private val startTutorialRunnable = Runnable {
+        if (!isFinishing && !isDestroyed) {
+            startTutorial()
+        }
+    }
+
+    private val loadingSpinnerRunnable = Runnable {
+        if (!isFinishing && !isDestroyed && activeAsyncGen != -1L) {
+            loadingPill.visibility = View.VISIBLE
+            loadingPill.alpha = 0f
+            loadingPill.animate().alpha(1f).setDuration(120L).start()
+        }
+    }
 
     private val hideToastRunnable = Runnable {
         toastView.animate()
@@ -109,14 +143,63 @@ class MainActivity : Activity() {
         AppFonts.init(assets)
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+        // Apply saved theme & haptics BEFORE inflating any views
+        activeTheme = AppTheme.fromKey(prefs.getString(KEY_THEME, null))
+        Theme.hapticsEnabled = prefs.getBoolean(KEY_HAPTICS, true)
+        Theme.apply(this, activeTheme)
+
+        isLandscapeLayout = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
         buildUi()
         setContentView(rootFrame)
         setupSystemBars()
+        updateSystemBarAppearance()
 
-        initEngineAndRestoreState()
+        initEngineAndRestoreState(savedInstanceState)
 
         if (!prefs.getBoolean(KEY_TUTORIAL_SEEN, false)) {
-            rootFrame.post { startTutorial() }
+            rootFrame.post(startTutorialRunnable)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        funcPopupBar.close()
+        dismissPasteBubble()
+
+        val landscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        applyOrientationLayout(landscape = landscape, inSystems = showingSystemLayout)
+
+        if (activeTheme == AppTheme.DYNAMIC) {
+            applyCurrentTheme()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        persistSessionStateIfIdle()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        persistSessionStateIfIdle()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (!engine.isBusy) {
+            val snapshot = engine.exportSessionState()
+            if (snapshot.isNotEmpty()) {
+                outState.putString(STATE_SESSION_BUNDLE, snapshot)
+            }
+        }
+    }
+
+    private fun persistSessionStateIfIdle() {
+        if (engine.isBusy) return
+        val session = engine.exportSessionState()
+        if (session.isNotEmpty()) {
+            prefs.edit().putString(KEY_SESSION_STATE, session).apply()
         }
     }
 
@@ -126,7 +209,7 @@ class MainActivity : Activity() {
         }
 
         mainContent = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = if (isLandscapeLayout) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             setBackgroundColor(Theme.BG)
             clipChildren = false
             clipToPadding = false
@@ -139,7 +222,22 @@ class MainActivity : Activity() {
             )
         )
 
-        // 1. Display Card (top ~35% normal, ~43% systems mode)
+        rootFrame.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            val w = right - left
+            val h = bottom - top
+            val oldW = oldRight - oldLeft
+            val oldH = oldBottom - oldTop
+            if (w > 0 && h > 0 && (w != oldW || h != oldH)) {
+                val nowLandscape = w > h
+                if (nowLandscape != isLandscapeLayout) {
+                    rootFrame.post {
+                        applyOrientationLayout(landscape = nowLandscape, inSystems = showingSystemLayout)
+                    }
+                }
+            }
+        }
+
+        // 1. Display Card
         displayCard = DisplayCardView(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dpInt(4f), dpInt(4f), dpInt(4f), dpInt(4f))
@@ -154,23 +252,25 @@ class MainActivity : Activity() {
             )
         )
 
+        displayBodyHost = FrameLayout(this)
+
         calcStack = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
 
         mathDisplayView = MathDisplayView(this).apply {
             onSetCursor = { slotId, offset ->
-                hypPopupBar.close()
+                funcPopupBar.close()
                 dismissPasteBubble()
-                applyState(engine.setCursor(slotId, offset))
+                dispatchStateAction { engine.setCursor(slotId, offset) }
             }
             onLongPressPaste = { rawX, rawY ->
-                hypPopupBar.close()
+                funcPopupBar.close()
                 showPasteBubbleAt(rawX, rawY)
             }
         }
         resultDivider = View(this).apply {
-            setBackgroundColor(0xFF231D3A.toInt())
+            setBackgroundColor(Theme.DIVIDER)
             visibility = View.INVISIBLE
         }
 
@@ -182,7 +282,7 @@ class MainActivity : Activity() {
                 dismissPasteBubble()
                 copyFormatOverlay.show(plain, latex, typst)
             }
-            onToggleSd = { applyState(engine.toggleSd()) }
+            onToggleSd = { dispatchStateAction { engine.toggleSd() } }
         }
         equationSolutionsView = EquationSolutionsView(this).apply {
             visibility = View.GONE
@@ -192,10 +292,10 @@ class MainActivity : Activity() {
                 copyFormatOverlay.show(plain, latex, typst)
             }
             onUseAsAns = { idx ->
-                applyState(engine.useSolutionAsAns(idx))
+                dispatchStateAction { engine.useSolutionAsAns(idx) }
                 showToast("Guardado en Ans")
             }
-            onToggleSd = { applyState(engine.toggleSd()) }
+            onToggleSd = { dispatchStateAction { engine.toggleSd() } }
         }
 
         resultHost.addView(
@@ -229,38 +329,45 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.84f)
         )
 
-        displayCard.addView(
+        displayBodyHost.addView(
             calcStack,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         )
 
         // Integrated touch-first SystemsModeView (zero EditText / zero soft keyboard)
         systemsModeView = SystemsModeView(this).apply {
             visibility = View.GONE
             onSelectEq = { idx ->
-                hypPopupBar.close()
+                funcPopupBar.close()
                 dismissPasteBubble()
-                applyState(engine.systemSelectEq(idx))
+                dispatchStateAction { engine.systemSelectEq(idx) }
             }
             onSetCursor = { slotId, offset ->
-                hypPopupBar.close()
+                funcPopupBar.close()
                 dismissPasteBubble()
-                applyState(engine.setCursor(slotId, offset))
+                dispatchStateAction { engine.setCursor(slotId, offset) }
             }
             onRemoveEq = { idx ->
-                applyState(engine.systemRemoveEq(idx))
+                dispatchStateAction { engine.systemRemoveEq(idx) }
             }
             onClear = {
-                applyState(engine.systemClear())
+                dispatchStateAction { engine.systemClear() }
             }
             onExit = {
-                applyState(engine.exitSystemMode())
+                dispatchStateAction { engine.exitSystemMode() }
             }
             onToggleSd = {
-                applyState(engine.systemToggleSd())
+                dispatchStateAction { engine.systemToggleSd() }
+            }
+            onUseAsAns = { setIndex, varIndex ->
+                dispatchStateAction { engine.useSystemSolutionAsAns(setIndex, varIndex) }
+                showToast("Guardado en Ans")
             }
             onLongPressPaste = { rawX, rawY ->
-                hypPopupBar.close()
+                funcPopupBar.close()
                 showPasteBubbleAt(rawX, rawY)
             }
             onCopyText = { text -> copyToClipboard(text) }
@@ -269,100 +376,156 @@ class MainActivity : Activity() {
                 copyFormatOverlay.show(plain, latex, typst)
             }
         }
-        displayCard.addView(
+        displayBodyHost.addView(
             systemsModeView,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-        )
-
-        mainContent.addView(
-            displayCard,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.35f).apply {
-                leftMargin = dpInt(10f)
-                rightMargin = dpInt(10f)
-                topMargin = dpInt(6f)
-                bottomMargin = dpInt(4f)
-            }
-        )
-
-        // 2. Touch-First Spacious Keypad (bottom ~65% normal, ~57% systems mode)
-        keypadView = KeypadView(this).apply {
-            onKeyPress = { keyCode ->
-                hypPopupBar.close()
-                dismissPasteBubble()
-                applyState(engine.handleKey(keyCode))
-            }
-            onOpenSystems = {
-                hypPopupBar.close()
-                dismissPasteBubble()
-                applyState(engine.enterSystemMode())
-            }
-            onExitSystems = {
-                hypPopupBar.close()
-                dismissPasteBubble()
-                applyState(engine.exitSystemMode())
-            }
-            onAddSystemEq = {
-                hypPopupBar.close()
-                dismissPasteBubble()
-                applyState(engine.systemAddEq())
-            }
-            onOpenVariables = {
-                hypPopupBar.close()
-                dismissPasteBubble()
-                variablesSheet.updateVariables(currentState.variables)
-                variablesSheet.open()
-            }
-            onOpenConstants = {
-                hypPopupBar.close()
-                dismissPasteBubble()
-                constantsSheet.open()
-            }
-            onToggleHyp = {
-                dismissPasteBubble()
-                toggleHypBar()
-            }
-            onToggleEng = { dir ->
-                hypPopupBar.close()
-                dismissPasteBubble()
-                applyState(engine.toggleEng(dir))
-            }
-            onSecondaryGestureTriggered = {
-                if (tutorialOverlay.isOpen && tutorialOverlay.isOnSwipeStep()) {
-                    tutorialInsertedDemoKey = true
-                    tutorialOverlay.notifyStep1GestureCompleted()
-                }
-            }
-        }
-        mainContent.addView(
-            keypadView,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.65f)
-        )
-
-        // 3. Inline Floating HypPopupBar right above the utility strip
-        hypDismissLayer = View(this).apply {
-            setBackgroundColor(Color.TRANSPARENT)
-            visibility = View.GONE
-            setOnClickListener { hypPopupBar.close() }
-        }
-        rootFrame.addView(
-            hypDismissLayer,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
 
-        hypPopupBar = HypPopupBar(this).apply {
+        // Subtle non-blocking spinner + cancel pill when async eval takes >150ms
+        loadingPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            elevation = dp(6f)
+            setPadding(dpInt(12f), dpInt(6f), dpInt(8f), dpInt(6f))
+            background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(16f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
+            visibility = View.GONE
+            isClickable = true
+        }
+        val spinner = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
+            isIndeterminate = true
+        }
+        loadingLabel = TextView(this).apply {
+            text = "Calculando…"
+            typeface = AppFonts.sansSemiBold
+            setTextColor(Theme.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dpInt(7f), 0, dpInt(10f), 0)
+        }
+        loadingCancelBtn = TextView(this).apply {
+            text = "Cancelar"
+            typeface = AppFonts.sansBold
+            setTextColor(Theme.ACTION_TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(dpInt(9f), dpInt(3.5f), dpInt(9f), dpInt(3.5f))
+            background = Theme.roundedDrawable(Theme.ACTION_KEY, dp(10f), dpInt(1f), Theme.ACTION_KEY_RIM)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                cancelActiveAsyncOp()
+            }
+        }
+        loadingPill.addView(spinner, LinearLayout.LayoutParams(dpInt(16f), dpInt(16f)))
+        loadingPill.addView(loadingLabel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        loadingPill.addView(loadingCancelBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        displayBodyHost.addView(
+            loadingPill,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                bottomMargin = dpInt(8f)
+            }
+        )
+
+        displayCard.addView(
+            displayBodyHost,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+
+        mainContent.addView(displayCard)
+
+        // 2. Touch-First Spacious Keypad
+        keypadView = KeypadView(this).apply {
+            onKeyPress = { keyCode ->
+                funcPopupBar.close()
+                dismissPasteBubble()
+                if (tutorialOverlay.isOpen) {
+                    tutorialAnyKeyPressed = true
+                }
+                if (keyCode == "key_equals") {
+                    dispatchHeavyStateAction(action = { engine.handleKey(keyCode) })
+                } else {
+                    dispatchStateAction { engine.handleKey(keyCode) }
+                }
+            }
+            onOpenSystems = {
+                funcPopupBar.close()
+                dismissPasteBubble()
+                dispatchStateAction { engine.enterSystemMode() }
+            }
+            onAddSystemEq = {
+                funcPopupBar.close()
+                dismissPasteBubble()
+                dispatchStateAction { engine.systemAddEq() }
+            }
+            onOpenVariables = {
+                funcPopupBar.close()
+                dismissPasteBubble()
+                variablesSheet.updateVariables(currentState.variables)
+                variablesSheet.open()
+            }
+            onOpenConstants = {
+                funcPopupBar.close()
+                dismissPasteBubble()
+                constantsSheet.open()
+            }
+            onToggleFunc = {
+                dismissPasteBubble()
+                toggleFuncBar()
+            }
+            onToggleEng = { dir ->
+                funcPopupBar.close()
+                dismissPasteBubble()
+                dispatchStateAction { engine.toggleEng(dir) }
+            }
+            onSecondaryGestureTriggered = {
+                if (tutorialOverlay.isOpen && tutorialOverlay.isOnSwipeStep()) {
+                    tutorialAnyKeyPressed = true
+                    tutorialOverlay.notifyStep1GestureCompleted()
+                }
+            }
+        }
+        mainContent.addView(keypadView)
+
+        applyOrientationLayout(landscape = isLandscapeLayout, inSystems = false, force = true)
+
+        // 3. Inline Floating FuncPopupBar (f(x))
+        funcDismissLayer = View(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            visibility = View.GONE
+            setOnClickListener { funcPopupBar.close() }
+        }
+        rootFrame.addView(
+            funcDismissLayer,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        funcPopupBar = FuncPopupBar(this).apply {
             onSelectKey = { keyCode ->
-                applyState(engine.handleKey(keyCode))
+                dispatchStateAction { engine.handleKey(keyCode) }
+            }
+            onOpenGraph = {
+                openGraphTableSheet()
+            }
+            onTogglePolar = {
+                dispatchStateAction { engine.togglePolar() }
             }
             onVisibilityChanged = { open ->
-                hypDismissLayer.visibility = if (open) View.VISIBLE else View.GONE
-                keypadView.setHypOpen(open)
+                funcDismissLayer.visibility = if (open) View.VISIBLE else View.GONE
+                keypadView.setFuncOpen(open)
             }
         }
         rootFrame.addView(
-            hypPopupBar,
+            funcPopupBar,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -373,23 +536,46 @@ class MainActivity : Activity() {
             }
         )
 
-        // 4. Variables & Memory Sheet (A-F, X, Y, M)
+        // 4. Interactive Graph & Table Sheet
+        graphTableSheet = GraphTableSheetView(this).apply {
+            onRequestEval = { start, end, step, plotPoints ->
+                engine.runAsync(
+                    cancelPrevious = false,
+                    work = { engine.evalTable(start, end, step, plotPoints) },
+                    onResult = { res ->
+                        if (graphTableSheet.isOpen) {
+                            graphTableSheet.updateResult(res)
+                        }
+                    }
+                )
+            }
+            onCopyText = { text -> copyToClipboard(text) }
+        }
+        rootFrame.addView(
+            graphTableSheet,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        // 5. Variables & Memory Sheet (A-F, X, Y, M)
         variablesSheet = VariablesSheetView(this).apply {
             onInsertVar = { name ->
-                applyState(engine.insertVar(name))
+                dispatchStateAction { engine.insertVar(name) }
             }
             onStoreVar = { name ->
-                applyState(engine.storeVar(name))
+                dispatchStateAction { engine.storeVar(name) }
                 val label = if (name == "X") "x" else if (name == "Y") "y" else name
                 showToast("Guardado en $label")
             }
             onClearVar = { name ->
-                applyState(engine.clearVar(name))
+                dispatchStateAction { engine.clearVar(name) }
                 val msg = if (name == "X") "x restablecida como incógnita" else "Variable $name borrada"
                 showToast(msg)
             }
             onMemOp = { op ->
-                applyState(engine.memOp(op))
+                dispatchStateAction { engine.memOp(op) }
                 showToast(if (op == "add") "Sumado a M (M+)" else "Restado de M (M−)")
             }
         }
@@ -401,10 +587,10 @@ class MainActivity : Activity() {
             )
         )
 
-        // 5. Searchable 40 Physical Constants Sheet
+        // 6. Searchable 40 Physical Constants Sheet (CODATA from Rust)
         constantsSheet = ConstantsSheetView(this).apply {
             onSelectConstant = { index ->
-                applyState(engine.insertConst(index))
+                dispatchStateAction { engine.insertConst(index) }
             }
         }
         rootFrame.addView(
@@ -415,10 +601,10 @@ class MainActivity : Activity() {
             )
         )
 
-        // 6. Visual History Bottom Sheet
+        // 7. Visual History Bottom Sheet
         historySheet = HistorySheetView(this).apply {
             onSelectHistory = { idx ->
-                applyState(engine.selectHistory(idx, enterEdit = false))
+                dispatchStateAction { engine.selectHistory(idx, enterEdit = false) }
             }
             onCopyText = { text -> copyToClipboard(text) }
             onLongPressCopy = { plain, latex, typst ->
@@ -426,7 +612,7 @@ class MainActivity : Activity() {
                 copyFormatOverlay.show(plain, latex, typst)
             }
             onClearHistory = {
-                applyState(engine.clearHistory())
+                dispatchStateAction { engine.clearHistory() }
                 showToast("Historial borrado")
             }
         }
@@ -438,25 +624,37 @@ class MainActivity : Activity() {
             )
         )
 
-        // 7. Spanish Settings Bottom Sheet
+        // 8. Spanish Settings Bottom Sheet
         settingsSheet = SettingsSheetView(this).apply {
+            onThemeChanged = { newTheme ->
+                if (activeTheme != newTheme) {
+                    activeTheme = newTheme
+                    prefs.edit().putString(KEY_THEME, newTheme.key).apply()
+                    applyCurrentTheme()
+                }
+            }
+            onHapticsChanged = { enabled ->
+                Theme.hapticsEnabled = enabled
+                prefs.edit().putBoolean(KEY_HAPTICS, enabled).apply()
+            }
             onDecimalSeparatorChanged = { sep ->
-                applyState(engine.setSettings(decimalSeparator = sep))
+                dispatchStateAction { engine.setSettings(decimalSeparator = sep) }
             }
             onPreferDecimalsChanged = { pref ->
-                applyState(engine.setSettings(preferDecimals = pref))
+                dispatchStateAction { engine.setSettings(preferDecimals = pref) }
             }
             onAngleModeChanged = { angle ->
-                applyState(engine.setSettings(angleMode = angle))
+                dispatchStateAction { engine.setSettings(angleMode = angle) }
             }
             onCalcModeChanged = { mode ->
-                applyState(engine.setSettings(calcMode = mode))
+                dispatchStateAction { engine.setSettings(calcMode = mode) }
             }
             onRoundingModeChanged = { rounding ->
-                applyState(engine.setSettings(roundingMode = rounding))
+                dispatchStateAction { engine.setSettings(roundingMode = rounding) }
             }
             onReplayTutorial = {
-                rootFrame.postDelayed({ startTutorial() }, 180L)
+                rootFrame.removeCallbacks(startTutorialRunnable)
+                rootFrame.postDelayed(startTutorialRunnable, 180L)
             }
             onOpenUrl = { url -> openExternalUrl(url) }
         }
@@ -468,7 +666,7 @@ class MainActivity : Activity() {
             )
         )
 
-        // 8. Floating Long-Press "Pegar" Pill Bubble
+        // 9. Floating Long-Press "Pegar" Pill Bubble
         pasteDismissLayer = View(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             visibility = View.GONE
@@ -493,7 +691,7 @@ class MainActivity : Activity() {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 dismissPasteBubble()
                 performPasteFromClipboard()
             }
@@ -507,7 +705,7 @@ class MainActivity : Activity() {
             )
         )
 
-        // 9. Copy Format Picker Overlay (Texto / LaTeX / Typst)
+        // 10. Copy Format Picker Overlay (Texto / LaTeX / Typst)
         copyFormatOverlay = CopyFormatOverlayView(this).apply {
             onCopyFormat = { formatLabel, text ->
                 copyToClipboard(text, labelPrefix = formatLabel)
@@ -521,7 +719,7 @@ class MainActivity : Activity() {
             )
         )
 
-        // 10. Floating Purple Toast
+        // 11. Floating Toast
         toastView = TextView(this).apply {
             typeface = AppFonts.sansSemiBold
             setTextColor(Theme.TEXT_PRIMARY)
@@ -547,15 +745,21 @@ class MainActivity : Activity() {
             }
         )
 
-        // 11. Interactive 5-Step Spotlight Tutorial Overlay (always top-most)
+        // 12. Interactive 5-Step Spotlight Tutorial Overlay (always top-most)
         tutorialOverlay = TutorialOverlayView(this).apply {
             setSteps(buildTutorialSteps())
             onFinished = {
                 prefs.edit().putBoolean(KEY_TUTORIAL_SEEN, true).apply()
-                if (tutorialInsertedDemoKey && docEmptyBeforeTutorial && !currentState.system.active) {
-                    applyState(engine.handleKey("key_ac"))
+                if (tutorialAnyKeyPressed) {
+                    if (docEmptyBeforeTutorial && !currentState.system.active) {
+                        dispatchStateAction { engine.handleKey("key_ac") }
+                    } else if (tutorialSnapshotSession.isNotEmpty()) {
+                        val snap = tutorialSnapshotSession
+                        dispatchStateAction { engine.importSessionState(snap) }
+                    }
                 }
-                tutorialInsertedDemoKey = false
+                tutorialAnyKeyPressed = false
+                tutorialSnapshotSession = ""
             }
         }
         rootFrame.addView(
@@ -567,10 +771,163 @@ class MainActivity : Activity() {
         )
     }
 
+    private fun applyOrientationLayout(landscape: Boolean, inSystems: Boolean, force: Boolean = false) {
+        if (!force && landscape == isLandscapeLayout && inSystems == showingSystemLayout) return
+        isLandscapeLayout = landscape
+        showingSystemLayout = inSystems
+
+        mainContent.orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+
+        val displayLp = if (landscape) {
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, if (inSystems) 0.46f else 0.42f).apply {
+                leftMargin = dpInt(10f)
+                rightMargin = dpInt(4f)
+                topMargin = dpInt(6f)
+                bottomMargin = dpInt(6f)
+            }
+        } else {
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, if (inSystems) 0.43f else 0.35f).apply {
+                leftMargin = dpInt(10f)
+                rightMargin = dpInt(10f)
+                topMargin = dpInt(6f)
+                bottomMargin = dpInt(4f)
+            }
+        }
+        displayCard.layoutParams = displayLp
+
+        val keypadLp = if (landscape) {
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, if (inSystems) 0.54f else 0.58f)
+        } else {
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, if (inSystems) 0.57f else 0.65f)
+        }
+        keypadView.layoutParams = keypadLp
+    }
+
+    private fun applyCurrentTheme() {
+        Theme.apply(this, activeTheme)
+        updateSystemBarAppearance()
+
+        rootFrame.setBackgroundColor(Theme.BG)
+        mainContent.setBackgroundColor(Theme.BG)
+        displayCard.applyTheme()
+        resultDivider.setBackgroundColor(Theme.DIVIDER)
+
+        anglePill.setTextColor(Theme.ACCENT_PURPLE)
+        anglePill.background = Theme.roundedDrawable(Theme.PILL_IDLE_BG, dp(8f), dpInt(1f), Theme.PILL_IDLE_BORDER)
+
+        applyModePillStyle(currentState.indicators.cmplx, force = true)
+
+        polarChip.setTextColor(Theme.CMPLX_CYAN)
+        polarChip.background = Theme.roundedDrawable(Theme.CMPLX_BG, dp(8f), dpInt(1f), Theme.CMPLX_BORDER)
+
+        fixChip.setTextColor(Theme.ACCENT_PURPLE)
+        fixChip.background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(8f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
+
+        memChip.setTextColor(Theme.ACCENT_PURPLE)
+        memChip.background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(8f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
+
+        pasteBtn.applyTheme(Theme.TEXT_SECONDARY)
+        historyBtn.applyTheme(Theme.TEXT_SECONDARY)
+        settingsBtn.applyTheme(Theme.TEXT_SECONDARY)
+
+        loadingPill.background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(16f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
+        loadingLabel.setTextColor(Theme.TEXT_PRIMARY)
+        loadingCancelBtn.setTextColor(Theme.ACTION_TEXT)
+        loadingCancelBtn.background = Theme.roundedDrawable(Theme.ACTION_KEY, dp(10f), dpInt(1f), Theme.ACTION_KEY_RIM)
+
+        pasteBubble.setTextColor(Theme.TEXT_PRIMARY)
+        pasteBubble.background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(18f), dpInt(1.2f), Theme.ACCENT_PURPLE)
+
+        toastView.setTextColor(Theme.TEXT_PRIMARY)
+        toastView.background = Theme.roundedDrawable(Theme.TOAST_BG, dp(20f), dpInt(1f), Theme.TOAST_BORDER)
+
+        mathDisplayView.applyTheme()
+        mathResultView.applyTheme()
+        equationSolutionsView.applyTheme()
+        systemsModeView.applyTheme()
+        keypadView.applyTheme()
+
+        funcPopupBar.applyTheme()
+        graphTableSheet.applyTheme()
+        variablesSheet.applyTheme()
+        constantsSheet.applyTheme()
+        historySheet.applyTheme()
+        settingsSheet.applyTheme()
+        copyFormatOverlay.applyTheme()
+        tutorialOverlay.applyTheme()
+    }
+
+    private fun applyModePillStyle(cmplx: Boolean, force: Boolean = false) {
+        if (!force && lastModePillCmplx == cmplx) return
+        lastModePillCmplx = cmplx
+        if (cmplx) {
+            modePill.text = "CMPLX"
+            modePill.setTextColor(Theme.CMPLX_CYAN)
+            modePill.background = Theme.roundedDrawable(Theme.CMPLX_BG, dp(8f), dpInt(1f), Theme.CMPLX_BORDER)
+        } else {
+            modePill.text = "COMP"
+            modePill.setTextColor(Theme.TEXT_SECONDARY)
+            modePill.background = Theme.roundedDrawable(Theme.PILL_IDLE_BG, dp(8f), dpInt(1f), Theme.PILL_IDLE_BORDER)
+        }
+    }
+
+    private fun dispatchStateAction(action: () -> EngineState) {
+        if (engine.isBusy) {
+            dispatchHeavyStateAction(action)
+        } else {
+            hideLoadingPill()
+            engine.invalidatePendingStateOps()
+            applyState(action())
+        }
+    }
+
+    private fun dispatchHeavyStateAction(
+        action: () -> EngineState,
+        onComplete: ((EngineState) -> Unit)? = null
+    ) {
+        rootFrame.removeCallbacks(loadingSpinnerRunnable)
+        var gen = -1L
+        gen = engine.dispatchAsync(
+            cancelPrevious = true,
+            work = action,
+            onResult = { state ->
+                if (activeAsyncGen == gen) {
+                    hideLoadingPill()
+                }
+                applyState(state)
+                onComplete?.invoke(state)
+            }
+        )
+        activeAsyncGen = gen
+        rootFrame.postDelayed(loadingSpinnerRunnable, 150L)
+    }
+
+    private fun cancelActiveAsyncOp() {
+        hideLoadingPill()
+        engine.invalidatePendingStateOps()
+        showToast("Cálculo cancelado")
+    }
+
+    private fun hideLoadingPill() {
+        activeAsyncGen = -1L
+        rootFrame.removeCallbacks(loadingSpinnerRunnable)
+        loadingPill.animate().cancel()
+        loadingPill.visibility = View.GONE
+    }
+
+    private fun openGraphTableSheet() {
+        dismissPasteBubble()
+        if (currentState.system.active) {
+            showToast("Sal del modo Sistemas para graficar f(x)")
+            return
+        }
+        graphTableSheet.openWithSeparator(currentState.indicators.decimalSeparator)
+    }
+
     private fun buildTutorialSteps(): List<TutorialOverlayView.StepTarget> = listOf(
         TutorialOverlayView.StepTarget(
             title = "Desliza hacia arriba (2ª función)",
-            body = "En las teclas con texto dorado arriba, desliza el dedo hacia arriba para activar su función secundaria. ¡Pruébalo ahora sobre √□!",
+            body = "En las teclas con texto dorado arriba, desliza el dedo hacia arriba o mantén pulsado para activar su 2ª función al instante. ¡Pruébalo ahora sobre √□!",
             cornerRadiusDp = 14f,
             padDp = 6f,
             rectProvider = {
@@ -579,19 +936,20 @@ class MainActivity : Activity() {
         ),
         TutorialOverlayView.StepTarget(
             title = "Cursor táctil en fórmulas 2D",
-            body = "Toca cualquier parte de una fracción, raíz o exponente para colocar el cursor allí, o arrastra la gota morada para moverte con precisión.",
+            body = "Toca cualquier parte de una fracción, raíz, sumatorio o exponente para colocar el cursor allí, o arrastra la gota morada para moverte con precisión.",
             cornerRadiusDp = 16f,
             padDp = 4f,
             rectProvider = { TutorialOverlayView.rectOf(mathDisplayView, tutorialOverlay) }
         ),
         TutorialOverlayView.StepTarget(
-            title = "Ecuaciones y Sistemas sin ordenar",
-            body = "Usa x e = para resolver ecuaciones. Pulsa Sistemas para escribir 2 a 4 ecuaciones sin ordenar (lineales o no lineales) usando el teclado de CalculaR.",
+            title = "Ecuaciones, Sistemas y f(x)",
+            body = "Usa x e = para resolver ecuaciones, Sistemas para 2 a 4 ecuaciones sin ordenar, Σ□/Π□ para sumatorios y f(x) para |x|, combinatoria, tabla y gráfica interactiva.",
             cornerRadiusDp = 14f,
             padDp = 6f,
             rectProvider = {
                 val targets = listOfNotNull(
                     keypadView.getSystemsPillView(),
+                    keypadView.getFuncPillView(),
                     keypadView.getKeyView("key_uservar_X"),
                     keypadView.getKeyView("key_eq_sign")
                 )
@@ -600,14 +958,14 @@ class MainActivity : Activity() {
         ),
         TutorialOverlayView.StepTarget(
             title = "Pegar y copiar en LaTeX y Typst",
-            body = "Pulsa el icono de pegar (o mantén pulsada la pantalla) para pegar números, ecuaciones o sistemas en Texto, LaTeX o Typst. Mantén pulsado un resultado o «Copiar» en el historial para copiar la fórmula completa y el resultado en LaTeX o Typst.",
+            body = "Pulsa el icono de pegar (o mantén pulsada la pantalla) para pegar números, ecuaciones o sistemas en Texto, LaTeX o Typst. Mantén pulsado un resultado o «Copiar» en el historial para elegir formato.",
             cornerRadiusDp = 12f,
             padDp = 6f,
             rectProvider = { TutorialOverlayView.rectOf(pasteBtn, tutorialOverlay) }
         ),
         TutorialOverlayView.StepTarget(
-            title = "Barra rápida y Ajustes",
-            body = "Cambia DEG/RAD y COMP/CMPLX con un toque. En Ajustes encontrarás los modos de redondeo con ejemplos claros y podrás repetir este tutorial cuando quieras.",
+            title = "Barra rápida, Temas y Ajustes",
+            body = "Cambia DEG/RAD y COMP/CMPLX con un toque. En Ajustes puedes elegir tema (Oscuro, AMOLED, Claro o Dinámico), configurar vibración, redondeo y repetir este tutorial.",
             cornerRadiusDp = 14f,
             padDp = 4f,
             rectProvider = { TutorialOverlayView.rectOf(topBarView, tutorialOverlay) }
@@ -615,14 +973,19 @@ class MainActivity : Activity() {
     )
 
     private fun startTutorial() {
-        hypPopupBar.close()
+        funcPopupBar.close()
         dismissPasteBubble()
         copyFormatOverlay.close()
         if (currentState.system.active) {
-            applyState(engine.exitSystemMode())
+            dispatchStateAction { engine.exitSystemMode() }
         }
         docEmptyBeforeTutorial = currentState.inputSlot.nodes.isEmpty()
-        tutorialInsertedDemoKey = false
+        tutorialSnapshotSession = if (!docEmptyBeforeTutorial && !engine.isBusy) {
+            engine.exportSessionState()
+        } else {
+            ""
+        }
+        tutorialAnyKeyPressed = false
         tutorialOverlay.start()
     }
 
@@ -633,11 +996,14 @@ class MainActivity : Activity() {
             showToast("Portapapeles vacío")
             return
         }
-        val state = engine.pasteText(clipText)
-        applyState(state)
-        state.pasteResult?.message?.takeIf { it.isNotEmpty() }?.let { msg ->
-            showToast(msg)
-        }
+        dispatchHeavyStateAction(
+            action = { engine.pasteText(clipText) },
+            onComplete = { state ->
+                state.pasteResult?.message?.takeIf { it.isNotEmpty() }?.let { msg ->
+                    showToast(msg)
+                }
+            }
+        )
     }
 
     private fun showPasteBubbleAt(rawX: Float, rawY: Float) {
@@ -677,22 +1043,46 @@ class MainActivity : Activity() {
         pasteBubble.visibility = View.GONE
     }
 
-    private fun toggleHypBar() {
-        if (hypPopupBar.isOpen) {
-            hypPopupBar.close()
+    private fun toggleFuncBar() {
+        if (funcPopupBar.isOpen) {
+            funcPopupBar.close()
             return
         }
+        funcPopupBar.updateIndicators(currentState.indicators)
         val keypadLoc = IntArray(2)
         val rootLoc = IntArray(2)
         keypadView.getLocationInWindow(keypadLoc)
         rootFrame.getLocationInWindow(rootLoc)
-        val keypadTopInRoot = keypadLoc[1] - rootLoc[1]
-        val bottomMarginPx = (rootFrame.height - keypadTopInRoot + dpInt(4f)).coerceAtLeast(dpInt(16f))
-        (hypPopupBar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+
+        val lp = (funcPopupBar.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        )
+
+        if (isLandscapeLayout) {
+            val pillView = keypadView.getFuncPillView()
+            val pillLoc = IntArray(2)
+            pillView.getLocationInWindow(pillLoc)
+            val topInRoot = (pillLoc[1] - rootLoc[1] + pillView.height + dpInt(6f)).coerceAtLeast(dpInt(16f))
+            val keypadLeftInRoot = (keypadLoc[0] - rootLoc[0]).coerceAtLeast(dpInt(10f))
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.width = (keypadView.width - dpInt(20f)).coerceAtLeast(dpInt(260f))
+            lp.leftMargin = keypadLeftInRoot + dpInt(10f)
+            lp.rightMargin = dpInt(10f)
+            lp.topMargin = topInRoot
+            lp.bottomMargin = 0
+        } else {
+            val keypadTopInRoot = keypadLoc[1] - rootLoc[1]
+            val bottomMarginPx = (rootFrame.height - keypadTopInRoot + dpInt(4f)).coerceAtLeast(dpInt(16f))
+            lp.gravity = Gravity.BOTTOM
+            lp.width = FrameLayout.LayoutParams.MATCH_PARENT
+            lp.leftMargin = dpInt(10f)
+            lp.rightMargin = dpInt(10f)
+            lp.topMargin = 0
             lp.bottomMargin = bottomMarginPx
-            hypPopupBar.layoutParams = lp
         }
-        hypPopupBar.open()
+        funcPopupBar.layoutParams = lp
+        funcPopupBar.open()
     }
 
     private fun buildDisplayTopBar(): View {
@@ -709,35 +1099,38 @@ class MainActivity : Activity() {
 
         // Always-visible tappable DEG/RAD/GRA pill
         anglePill = makeTopBarPill("DEG") {
-            hypPopupBar.close()
-            applyState(engine.cycleAngleMode())
+            funcPopupBar.close()
+            dispatchStateAction { engine.cycleAngleMode() }
         }
         // Always-visible tappable COMP/CMPLX pill
         modePill = makeTopBarPill("COMP") {
-            hypPopupBar.close()
-            applyState(engine.toggleCalcMode())
+            funcPopupBar.close()
+            dispatchStateAction { engine.toggleCalcMode() }
         }
-
+        // Tappable Polar output indicator when CMPLX + polar active
+        polarChip = makeStatusChip("r∠θ", Theme.CMPLX_CYAN, Theme.CMPLX_BG, Theme.CMPLX_BORDER) {
+            funcPopupBar.close()
+            dispatchStateAction { engine.togglePolar() }
+        }
         // Tappable FIX chip -> opens Ajustes directly
         fixChip = makeStatusChip("FIX", Theme.ACCENT_PURPLE, Theme.ACCENT_PURPLE_SOFT, Theme.ACCENT_PURPLE_BORDER) {
-            hypPopupBar.close()
+            funcPopupBar.close()
+            settingsSheet.updatePreferences(activeTheme, Theme.hapticsEnabled)
             settingsSheet.updateIndicators(currentState.indicators)
             settingsSheet.open()
         }
         // Tappable M chip -> opens Variables sheet directly
         memChip = makeStatusChip("M", Theme.ACCENT_PURPLE, Theme.ACCENT_PURPLE_SOFT, Theme.ACCENT_PURPLE_BORDER) {
-            hypPopupBar.close()
+            funcPopupBar.close()
             variablesSheet.updateVariables(currentState.variables)
             variablesSheet.open()
         }
-        // SHIFT indicator chip
-        shiftChip = makeStatusChip("SHIFT", Theme.SHIFT_GOLD, Theme.SHIFT_BG, Theme.SHIFT_BORDER)
 
         pillsRow.addView(anglePill, pillParams())
         pillsRow.addView(modePill, pillParams())
+        pillsRow.addView(polarChip, pillParams())
         pillsRow.addView(fixChip, pillParams())
         pillsRow.addView(memChip, pillParams())
-        pillsRow.addView(shiftChip, pillParams())
 
         val pillsScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -748,8 +1141,8 @@ class MainActivity : Activity() {
         pasteBtn = VectorIconButton(this, VectorIconButton.IconKind.PASTE, Theme.TEXT_SECONDARY).apply {
             contentDescription = "Pegar"
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                hypPopupBar.close()
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                funcPopupBar.close()
                 dismissPasteBubble()
                 performPasteFromClipboard()
             }
@@ -757,19 +1150,20 @@ class MainActivity : Activity() {
         historyBtn = VectorIconButton(this, VectorIconButton.IconKind.HISTORY, Theme.TEXT_SECONDARY).apply {
             contentDescription = "Historial"
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                hypPopupBar.close()
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                funcPopupBar.close()
                 dismissPasteBubble()
-                historySheet.updateHistory(currentState.history)
+                historySheet.updateHistory(currentState.history, currentState.indicators.preferDecimals)
                 historySheet.open()
             }
         }
         settingsBtn = VectorIconButton(this, VectorIconButton.IconKind.SETTINGS, Theme.TEXT_SECONDARY).apply {
             contentDescription = "Ajustes"
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                hypPopupBar.close()
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                funcPopupBar.close()
                 dismissPasteBubble()
+                settingsSheet.updatePreferences(activeTheme, Theme.hapticsEnabled)
                 settingsSheet.updateIndicators(currentState.indicators)
                 settingsSheet.open()
             }
@@ -800,7 +1194,7 @@ class MainActivity : Activity() {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 onClick()
             }
         }
@@ -824,7 +1218,7 @@ class MainActivity : Activity() {
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
-                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                     onClick()
                 }
             }
@@ -835,7 +1229,7 @@ class MainActivity : Activity() {
             rightMargin = dpInt(5f)
         }
 
-    private fun initEngineAndRestoreState() {
+    private fun initEngineAndRestoreState(savedInstanceState: Bundle?) {
         engine.init()
 
         val defaultSep = if (DecimalFormatSymbols.getInstance(Locale.getDefault()).decimalSeparator == ',') "," else "."
@@ -850,7 +1244,8 @@ class MainActivity : Activity() {
             preferDecimals = savedPreferDec,
             calcMode = savedCalcMode,
             angleMode = savedAngle,
-            roundingMode = savedRounding
+            roundingMode = savedRounding,
+            compactUpdates = true
         )
 
         val savedHistory = prefs.getString(KEY_HISTORY, "") ?: ""
@@ -859,27 +1254,39 @@ class MainActivity : Activity() {
             state = engine.importHistory(savedHistory)
         }
 
+        val savedSession = savedInstanceState?.getString(STATE_SESSION_BUNDLE)
+            ?: prefs.getString(KEY_SESSION_STATE, "")
+            ?: ""
+        if (savedSession.isNotEmpty()) {
+            state = engine.importSessionState(savedSession)
+        }
+
+        refreshPhysicalConstants(state.indicators.decimalSeparator)
+
         lastPersistedIndicators = state.indicators
         applyState(state, persist = false)
+    }
+
+    private fun refreshPhysicalConstants(decimalSep: String) {
+        if (lastConstantsSeparator == decimalSep) return
+        lastConstantsSeparator = decimalSep
+        constantsSheet.setConstants(engine.getConstants())
     }
 
     private fun applyState(state: EngineState, persist: Boolean = true) {
         currentState = state
         val ind = state.indicators
 
-        // Update Top Bar pills
-        anglePill.text = ind.angleMode.uppercase(Locale.US)
-        if (ind.cmplx) {
-            modePill.text = "CMPLX"
-            modePill.setTextColor(Theme.CMPLX_CYAN)
-            modePill.background = Theme.roundedDrawable(Theme.CMPLX_BG, dp(8f), dpInt(1f), Theme.CMPLX_BORDER)
-        } else {
-            modePill.text = "COMP"
-            modePill.setTextColor(Theme.TEXT_SECONDARY)
-            modePill.background = Theme.roundedDrawable(Theme.PILL_IDLE_BG, dp(8f), dpInt(1f), Theme.PILL_IDLE_BORDER)
+        // Refresh Rust CODATA constants if decimal separator changed
+        if (ind.decimalSeparator != lastConstantsSeparator) {
+            refreshPhysicalConstants(ind.decimalSeparator)
         }
 
-        shiftChip.visibility = if (ind.shift) View.VISIBLE else View.GONE
+        // Update Top Bar pills (avoid per-keystroke background allocations)
+        anglePill.text = ind.angleMode.uppercase(Locale.US)
+        applyModePillStyle(ind.cmplx)
+
+        polarChip.visibility = if (ind.cmplx && ind.polarOutput) View.VISIBLE else View.GONE
         memChip.visibility = if (ind.mem) View.VISIBLE else View.GONE
         if (ind.isFix) {
             val digits = ind.roundingMode.removePrefix("Fix_")
@@ -894,26 +1301,16 @@ class MainActivity : Activity() {
         // Switch cleanly between Integrated Systems Mode and Normal Calculator Mode
         val inSys = state.system.active
         if (inSys != showingSystemLayout) {
-            showingSystemLayout = inSys
             calcStack.visibility = if (inSys) View.GONE else View.VISIBLE
             systemsModeView.visibility = if (inSys) View.VISIBLE else View.GONE
-            (displayCard.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-                lp.weight = if (inSys) 0.43f else 0.35f
-                displayCard.layoutParams = lp
-            }
-            (keypadView.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-                lp.weight = if (inSys) 0.57f else 0.65f
-                keypadView.layoutParams = lp
-            }
+            applyOrientationLayout(landscape = isLandscapeLayout, inSystems = inSys)
         }
 
         if (inSys) {
             systemsModeView.updateState(state.system)
         } else {
-            // Update Expression Display
             mathDisplayView.updateState(state)
 
-            // Switch cleanly between Equation Solutions panel and normal Result / Live Preview
             val hasEqOut = state.hasEquationOutput
             if (hasEqOut != showingSolutionsLayout) {
                 showingSolutionsLayout = hasEqOut
@@ -941,12 +1338,13 @@ class MainActivity : Activity() {
             }
         }
 
-        // Update Touch-First Keypad
+        // Update Touch-First Keypad & FuncPopupBar
         keypadView.updateState(state)
+        funcPopupBar.updateIndicators(ind)
 
         // Keep open sheets live-synced
         if (historySheet.isOpen) {
-            historySheet.updateHistory(state.history)
+            historySheet.updateHistory(state.history, ind.preferDecimals)
         }
         if (settingsSheet.isOpen) {
             settingsSheet.updateIndicators(ind)
@@ -1028,17 +1426,40 @@ class MainActivity : Activity() {
     }
 
     @Suppress("DEPRECATION")
+    private fun updateSystemBarAppearance() {
+        val isLight = Theme.IS_LIGHT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let { controller ->
+                val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                controller.setSystemBarsAppearance(if (isLight) mask else 0, mask)
+            }
+        } else {
+            window.statusBarColor = Theme.BG
+            window.navigationBarColor = Theme.BG
+            var flags = window.decorView.systemUiVisibility
+            flags = if (isLight) {
+                flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            } else {
+                flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                flags = if (isLight) {
+                    flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                } else {
+                    flags and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+                }
+            }
+            window.decorView.systemUiVisibility = flags
+        }
+    }
+
+    @Suppress("DEPRECATION")
     private fun setupSystemBars() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false)
             window.statusBarColor = Color.TRANSPARENT
             window.navigationBarColor = Color.TRANSPARENT
-
-            window.insetsController?.let { controller ->
-                val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                controller.setSystemBarsAppearance(0, mask)
-            }
 
             rootFrame.setOnApplyWindowInsetsListener { _, insets ->
                 val bars = insets.getInsets(
@@ -1052,6 +1473,7 @@ class MainActivity : Activity() {
                 settingsSheet.applyBottomInset(bars.bottom)
                 variablesSheet.applyBottomInset(bars.bottom)
                 constantsSheet.applyBottomInset(sheetImeBottom)
+                graphTableSheet.applyBottomInset(sheetImeBottom)
                 tutorialOverlay.applyInsets(bars.top, bars.bottom)
 
                 (toastView.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
@@ -1074,17 +1496,20 @@ class MainActivity : Activity() {
             tutorialOverlay.isOpen -> tutorialOverlay.finish(skipped = true)
             copyFormatOverlay.isOpen -> copyFormatOverlay.close()
             pasteBubble.visibility == View.VISIBLE -> dismissPasteBubble()
-            hypPopupBar.isOpen -> hypPopupBar.close()
+            funcPopupBar.isOpen -> funcPopupBar.close()
+            graphTableSheet.isOpen -> graphTableSheet.close()
             constantsSheet.isOpen -> constantsSheet.close()
             variablesSheet.isOpen -> variablesSheet.close()
             settingsSheet.isOpen -> settingsSheet.close()
             historySheet.isOpen -> historySheet.close()
-            currentState.system.active -> applyState(engine.exitSystemMode())
+            currentState.system.active -> dispatchStateAction { engine.exitSystemMode() }
             else -> super.onBackPressed()
         }
     }
 
     override fun onDestroy() {
+        rootFrame.removeCallbacks(startTutorialRunnable)
+        rootFrame.removeCallbacks(loadingSpinnerRunnable)
         toastView.removeCallbacks(hideToastRunnable)
         engine.destroy()
         super.onDestroy()
@@ -1117,20 +1542,31 @@ private class DisplayCardView(context: Context) : LinearLayout(context) {
         setWillNotDraw(false)
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
+    fun applyTheme() {
+        borderPaint.color = Theme.DISPLAY_RIM
+        rebuildShaders(width, height)
+        invalidate()
+    }
+
+    private fun rebuildShaders(w: Int, h: Int) {
         if (w > 0 && h > 0) {
             fillPaint.shader = LinearGradient(
                 0f, 0f, 0f, h.toFloat(),
                 Theme.DISPLAY_CARD, Theme.DISPLAY_CARD_BOTTOM, Shader.TileMode.CLAMP
             )
+            val rimGlow = Theme.withAlpha(Theme.ACCENT_PURPLE, if (Theme.IS_LIGHT) 90 else 145)
             topRimPaint.shader = LinearGradient(
                 w * 0.08f, 0f, w * 0.92f, 0f,
-                intArrayOf(Color.TRANSPARENT, 0x99654FA8.toInt(), Color.TRANSPARENT),
+                intArrayOf(Color.TRANSPARENT, rimGlow, Color.TRANSPARENT),
                 floatArrayOf(0f, 0.5f, 1f),
                 Shader.TileMode.CLAMP
             )
         }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        rebuildShaders(w, h)
     }
 
     override fun onDraw(canvas: Canvas) {

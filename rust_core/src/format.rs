@@ -3,7 +3,7 @@
 //! (with `newline` for multi-line decimal complex), and clean `outputCopyText`.
 
 use crate::ast::{ConstKind, FuncKind, Node, OpKind, Slot, VarKind};
-use crate::complex::Complex;
+use crate::complex::{AngleMode, Complex};
 use crate::constants::get_physical_const;
 use crate::json::JsonWriter;
 use crate::solver::{SolvedRoot, SystemSolveOutput};
@@ -33,6 +33,7 @@ impl RoundingMode {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "Norm_1" => Some(RoundingMode::Norm1),
@@ -58,6 +59,7 @@ pub enum FormatMode {
     Decimal,
     Sexagesimal,
     Eng(i32), // 1..=9 (4 = neutral)
+    Polar,
 }
 
 #[derive(Clone, Debug)]
@@ -140,16 +142,23 @@ pub fn output_nodes_to_latex(nodes: &[OutputNode]) -> String {
     for node in nodes {
         match node {
             OutputNode::Text(t) => {
-                let norm = normalize_decimal_commas(t);
-                for ch in norm.chars() {
-                    match ch {
-                        '°' => out.push_str("^{\\circ}"),
-                        '′' => out.push('\''),
-                        '″' => out.push_str("''"),
-                        '−' => out.push('-'),
-                        '×' => out.push_str("\\times "),
-                        '÷' => out.push_str("\\div "),
-                        _ => out.push(ch),
+                if t == " rad" {
+                    out.push_str("\\,\\mathrm{rad}");
+                } else if t == " gra" {
+                    out.push_str("\\,\\mathrm{gra}");
+                } else {
+                    let norm = normalize_decimal_commas(t);
+                    for ch in norm.chars() {
+                        match ch {
+                            '°' => out.push_str("^{\\circ}"),
+                            '′' => out.push('\''),
+                            '″' => out.push_str("''"),
+                            '−' => out.push('-'),
+                            '×' => out.push_str("\\times "),
+                            '÷' => out.push_str("\\div "),
+                            '∠' => out.push_str(" \\angle "),
+                            _ => out.push(ch),
+                        }
                     }
                 }
             }
@@ -159,6 +168,7 @@ pub fn output_nodes_to_latex(nodes: &[OutputNode]) -> String {
                 "×" | "*" => out.push_str("\\times "),
                 "÷" | "/" => out.push_str("\\div "),
                 "=" => out.push_str(" = "),
+                "∠" => out.push_str(" \\angle "),
                 other => out.push_str(other),
             },
             OutputNode::Var(v) => out.push_str(v),
@@ -195,13 +205,20 @@ pub fn output_nodes_to_typst(nodes: &[OutputNode]) -> String {
             );
         match node {
             OutputNode::Text(t) => {
-                let norm = normalize_decimal_commas(t);
-                for ch in norm.chars() {
-                    match ch {
-                        '−' => out.push('-'),
-                        '×' => out.push_str(" times "),
-                        '÷' => out.push_str(" / "),
-                        _ => out.push(ch),
+                if t == " rad" {
+                    out.push_str(" \"rad\"");
+                } else if t == " gra" {
+                    out.push_str(" \"gra\"");
+                } else {
+                    let norm = normalize_decimal_commas(t);
+                    for ch in norm.chars() {
+                        match ch {
+                            '−' => out.push('-'),
+                            '×' => out.push_str(" times "),
+                            '÷' => out.push_str(" / "),
+                            '∠' => out.push_str(" angle "),
+                            _ => out.push(ch),
+                        }
                     }
                 }
             }
@@ -223,6 +240,7 @@ pub fn output_nodes_to_typst(nodes: &[OutputNode]) -> String {
                 "×" | "*" => out.push_str(" times "),
                 "÷" | "/" => out.push_str(" / "),
                 "=" => out.push_str(" = "),
+                "∠" => out.push_str(" angle "),
                 other => out.push_str(other),
             },
             OutputNode::Var(v) => out.push_str(v),
@@ -285,6 +303,9 @@ fn node_is_atom(node: &Node) -> bool {
             | Node::LogN { .. }
             | Node::Deriv { .. }
             | Node::Integ { .. }
+            | Node::Abs { .. }
+            | Node::Sum { .. }
+            | Node::Prod { .. }
     )
 }
 
@@ -419,6 +440,18 @@ fn nodes_to_latex(nodes: &[Node]) -> String {
                 out.push_str(" \\div ");
                 prev_is_atom = false;
             }
+            Node::Op(OpKind::Mod) => {
+                out.push_str(" \\bmod ");
+                prev_is_atom = false;
+            }
+            Node::Op(OpKind::Ncr) => {
+                out.push_str(" \\mathrm{nCr} ");
+                prev_is_atom = false;
+            }
+            Node::Op(OpKind::Npr) => {
+                out.push_str(" \\mathrm{nPr} ");
+                prev_is_atom = false;
+            }
             Node::Eq => {
                 while open_parens > 0 {
                     out.push(')');
@@ -461,6 +494,10 @@ fn nodes_to_latex(nodes: &[Node]) -> String {
                     FuncKind::Atanh => "\\tanh^{-1}(",
                     FuncKind::Log => "\\log(",
                     FuncKind::Ln => "\\ln(",
+                    FuncKind::Arg => "\\arg(",
+                    FuncKind::Conj => "\\operatorname{conj}(",
+                    FuncKind::RealPart => "\\operatorname{Re}(",
+                    FuncKind::ImagPart => "\\operatorname{Im}(",
                 };
                 out.push_str(s);
                 open_parens += 1;
@@ -577,6 +614,46 @@ fn nodes_to_latex(nodes: &[Node]) -> String {
                 out.push_str(" \\, dx");
                 prev_is_atom = true;
             }
+            Node::Abs { body } => {
+                out.push_str("\\left|");
+                out.push_str(&slot_to_latex(body));
+                out.push_str("\\right|");
+                prev_is_atom = true;
+            }
+            Node::Sum { expr, lower, upper } => {
+                let e = slot_to_latex(expr);
+                let l = slot_to_latex(lower);
+                let u = slot_to_latex(upper);
+                let e_wrapped = if slot_has_top_level_add_sub(expr) {
+                    format!("({})", e)
+                } else {
+                    e
+                };
+                out.push_str("\\sum_{x=");
+                out.push_str(&l);
+                out.push_str("}^{");
+                out.push_str(&u);
+                out.push_str("} ");
+                out.push_str(&e_wrapped);
+                prev_is_atom = true;
+            }
+            Node::Prod { expr, lower, upper } => {
+                let e = slot_to_latex(expr);
+                let l = slot_to_latex(lower);
+                let u = slot_to_latex(upper);
+                let e_wrapped = if slot_has_top_level_add_sub(expr) {
+                    format!("({})", e)
+                } else {
+                    e
+                };
+                out.push_str("\\prod_{x=");
+                out.push_str(&l);
+                out.push_str("}^{");
+                out.push_str(&u);
+                out.push_str("} ");
+                out.push_str(&e_wrapped);
+                prev_is_atom = true;
+            }
         }
     }
 
@@ -623,15 +700,9 @@ fn is_typst_symbol_or_keyword(s: &str) -> bool {
 
 fn push_typst_piece(out: &mut String, piece: &str, is_word: bool) {
     if let (Some(prev), Some(first)) = (out.chars().last(), piece.chars().next()) {
-        let need_space = if is_word && prev.is_ascii_alphanumeric() {
-            true
-        } else if first.is_ascii_alphanumeric() && ends_with_typst_symbol(out) {
-            true
-        } else if first.is_ascii_alphabetic() && prev.is_ascii_alphabetic() {
-            true
-        } else {
-            false
-        };
+        let need_space = (is_word && prev.is_ascii_alphanumeric())
+            || (first.is_ascii_alphanumeric() && ends_with_typst_symbol(out))
+            || (first.is_ascii_alphabetic() && prev.is_ascii_alphabetic());
         if need_space {
             out.push(' ');
         }
@@ -726,6 +797,18 @@ fn nodes_to_typst(nodes: &[Node]) -> String {
                 out.push_str(" div ");
                 prev_is_atom = false;
             }
+            Node::Op(OpKind::Mod) => {
+                out.push_str(" mod ");
+                prev_is_atom = false;
+            }
+            Node::Op(OpKind::Ncr) => {
+                out.push_str(" nCr ");
+                prev_is_atom = false;
+            }
+            Node::Op(OpKind::Npr) => {
+                out.push_str(" nPr ");
+                prev_is_atom = false;
+            }
             Node::Eq => {
                 while open_parens > 0 {
                     out.push(')');
@@ -768,6 +851,10 @@ fn nodes_to_typst(nodes: &[Node]) -> String {
                     FuncKind::Atanh => "tanh^(-1)(",
                     FuncKind::Log => "log(",
                     FuncKind::Ln => "ln(",
+                    FuncKind::Arg => "arg(",
+                    FuncKind::Conj => "conj(",
+                    FuncKind::RealPart => "Re(",
+                    FuncKind::ImagPart => "Im(",
                 };
                 push_typst_piece(&mut out, s, true);
                 open_parens += 1;
@@ -884,6 +971,37 @@ fn nodes_to_typst(nodes: &[Node]) -> String {
                     e
                 };
                 let piece = format!("integral_{}^{} {} dif x", l, u, e_wrapped);
+                push_typst_piece(&mut out, &piece, true);
+                prev_is_atom = true;
+            }
+            Node::Abs { body } => {
+                let piece = format!("abs({})", slot_to_typst(body));
+                push_typst_piece(&mut out, &piece, true);
+                prev_is_atom = true;
+            }
+            Node::Sum { expr, lower, upper } => {
+                let l = slot_to_typst(lower);
+                let u = slot_to_typst(upper);
+                let e = slot_to_typst(expr);
+                let e_wrapped = if slot_has_top_level_add_sub(expr) {
+                    format!("({})", e)
+                } else {
+                    e
+                };
+                let piece = format!("sum_(x={})^({}) {}", l, u, e_wrapped);
+                push_typst_piece(&mut out, &piece, true);
+                prev_is_atom = true;
+            }
+            Node::Prod { expr, lower, upper } => {
+                let l = slot_to_typst(lower);
+                let u = slot_to_typst(upper);
+                let e = slot_to_typst(expr);
+                let e_wrapped = if slot_has_top_level_add_sub(expr) {
+                    format!("({})", e)
+                } else {
+                    e
+                };
+                let piece = format!("product_(x={})^({}) {}", l, u, e_wrapped);
                 push_typst_piece(&mut out, &piece, true);
                 prev_is_atom = true;
             }
@@ -1237,6 +1355,60 @@ pub fn format_system_copy_typst(
     lines.join(" \\\n")
 }
 
+pub fn format_system_copy_plain(
+    res: &SystemSolveOutput,
+    use_exact: bool,
+    rounding: RoundingMode,
+    decimal_sep: &str,
+) -> String {
+    if res.status == "none" || res.status == "error" {
+        return String::new();
+    }
+    if res.sets.len() == 1 {
+        let parts: Vec<String> = res.sets[0]
+            .values
+            .iter()
+            .map(|root| {
+                let fmt = if use_exact {
+                    root.format_exact(rounding, decimal_sep)
+                } else {
+                    root.format_decimal(rounding, decimal_sep)
+                };
+                format!("{} = {}", root.label, fmt.copy_text)
+            })
+            .collect();
+        parts.join(", ")
+    } else if res.sets.len() > 1 {
+        let sets_str: Vec<String> = res
+            .sets
+            .iter()
+            .enumerate()
+            .map(|(idx, set)| {
+                let parts: Vec<String> = set
+                    .values
+                    .iter()
+                    .map(|root| {
+                        let fmt = if use_exact {
+                            root.format_exact(rounding, decimal_sep)
+                        } else {
+                            root.format_decimal(rounding, decimal_sep)
+                        };
+                        format!("{} = {}", root.label, fmt.copy_text)
+                    })
+                    .collect();
+                format!("Solución {}: {}", idx + 1, parts.join(", "))
+            })
+            .collect();
+        sets_str.join("; ")
+    } else if !res.message.is_empty() {
+        res.message.clone()
+    } else if res.status == "infinite" {
+        "Infinitas soluciones".to_string()
+    } else {
+        "Sin solución".to_string()
+    }
+}
+
 pub fn write_output_nodes_slot(w: &mut JsonWriter, nodes: &[OutputNode]) {
     w.obj(|w, first| {
         w.field_i64("slotId", -1, first);
@@ -1310,7 +1482,17 @@ pub fn format_complex(
     rounding: RoundingMode,
     decimal_sep: &str,
 ) -> FormattedOutput {
-    format_complex_opts(val, mode, rounding, decimal_sep, true)
+    format_complex_opts(val, mode, AngleMode::Deg, rounding, decimal_sep, true)
+}
+
+pub fn format_complex_with_angle(
+    val: Complex,
+    mode: FormatMode,
+    angle_mode: AngleMode,
+    rounding: RoundingMode,
+    decimal_sep: &str,
+) -> FormattedOutput {
+    format_complex_opts(val, mode, angle_mode, rounding, decimal_sep, true)
 }
 
 pub fn format_complex_inline(
@@ -1319,16 +1501,56 @@ pub fn format_complex_inline(
     rounding: RoundingMode,
     decimal_sep: &str,
 ) -> FormattedOutput {
-    format_complex_opts(val, mode, rounding, decimal_sep, false)
+    format_complex_opts(val, mode, AngleMode::Deg, rounding, decimal_sep, false)
+}
+
+fn format_polar(
+    val: Complex,
+    angle_mode: AngleMode,
+    rounding: RoundingMode,
+    decimal_sep: &str,
+) -> FormattedOutput {
+    let c = val.clean_tiny();
+    if !c.is_finite() {
+        return FormattedOutput::empty();
+    }
+    let r = c.abs();
+    let theta = c.arg_in_mode(angle_mode).map(|v| v.re).unwrap_or(0.0);
+    let r_fmt = format_decimal(r, rounding, decimal_sep);
+    let t_fmt = format_decimal(theta, rounding, decimal_sep);
+
+    let unit_str = match angle_mode {
+        AngleMode::Deg => "°",
+        AngleMode::Rad => " rad",
+        AngleMode::Gra => " gra",
+    };
+
+    let mut nodes = Vec::with_capacity(r_fmt.nodes.len() + t_fmt.nodes.len() + 2);
+    nodes.extend(r_fmt.nodes);
+    nodes.push(OutputNode::Op("∠".to_string()));
+    nodes.extend(t_fmt.nodes);
+    nodes.push(OutputNode::Text(unit_str.to_string()));
+
+    let copy_text = format!("{}∠{}{}", r_fmt.copy_text, t_fmt.copy_text, unit_str);
+    FormattedOutput {
+        nodes,
+        copy_text,
+        is_fraction: false,
+    }
 }
 
 fn format_complex_opts(
     val: Complex,
     mode: FormatMode,
+    angle_mode: AngleMode,
     rounding: RoundingMode,
     decimal_sep: &str,
     allow_newline: bool,
 ) -> FormattedOutput {
+    if mode == FormatMode::Polar {
+        return format_polar(val, angle_mode, rounding, decimal_sep);
+    }
+
     let c = val.clean_tiny();
     if c.im == 0.0 {
         return format_real(c.re, mode, rounding, decimal_sep, 1e-12);
@@ -1441,7 +1663,7 @@ fn format_real(
         }
         FormatMode::Sexagesimal => format_sexagesimal(num, decimal_sep),
         FormatMode::Eng(level) => format_eng(num, level, rounding, decimal_sep),
-        FormatMode::Decimal => format_decimal(num, rounding, decimal_sep),
+        FormatMode::Decimal | FormatMode::Polar => format_decimal(num, rounding, decimal_sep),
     }
 }
 
@@ -1478,7 +1700,7 @@ pub fn to_exact_fraction(num: f64, eps: f64) -> Option<(bool, i64, i64)> {
             if q <= 1 {
                 return None;
             }
-            let total_len = (if neg { 1 } else { 0 }) + digit_count(p) + digit_count(q);
+            let total_len = usize::from(neg) + digit_count(p) + digit_count(q);
             if total_len <= 9 {
                 return Some((neg, p, q));
             } else {
@@ -1487,7 +1709,7 @@ pub fn to_exact_fraction(num: f64, eps: f64) -> Option<(bool, i64, i64)> {
         }
 
         // Early stop once total length already exceeds 9 digits
-        if (if neg { 1 } else { 0 }) + digit_count(p) + digit_count(q) > 9 {
+        if usize::from(neg) + digit_count(p) + digit_count(q) > 9 {
             return None;
         }
 
@@ -1529,9 +1751,9 @@ fn format_sexagesimal(num: f64, decimal_sep: &str) -> FormattedOutput {
     let m = rem / 6_000;
     let s_cs = rem % 6_000;
 
-    let s_str = if s_cs % 100 == 0 {
+    let s_str = if s_cs.is_multiple_of(100) {
         (s_cs / 100).to_string()
-    } else if s_cs % 10 == 0 {
+    } else if s_cs.is_multiple_of(10) {
         format!("{}{}{}", s_cs / 100, decimal_sep, (s_cs % 100) / 10)
     } else {
         format!("{}{}{:02}", s_cs / 100, decimal_sep, s_cs % 100)
@@ -1555,6 +1777,30 @@ fn format_sexagesimal(num: f64, decimal_sep: &str) -> FormattedOutput {
     }
 }
 
+/// Computes `num * 10^(-exp)` safely without intermediate overflow/underflow
+/// across the entire finite `f64` range (including subnormals down to `5e-324`
+/// and numbers near `±1.79e308`).
+fn div_pow10_safe(num: f64, exp: i32) -> f64 {
+    if num == 0.0 || exp == 0 {
+        return num;
+    }
+    let mut rem = -exp;
+    let mut val = num;
+    while rem > 300 {
+        val *= 1e300;
+        rem -= 300;
+    }
+    while rem < -300 {
+        val *= 1e-300;
+        rem += 300;
+    }
+    if rem >= 0 {
+        val * 10f64.powi(rem)
+    } else {
+        val / 10f64.powi(-rem)
+    }
+}
+
 fn format_eng(
     num: f64,
     level: i32,
@@ -1570,13 +1816,20 @@ fn format_eng(
     let coeff = if num == 0.0 {
         0.0
     } else {
-        num / 10f64.powi(exp)
+        div_pow10_safe(num, exp)
     };
+    if !coeff.is_finite() {
+        return format_scientific(num, None, decimal_sep);
+    }
     let coeff_str = match rounding {
         RoundingMode::Fix(places) => format_fixed_decimal(coeff, places as usize, decimal_sep),
         RoundingMode::Norm1 | RoundingMode::Norm2 => format_sig_figs(coeff, 10, decimal_sep),
     };
-    build_sci_output(&coeff_str, exp)
+    if exp == 0 {
+        build_plain_output(&coeff_str)
+    } else {
+        build_sci_output(&coeff_str, exp)
+    }
 }
 
 fn format_decimal(num: f64, rounding: RoundingMode, decimal_sep: &str) -> FormattedOutput {
@@ -1626,7 +1879,14 @@ fn format_scientific(num: f64, fix_places: Option<usize>, decimal_sep: &str) -> 
     let neg = num < 0.0;
     let abs = num.abs();
     let mut exp = abs.log10().floor() as i32;
-    let mut mant = abs / 10f64.powi(exp);
+    let mut mant = div_pow10_safe(abs, exp);
+    if mant < 1.0 && mant > 0.0 {
+        mant *= 10.0;
+        exp -= 1;
+    } else if mant >= 10.0 {
+        mant /= 10.0;
+        exp += 1;
+    }
 
     // Round mantissa and handle carry to 10.0
     let mant_rounded = match fix_places {
@@ -1657,11 +1917,11 @@ fn round_sig_figs(num: f64, sig: i32) -> f64 {
     }
     let exp = num.abs().log10().floor() as i32;
     let shift = sig - 1 - exp;
-    if shift >= 0 && shift <= 300 {
+    if (0..=300).contains(&shift) {
         let sc = 10f64.powi(shift);
         let r = (num * sc).round() / sc;
         if r == 0.0 { 0.0 } else { r }
-    } else if shift < 0 && shift >= -300 {
+    } else if (-300..0).contains(&shift) {
         let sc = 10f64.powi(-shift);
         let r = (num / sc).round() * sc;
         if r == 0.0 { 0.0 } else { r }

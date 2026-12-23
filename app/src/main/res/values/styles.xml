@@ -3,6 +3,8 @@
     <style name="Theme.CalculaR" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/bg_root</item>
         <item name="android:colorBackground">@color/bg_root</item>
+        <item name="android:colorAccent">@color/accent_purple</item>
+        <item name="android:colorControlActivated">@color/accent_purple_deep</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowDrawsSystemBarBackgrounds">true</item>

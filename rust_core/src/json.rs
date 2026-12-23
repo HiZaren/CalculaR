@@ -70,6 +70,12 @@ pub struct JsonWriter {
     buf: String,
 }
 
+impl Default for JsonWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl JsonWriter {
     pub fn new() -> Self {
         Self {
@@ -100,6 +106,11 @@ impl JsonWriter {
     }
 
     pub fn push_i64(&mut self, n: i64) {
+        use std::fmt::Write;
+        let _ = write!(self.buf, "{}", n);
+    }
+
+    pub fn push_u64(&mut self, n: u64) {
         use std::fmt::Write;
         let _ = write!(self.buf, "{}", n);
     }
@@ -169,6 +180,11 @@ impl JsonWriter {
     pub fn field_i64(&mut self, key: &str, val: i64, first: &mut bool) {
         self.push_key(key, first);
         self.push_i64(val);
+    }
+
+    pub fn field_u64(&mut self, key: &str, val: u64, first: &mut bool) {
+        self.push_key(key, first);
+        self.push_u64(val);
     }
 
     pub fn field_usize(&mut self, key: &str, val: usize, first: &mut bool) {

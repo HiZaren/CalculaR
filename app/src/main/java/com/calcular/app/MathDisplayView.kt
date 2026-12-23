@@ -1,6 +1,5 @@
 package com.calcular.app
 
-import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -16,23 +15,25 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import java.lang.ref.WeakReference
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * 120 Hz native Canvas 2D math expression display with:
+ * Native Canvas 2D math expression display with:
  * - Exact 2D tap-to-place cursor (including entering edit mode from result/solutions view)
  * - Floating draggable purple teardrop handle with thumb offset & edge auto-scroll
  * - Smart direct scrub vs smooth viewport pan when expression overflows
- * - Animated blinking purple caret & overflow edge fades
+ * - Battery-friendly ~530ms/480ms postDelayed blinking caret (pauses when hidden/backgrounded)
+ * - Optional dynamic wrap-content height for SystemsModeView rows so fractions/handles never clip
+ * - Overflow edge fades & wrapped/auto-scaled error state text
  */
 class MathDisplayView(context: Context) : View(context) {
 
@@ -58,7 +59,7 @@ class MathDisplayView(context: Context) : View(context) {
                     minAutoTextSizePx = Theme.sp(context, 14.5f)
                     contentPadX = Theme.dp(context, 10f)
                     contentPadTop = Theme.dp(context, 4f)
-                    contentPadBottom = Theme.dp(context, 16f)
+                    contentPadBottom = Theme.dp(context, 18f)
                 } else {
                     baseTextSizePx = Theme.sp(context, 25f)
                     minAutoTextSizePx = Theme.sp(context, 16f)
@@ -66,6 +67,17 @@ class MathDisplayView(context: Context) : View(context) {
                     contentPadTop = Theme.dp(context, 8f)
                     contentPadBottom = Theme.dp(context, 22f)
                 }
+                recomputeLayout(ensureCursorVisible = true)
+                requestLayout()
+                invalidate()
+            }
+        }
+
+    var wrapContentHeight: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                lastWrappedHeight = -1
                 recomputeLayout(ensureCursorVisible = true)
                 requestLayout()
                 invalidate()
@@ -88,21 +100,21 @@ class MathDisplayView(context: Context) : View(context) {
     private var layoutResult: MathLayoutResult? = null
     private var layoutOriginX = 0f
     private var layoutOriginY = 0f
+    private var lastWrappedHeight = -1
 
     private var scrollOffsetX = 0f
     private var scrollOffsetY = 0f
 
-    // Cursor blinking state
-    private var caretAlpha = 1f
-    private val blinkAnimator = ValueAnimator.ofFloat(1f, 1f, 0.12f, 0.12f, 1f).apply {
-        duration = 1050L
-        repeatCount = ValueAnimator.INFINITE
-        interpolator = LinearInterpolator()
-        addUpdateListener { anim ->
-            caretAlpha = anim.animatedValue as Float
-            if (cursor.visible && !isError) {
-                invalidate()
-            }
+    // Battery-friendly blinking caret (zero idle 120 Hz wakeups)
+    private var caretOn = true
+    private var blinkScheduled = false
+    private val blinkRunnable = object : Runnable {
+        override fun run() {
+            blinkScheduled = false
+            if (!shouldBlink()) return
+            caretOn = !caretOn
+            invalidate()
+            scheduleNextBlink()
         }
     }
 
@@ -128,7 +140,7 @@ class MathDisplayView(context: Context) : View(context) {
         if (dragMode == DragMode.PENDING && onLongPressPaste != null) {
             didLongPress = true
             dragMode = DragMode.NONE
-            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            Theme.performHaptic(this, HapticFeedbackConstants.LONG_PRESS)
             onLongPressPaste?.invoke(downRawX, downRawY)
         }
     }
@@ -183,33 +195,98 @@ class MathDisplayView(context: Context) : View(context) {
     private var rightFadeShader: LinearGradient? = null
     private val fadeWidth = dp(22f)
 
+    // Cached wrapped error text to avoid per-frame allocations
+    private var cachedErrorKey: String = ""
+    private var cachedErrorMaxW: Float = -1f
+    private var cachedErrorTitleSize: Float = 0f
+    private var cachedErrorTitleLines: List<String> = emptyList()
+    private var cachedErrorSubSize: Float = 0f
+    private var cachedErrorSubLines: List<String> = emptyList()
+
     private fun dp(v: Float): Float = v * density
 
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        if (!blinkAnimator.isStarted) {
-            blinkAnimator.start()
+    private fun shouldBlink(): Boolean =
+        isAttachedToWindow &&
+            visibility == VISIBLE &&
+            isShown &&
+            windowVisibility == VISIBLE &&
+            cursor.visible &&
+            !isError &&
+            dragMode != DragMode.HANDLE_DRAG &&
+            dragMode != DragMode.DIRECT_SCRUB
+
+    private fun scheduleNextBlink() {
+        if (blinkScheduled || !shouldBlink()) return
+        blinkScheduled = true
+        postDelayed(blinkRunnable, if (caretOn) 530L else 480L)
+    }
+
+    private fun stopBlink() {
+        if (blinkScheduled) {
+            removeCallbacks(blinkRunnable)
+            blinkScheduled = false
         }
     }
 
+    private fun updateBlinkState(resetSolid: Boolean = false) {
+        if (resetSolid) {
+            caretOn = true
+            stopBlink()
+        }
+        if (shouldBlink()) {
+            scheduleNextBlink()
+        } else {
+            stopBlink()
+        }
+    }
+
+    fun applyTheme() {
+        engine.refreshTheme()
+        caretPaint.color = Theme.ACCENT_PURPLE
+        handleFillPaint.color = Theme.ACCENT_PURPLE
+        handleHaloPaint.color = Theme.DISPLAY_CARD
+        handleDotPaint.color = if (Theme.IS_LIGHT) 0x88FFFFFF.toInt() else 0x66FFFFFF
+        placeholderPaint.color = Theme.TEXT_MUTED
+        rebuildFadeShaders(width)
+        recomputeLayout(ensureCursorVisible = false)
+        invalidate()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        updateBlinkState(resetSolid = true)
+    }
+
     override fun onDetachedFromWindow() {
+        stopBlink()
         removeCallbacks(autoScrollRunnable)
         removeCallbacks(longPressPasteRunnable)
-        blinkAnimator.cancel()
         super.onDetachedFromWindow()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        updateBlinkState(resetSolid = visibility == VISIBLE)
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        updateBlinkState(resetSolid = visibility == VISIBLE && isShown)
     }
 
     fun updateState(state: EngineState) {
         val cursorChanged = state.cursor != cursor
+        val errorChanged = state.isError != isError || state.errorMessage != errorMessage
         currentSlot = state.inputSlot
         cursor = state.cursor
         isError = state.isError
         errorMessage = state.errorMessage
 
-        recomputeLayout(ensureCursorVisible = cursorChanged || dragMode == DragMode.NONE)
-        if (cursorChanged) {
-            resetBlinkSolid()
+        if (errorChanged) {
+            cachedErrorMaxW = -1f
         }
+        recomputeLayout(ensureCursorVisible = cursorChanged || dragMode == DragMode.NONE)
+        updateBlinkState(resetSolid = cursorChanged || errorChanged)
         invalidate()
     }
 
@@ -221,48 +298,90 @@ class MathDisplayView(context: Context) : View(context) {
         errorMessage = ""
 
         recomputeLayout(ensureCursorVisible = cursorChanged || dragMode == DragMode.NONE)
-        if (cursorChanged) {
-            resetBlinkSolid()
-        }
+        updateBlinkState(resetSolid = cursorChanged)
         invalidate()
     }
 
     private fun resetBlinkSolid() {
-        caretAlpha = 1f
-        if (isAttachedToWindow) {
-            blinkAnimator.cancel()
-            blinkAnimator.start()
+        updateBlinkState(resetSolid = true)
+    }
+
+    private fun rebuildFadeShaders(w: Int) {
+        if (w <= 0) return
+        leftFadeShader = LinearGradient(
+            0f, 0f, fadeWidth, 0f,
+            Theme.DISPLAY_CARD, Color.TRANSPARENT, Shader.TileMode.CLAMP
+        )
+        rightFadeShader = LinearGradient(
+            w - fadeWidth, 0f, w.toFloat(), 0f,
+            Color.TRANSPARENT, Theme.DISPLAY_CARD, Shader.TileMode.CLAMP
+        )
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (!wrapContentHeight) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            return
         }
+        val measuredW = getDefaultSize(suggestedMinimumWidth, widthMeasureSpec)
+        val res = layoutResult ?: computeLayoutResult().also { layoutResult = it }
+        val naturalH = computeWrappedHeightPx(res)
+        lastWrappedHeight = naturalH
+        val measuredH = resolveSize(naturalH, heightMeasureSpec)
+        setMeasuredDimension(measuredW, measuredH)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0) {
-            leftFadeShader = LinearGradient(
-                0f, 0f, fadeWidth, 0f,
-                Theme.DISPLAY_CARD, Color.TRANSPARENT, Shader.TileMode.CLAMP
-            )
-            rightFadeShader = LinearGradient(
-                w - fadeWidth, 0f, w.toFloat(), 0f,
-                Color.TRANSPARENT, Theme.DISPLAY_CARD, Shader.TileMode.CLAMP
-            )
-        }
+        rebuildFadeShaders(w)
         recomputeLayout(ensureCursorVisible = true)
     }
 
-    private fun recomputeLayout(ensureCursorVisible: Boolean) {
-        val availH = max(dp(34f), height - contentPadTop - contentPadBottom)
+    private fun computeWrappedHeightPx(res: MathLayoutResult): Int {
+        val minH = dp(46f)
+        val maxH = dp(116f)
+        return (res.height + contentPadTop + contentPadBottom).coerceIn(minH, maxH).toInt()
+    }
+
+    private fun computeLayoutResult(): MathLayoutResult {
+        val availH = if (wrapContentHeight) {
+            max(dp(34f), dp(116f) - contentPadTop - contentPadBottom)
+        } else {
+            max(dp(34f), height - contentPadTop - contentPadBottom)
+        }
         var chosenSize = baseTextSizePx
         var res = engine.layout(currentSlot, chosenSize, Theme.TEXT_PRIMARY, rightAlign = false, recordTargets = true)
 
-        if (height > 0 && res.height > availH) {
+        val shouldShrink = if (wrapContentHeight) {
+            res.height > availH
+        } else {
+            height > 0 && res.height > availH
+        }
+        if (shouldShrink) {
             val ratio = (availH / res.height).coerceIn(0.64f, 1f)
             chosenSize = max(minAutoTextSizePx, baseTextSizePx * ratio)
             res = engine.layout(currentSlot, chosenSize, Theme.TEXT_PRIMARY, rightAlign = false, recordTargets = true)
         }
+        return res
+    }
 
+    private fun recomputeLayout(ensureCursorVisible: Boolean) {
+        val res = computeLayoutResult()
         layoutResult = res
         layoutOriginX = contentPadX
+
+        val effectiveH = if (wrapContentHeight) {
+            val desired = computeWrappedHeightPx(res)
+            if (desired != lastWrappedHeight) {
+                lastWrappedHeight = desired
+                requestLayout()
+            }
+            if (height > 0) height.toFloat() else desired.toFloat()
+        } else {
+            height.toFloat()
+        }
+
+        val availH = max(dp(34f), effectiveH - contentPadTop - contentPadBottom)
         val verticalSlack = availH - res.height
         layoutOriginY = if (verticalSlack > 0f) {
             contentPadTop + verticalSlack * 0.45f
@@ -325,18 +444,12 @@ class MathDisplayView(context: Context) : View(context) {
         handleVisible = false
 
         if (isError) {
-            statusTitlePaint.color = Theme.ERROR_TEXT
-            statusTitlePaint.textSize = Theme.sp(context, 18.5f)
-            statusSubPaint.color = Theme.ERROR_SUB
-            statusSubPaint.alpha = 225
-            statusSubPaint.textSize = Theme.sp(context, 12.5f)
-            val msg = errorMessage.ifEmpty { "Error de cálculo" }
-            canvas.drawText(msg, w * 0.5f, h * 0.46f, statusTitlePaint)
-            canvas.drawText("Toca aquí para corregir · AC borra", w * 0.5f, h * 0.46f + dp(23f), statusSubPaint)
+            drawErrorState(canvas, w, h)
             return
         }
 
         if (currentSlot.nodes.isEmpty() && !cursor.visible && placeholderText.isNotEmpty()) {
+            placeholderPaint.color = Theme.TEXT_MUTED
             placeholderPaint.textSize = Theme.sp(context, if (compactMode) 14f else 17f)
             val fm = placeholderPaint.fontMetrics
             val py = h * 0.5f - (fm.ascent + fm.descent) * 0.5f
@@ -348,10 +461,19 @@ class MathDisplayView(context: Context) : View(context) {
         val drawX = layoutOriginX - scrollOffsetX
         val drawY = layoutOriginY - scrollOffsetY
         val activeSlotId = if (cursor.visible) cursor.slotId else -1
+        val cursorOffset = if (cursor.visible) cursor.offset else -1
 
         canvas.save()
         canvas.clipRect(0f, 0f, w, h)
-        engine.draw(canvas, res, drawX, drawY, activeSlotId = activeSlotId)
+        engine.draw(
+            canvas = canvas,
+            result = res,
+            originX = drawX,
+            originY = drawY,
+            activeSlotId = activeSlotId,
+            cursorSlotId = activeSlotId,
+            cursorOffset = cursorOffset
+        )
 
         if (cursor.visible) {
             val caret = res.findCaret(cursor.slotId, cursor.offset)
@@ -360,15 +482,16 @@ class MathDisplayView(context: Context) : View(context) {
                 val topY = drawY + caret.topY
                 val botY = drawY + caret.bottomY
                 val barW = dp(2.3f)
-                val effectiveAlpha = if (dragMode == DragMode.HANDLE_DRAG || dragMode == DragMode.DIRECT_SCRUB) {
-                    255
-                } else {
-                    (caretAlpha * 255f).toInt().coerceIn(25, 255)
-                }
+                val showSolid = dragMode == DragMode.HANDLE_DRAG ||
+                    dragMode == DragMode.DIRECT_SCRUB ||
+                    caretOn
 
-                caretPaint.alpha = effectiveAlpha
-                caretRect.set(cx - barW * 0.5f, topY, cx + barW * 0.5f, botY)
-                canvas.drawRoundRect(caretRect, barW * 0.5f, barW * 0.5f, caretPaint)
+                if (showSolid) {
+                    caretPaint.color = Theme.ACCENT_PURPLE
+                    caretPaint.alpha = 255
+                    caretRect.set(cx - barW * 0.5f, topY, cx + barW * 0.5f, botY)
+                    canvas.drawRoundRect(caretRect, barW * 0.5f, barW * 0.5f, caretPaint)
+                }
 
                 drawTeardropHandle(canvas, cx, botY + dp(2f), dragging = dragMode == DragMode.HANDLE_DRAG)
             }
@@ -388,6 +511,119 @@ class MathDisplayView(context: Context) : View(context) {
                 canvas.drawRect(w - fadeWidth, 0f, w, h, fadePaint)
             }
         }
+    }
+
+    private fun drawErrorState(canvas: Canvas, w: Float, h: Float) {
+        val msg = errorMessage.ifEmpty { "Error de cálculo" }
+        val subtitle = "Toca aquí para corregir · AC borra"
+        val maxW = max(dp(80f), w - dp(28f))
+
+        if (cachedErrorKey != msg || abs(cachedErrorMaxW - maxW) > 1f) {
+            cachedErrorKey = msg
+            cachedErrorMaxW = maxW
+
+            val (tSize, tLines) = fitAndWrapText(
+                text = msg,
+                paint = statusTitlePaint,
+                maxWidth = maxW,
+                preferredSizePx = Theme.sp(context, 18f),
+                minSizePx = Theme.sp(context, 13f),
+                maxLines = 2
+            )
+            cachedErrorTitleSize = tSize
+            cachedErrorTitleLines = tLines
+
+            val (sSize, sLines) = fitAndWrapText(
+                text = subtitle,
+                paint = statusSubPaint,
+                maxWidth = maxW,
+                preferredSizePx = Theme.sp(context, 12.5f),
+                minSizePx = Theme.sp(context, 9.5f),
+                maxLines = 2
+            )
+            cachedErrorSubSize = sSize
+            cachedErrorSubLines = sLines
+        }
+
+        statusTitlePaint.color = Theme.ERROR_TEXT
+        statusTitlePaint.textSize = cachedErrorTitleSize
+        val titleFm = statusTitlePaint.fontMetrics
+        val titleLineH = (titleFm.descent - titleFm.ascent) * 1.12f
+
+        statusSubPaint.color = Theme.ERROR_SUB
+        statusSubPaint.alpha = 225
+        statusSubPaint.textSize = cachedErrorSubSize
+        val subFm = statusSubPaint.fontMetrics
+        val subLineH = (subFm.descent - subFm.ascent) * 1.15f
+
+        val blockGap = dp(6f)
+        val totalH = cachedErrorTitleLines.size * titleLineH + blockGap + cachedErrorSubLines.size * subLineH
+        var curTop = (h - totalH) * 0.5f
+
+        for (line in cachedErrorTitleLines) {
+            canvas.drawText(line, w * 0.5f, curTop - titleFm.ascent, statusTitlePaint)
+            curTop += titleLineH
+        }
+        curTop += blockGap
+        for (line in cachedErrorSubLines) {
+            canvas.drawText(line, w * 0.5f, curTop - subFm.ascent, statusSubPaint)
+            curTop += subLineH
+        }
+    }
+
+    private fun fitAndWrapText(
+        text: String,
+        paint: Paint,
+        maxWidth: Float,
+        preferredSizePx: Float,
+        minSizePx: Float,
+        maxLines: Int
+    ): Pair<Float, List<String>> {
+        paint.textSize = preferredSizePx
+        if (paint.measureText(text) <= maxWidth) {
+            return preferredSizePx to listOf(text)
+        }
+
+        // Try modest scale-down to keep single line when close
+        val singleLineSize = preferredSizePx * (maxWidth / max(1f, paint.measureText(text)))
+        if (singleLineSize >= preferredSizePx * 0.80f && singleLineSize >= minSizePx) {
+            return singleLineSize to listOf(text)
+        }
+
+        // Word-wrap into up to maxLines, shrinking if still wider than maxWidth
+        var size = preferredSizePx
+        while (size >= minSizePx) {
+            paint.textSize = size
+            val lines = wrapWords(text, paint, maxWidth, maxLines)
+            val widest = lines.maxOfOrNull { paint.measureText(it) } ?: 0f
+            if (widest <= maxWidth) {
+                return size to lines
+            }
+            size *= 0.90f
+        }
+        paint.textSize = minSizePx
+        val finalLines = wrapWords(text, paint, maxWidth, maxLines)
+        val widest = finalLines.maxOfOrNull { paint.measureText(it) } ?: 0f
+        val clampedSize = if (widest > maxWidth && widest > 1f) minSizePx * (maxWidth / widest) else minSizePx
+        return clampedSize to finalLines
+    }
+
+    private fun wrapWords(text: String, paint: Paint, maxWidth: Float, maxLines: Int): List<String> {
+        val words = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return listOf(text)
+        val lines = ArrayList<String>(maxLines)
+        var current = StringBuilder(words[0])
+        for (i in 1 until words.size) {
+            val candidate = "$current ${words[i]}"
+            if (paint.measureText(candidate) <= maxWidth || lines.size >= maxLines - 1) {
+                current.append(' ').append(words[i])
+            } else {
+                lines.add(current.toString())
+                current = StringBuilder(words[i])
+            }
+        }
+        lines.add(current.toString())
+        return lines
     }
 
     private fun drawTeardropHandle(canvas: Canvas, tipX: Float, tipY: Float, dragging: Boolean) {
@@ -419,7 +655,12 @@ class MathDisplayView(context: Context) : View(context) {
         )
         teardropPath.close()
 
-        handleFillPaint.color = if (dragging) 0xFFC7A4FF.toInt() else Theme.ACCENT_PURPLE
+        handleFillPaint.color = if (dragging) {
+            Theme.blend(Theme.ACCENT_PURPLE, if (Theme.IS_LIGHT) Color.BLACK else Color.WHITE, 0.22f)
+        } else {
+            Theme.ACCENT_PURPLE
+        }
+        handleHaloPaint.color = Theme.DISPLAY_CARD
         canvas.drawPath(teardropPath, handleFillPaint)
         canvas.drawPath(teardropPath, handleHaloPaint)
         canvas.drawCircle(tipX, centerY + r * 0.08f, r * 0.28f, handleDotPaint)
@@ -429,7 +670,7 @@ class MathDisplayView(context: Context) : View(context) {
         if (isError) {
             if (event.actionMasked == MotionEvent.ACTION_DOWN) return true
             if (event.actionMasked == MotionEvent.ACTION_UP) {
-                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                Theme.performHaptic(this, HapticFeedbackConstants.CLOCK_TICK)
                 onSetCursor?.invoke(cursor.slotId, cursor.offset)
                 return true
             }
@@ -460,7 +701,7 @@ class MathDisplayView(context: Context) : View(context) {
                 if (onHandle) {
                     parent?.requestDisallowInterceptTouchEvent(true)
                     dragMode = DragMode.HANDLE_DRAG
-                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    Theme.performHaptic(this, HapticFeedbackConstants.CLOCK_TICK)
                     resetBlinkSolid()
                     invalidate()
                 } else {
@@ -499,6 +740,9 @@ class MathDisplayView(context: Context) : View(context) {
                     } else {
                         DragMode.PAN
                     }
+                    if (dragMode == DragMode.DIRECT_SCRUB) {
+                        resetBlinkSolid()
+                    }
                 }
 
                 when (dragMode) {
@@ -531,15 +775,16 @@ class MathDisplayView(context: Context) : View(context) {
                     val contentY = event.y - (layoutOriginY - scrollOffsetY)
                     val hit = res.hitTest(contentX, contentY)
                     if (hit != null) {
-                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        Theme.performHaptic(this, HapticFeedbackConstants.CLOCK_TICK)
                         onSetCursor?.invoke(hit.slotId, hit.offset)
                     } else if (compactMode && currentSlot.slotId >= 0) {
-                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        Theme.performHaptic(this, HapticFeedbackConstants.CLOCK_TICK)
                         onSetCursor?.invoke(currentSlot.slotId, currentSlot.nodes.size)
                     }
                 }
                 dragMode = DragMode.NONE
                 didLongPress = false
+                updateBlinkState(resetSolid = true)
                 invalidate()
                 return true
             }
@@ -557,7 +802,7 @@ class MathDisplayView(context: Context) : View(context) {
         if (hit.slotId != lastDispatchedSlot || hit.offset != lastDispatchedOffset) {
             lastDispatchedSlot = hit.slotId
             lastDispatchedOffset = hit.offset
-            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            Theme.performHaptic(this, HapticFeedbackConstants.CLOCK_TICK)
             onSetCursor?.invoke(hit.slotId, hit.offset)
         }
     }
@@ -584,7 +829,7 @@ class MathDisplayView(context: Context) : View(context) {
  * Right-aligned native 2D result row supporting:
  * 1. Full high-contrast result with tap-to-copy, copy icon, horizontal pan, and S<=>D chip.
  * 2. Instant Live Preview while typing (`cursor.visible && hasPreview`), rendered at ~82% scale
- *    in sleek muted `#8D84AD`.
+ *    in sleek muted `Theme.TEXT_PREVIEW`.
  */
 class MathResultView(context: Context) : View(context) {
 
@@ -627,7 +872,7 @@ class MathResultView(context: Context) : View(context) {
         if (rowPressed && !downInSd && !panning && showingFinalResult && outputCopyText.isNotEmpty() && onLongPressCopy != null) {
             didLongPress = true
             rowPressed = false
-            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            Theme.performHaptic(this, HapticFeedbackConstants.LONG_PRESS)
             invalidate()
             onLongPressCopy?.invoke(
                 outputCopyText,
@@ -656,12 +901,20 @@ class MathResultView(context: Context) : View(context) {
     }
     private val pressOverlayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0x18B48AFF
+        color = Theme.withAlpha(Theme.ACCENT_PURPLE, 0x18)
     }
     private val scratchRect = RectF()
     private val scratchPath = Path()
 
     private fun dp(v: Float): Float = v * density
+
+    fun applyTheme() {
+        engine.refreshTheme()
+        copyIconPaint.color = Theme.TEXT_MUTED
+        pressOverlayPaint.color = Theme.withAlpha(Theme.ACCENT_PURPLE, if (Theme.IS_LIGHT) 0x16 else 0x1A)
+        recomputeLayout()
+        invalidate()
+    }
 
     override fun onDetachedFromWindow() {
         removeCallbacks(longPressCopyRunnable)
@@ -764,6 +1017,7 @@ class MathResultView(context: Context) : View(context) {
         if (showControls) {
             val iconCx = dp(20f)
             val iconCy = h * 0.5f
+            copyIconPaint.color = Theme.TEXT_MUTED
             drawCopyIcon(canvas, iconCx, iconCy, dp(6.2f))
 
             val chipLeft = dp(33f)
@@ -774,7 +1028,7 @@ class MathResultView(context: Context) : View(context) {
             sdChipVisible = true
 
             chipBgPaint.color = when {
-                sdChipPressed -> 0x55B48AFF
+                sdChipPressed -> Theme.withAlpha(Theme.ACCENT_PURPLE, 0x55)
                 isFractionOutput -> Theme.ACCENT_PURPLE_SOFT
                 else -> Theme.PILL_IDLE_BG
             }
@@ -873,7 +1127,7 @@ class MathResultView(context: Context) : View(context) {
                 didLongPress = false
                 invalidate()
                 if (!wasPan && !wasLong) {
-                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                     if (wasSd) {
                         onToggleSd?.invoke()
                     } else {
@@ -921,9 +1175,11 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
     private val rowsContainer: LinearLayout
     private val scrollView: ScrollView
 
+    private var hasActiveContent: Boolean = false
     private var lastSolutions: List<SolutionItem> = emptyList()
     private var lastNote: String = ""
     private var lastIsExact: Boolean = true
+    private var lastPreferDecimals: Boolean = false
     private var lastOutputLatex: String = ""
     private var lastOutputTypst: String = ""
 
@@ -952,7 +1208,7 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(it, HapticFeedbackConstants.KEYBOARD_TAP)
                 onToggleSd?.invoke()
             }
         }
@@ -978,8 +1234,14 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
         addView(scrollView, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
     }
 
+    fun applyTheme() {
+        if (!hasActiveContent) return
+        renderContent(resetScroll = false)
+    }
+
     fun updateState(state: EngineState) {
         if (!state.hasEquationOutput) {
+            hasActiveContent = false
             lastSolutions = emptyList()
             lastNote = ""
             lastOutputLatex = ""
@@ -989,26 +1251,40 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
         }
 
         val showExact = state.isFractionOutput
-        val changed = state.solutions != lastSolutions ||
+        val changed = !hasActiveContent ||
+            state.solutions != lastSolutions ||
             state.solutionNote != lastNote ||
             showExact != lastIsExact ||
+            state.indicators.preferDecimals != lastPreferDecimals ||
             state.outputCopyLatex != lastOutputLatex ||
             state.outputCopyTypst != lastOutputTypst
         if (!changed) return
 
         val solutionsChanged = state.solutions != lastSolutions || state.solutionNote != lastNote
+        hasActiveContent = true
         lastSolutions = state.solutions
         lastNote = state.solutionNote
         lastIsExact = showExact
+        lastPreferDecimals = state.indicators.preferDecimals
         lastOutputLatex = state.outputCopyLatex
         lastOutputTypst = state.outputCopyTypst
 
-        val hasComplex = state.solutions.any { it.isComplex } ||
-            state.solutionNote.contains("complej", ignoreCase = true)
-        val isNoSolution = state.solutionNote.contains("Sin solución", ignoreCase = true)
+        renderContent(resetScroll = solutionsChanged)
+    }
 
-        if (state.solutionNote.isNotEmpty()) {
-            noteBadge.text = state.solutionNote
+    private fun renderContent(resetScroll: Boolean) {
+        val solutions = lastSolutions
+        val note = lastNote
+        val showExact = lastIsExact
+        val fullLatex = lastOutputLatex
+        val fullTypst = lastOutputTypst
+
+        val hasComplex = solutions.any { it.isComplex } ||
+            note.contains("complej", ignoreCase = true)
+        val isNoSolution = note.contains("Sin solución", ignoreCase = true)
+
+        if (note.isNotEmpty()) {
+            noteBadge.text = note
             noteBadge.setPadding(dpInt(8f), dpInt(3f), dpInt(8f), dpInt(3f))
             when {
                 hasComplex -> {
@@ -1025,8 +1301,8 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
                 }
             }
             noteBadge.visibility = VISIBLE
-        } else if (state.solutions.isNotEmpty()) {
-            noteBadge.text = if (state.solutions.size == 1) "Solución" else "Soluciones"
+        } else if (solutions.isNotEmpty()) {
+            noteBadge.text = if (solutions.size == 1) "Solución" else "Soluciones"
             noteBadge.setTextColor(Theme.TEXT_MUTED)
             noteBadge.background = null
             noteBadge.setPadding(dpInt(2f), dpInt(2f), dpInt(4f), dpInt(2f))
@@ -1035,7 +1311,7 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
             noteBadge.visibility = GONE
         }
 
-        if (state.solutions.isNotEmpty()) {
+        if (solutions.isNotEmpty()) {
             sdChip.visibility = VISIBLE
             sdChip.setTextColor(if (showExact) Theme.ACCENT_PURPLE else Theme.TEXT_SECONDARY)
             sdChip.background = Theme.roundedDrawable(
@@ -1049,9 +1325,9 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
         }
 
         rowsContainer.removeAllViews()
-        if (state.solutions.isEmpty() && state.solutionNote.isNotEmpty()) {
+        if (solutions.isEmpty() && note.isNotEmpty()) {
             val statusCard = TextView(context).apply {
-                text = state.solutionNote
+                text = note
                 typeface = AppFonts.sansMedium
                 setTextColor(if (isNoSolution) Theme.ERROR_TEXT else Theme.TEXT_PRIMARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -1063,34 +1339,30 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
                     strokeWidthPx = dpInt(1f),
                     strokeColor = if (isNoSolution) Theme.ERROR_BORDER else Theme.CARD_BORDER
                 )
-                if (state.outputCopyLatex.isNotEmpty() || state.outputCopyTypst.isNotEmpty()) {
+                if (fullLatex.isNotEmpty() || fullTypst.isNotEmpty()) {
                     isClickable = true
                     isLongClickable = true
                     setOnLongClickListener {
-                        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                        onLongPressCopy?.invoke(
-                            state.solutionNote,
-                            state.outputCopyLatex,
-                            state.outputCopyTypst
-                        )
+                        Theme.performHaptic(it, HapticFeedbackConstants.LONG_PRESS)
+                        onLongPressCopy?.invoke(note, fullLatex, fullTypst)
                         true
                     }
                 }
             }
             rowsContainer.addView(statusCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         } else {
-            for (idx in state.solutions.indices) {
-                val sol = state.solutions[idx]
+            for (idx in solutions.indices) {
+                val sol = solutions[idx]
                 rowsContainer.addView(
-                    createSolutionRow(idx, sol, showExact, state.outputCopyLatex, state.outputCopyTypst),
+                    createSolutionRow(idx, sol, showExact, fullLatex, fullTypst),
                     LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                        if (idx < state.solutions.lastIndex) bottomMargin = dpInt(5f)
+                        if (idx < solutions.lastIndex) bottomMargin = dpInt(5f)
                     }
                 )
             }
         }
 
-        if (solutionsChanged) {
+        if (resetScroll) {
             scrollView.scrollTo(0, 0)
         }
     }
@@ -1120,11 +1392,11 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(it, HapticFeedbackConstants.KEYBOARD_TAP)
                 onCopyText?.invoke(copyText)
             }
             setOnLongClickListener {
-                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                Theme.performHaptic(it, HapticFeedbackConstants.LONG_PRESS)
                 onLongPressCopy?.invoke(copyText, copyLatex, copyTypst)
                 true
             }
@@ -1155,11 +1427,11 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
             setSlot(slotToShow)
             isClickable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(it, HapticFeedbackConstants.KEYBOARD_TAP)
                 onCopyText?.invoke(copyText)
             }
             setOnLongClickListener {
-                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                Theme.performHaptic(it, HapticFeedbackConstants.LONG_PRESS)
                 onLongPressCopy?.invoke(copyText, copyLatex, copyTypst)
                 true
             }
@@ -1194,7 +1466,7 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                Theme.performHaptic(it, HapticFeedbackConstants.KEYBOARD_TAP)
                 onUseAsAns?.invoke(index)
             }
         }
@@ -1212,29 +1484,74 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
 
 /**
  * Compact read-only 2D math view reused inside Equation Solutions, Linear Systems, and Visual History cards.
+ * Shares a thread-local weak-cached `MathLayoutEngine` per (density, fontScale) to avoid per-card allocations.
  */
 class MiniMathView(
     context: Context,
     private val textSizeSp: Float = 15f,
-    private val textColor: Int = Theme.TEXT_PRIMARY,
+    textColor: Int = Theme.TEXT_PRIMARY,
     private val rightAlign: Boolean = false
 ) : View(context) {
 
-    private val engine = MathLayoutEngine(context)
+    private enum class ColorRole { PRIMARY, RESULT, SECONDARY, CUSTOM }
+
+    companion object {
+        private val engineCache = object : ThreadLocal<HashMap<Long, WeakReference<MathLayoutEngine>>>() {
+            override fun initialValue(): HashMap<Long, WeakReference<MathLayoutEngine>> = HashMap(2)
+        }
+
+        private fun sharedEngine(context: Context): MathLayoutEngine {
+            val dm = context.resources.displayMetrics
+            val minSpPx = Theme.sp(context, 10.5f)
+            val key = (dm.density.toRawBits().toLong() shl 32) or
+                (minSpPx.toRawBits().toLong() and 0xFFFFFFFFL)
+            val map = engineCache.get()!!
+            val existing = map[key]?.get()
+            if (existing != null) return existing
+            val created = MathLayoutEngine(context.applicationContext ?: context)
+            map[key] = WeakReference(created)
+            return created
+        }
+    }
+
+    private val colorRole: ColorRole = when (textColor) {
+        Theme.TEXT_RESULT -> ColorRole.RESULT
+        Theme.TEXT_SECONDARY -> ColorRole.SECONDARY
+        Theme.TEXT_PRIMARY -> ColorRole.PRIMARY
+        else -> ColorRole.CUSTOM
+    }
+
+    private var currentTextColor: Int = textColor
     private var slot: SlotNode = SlotNode.EMPTY
     private var layoutResult: MathLayoutResult? = null
     private val baseTextSizePx = Theme.sp(context, textSizeSp)
 
+    private fun getEngine(): MathLayoutEngine = sharedEngine(context)
+
     fun setSlot(newSlot: SlotNode) {
         slot = newSlot
-        layoutResult = engine.layout(slot, baseTextSizePx, textColor, rightAlign = rightAlign, recordTargets = false)
+        layoutResult = getEngine().layout(slot, baseTextSizePx, currentTextColor, rightAlign = rightAlign, recordTargets = false)
+        requestLayout()
+        invalidate()
+    }
+
+    fun applyTheme(newTextColor: Int? = null) {
+        currentTextColor = newTextColor ?: when (colorRole) {
+            ColorRole.RESULT -> Theme.TEXT_RESULT
+            ColorRole.SECONDARY -> Theme.TEXT_SECONDARY
+            ColorRole.PRIMARY -> Theme.TEXT_PRIMARY
+            ColorRole.CUSTOM -> currentTextColor
+        }
+        val eng = getEngine()
+        eng.refreshTheme()
+        layoutResult = eng.layout(slot, baseTextSizePx, currentTextColor, rightAlign = rightAlign, recordTargets = false)
         requestLayout()
         invalidate()
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val availW = MeasureSpec.getSize(widthMeasureSpec)
-        val res = layoutResult ?: engine.layout(slot, baseTextSizePx, textColor, rightAlign = rightAlign, recordTargets = false).also {
+        val res = layoutResult ?: getEngine().layout(slot, baseTextSizePx, currentTextColor, rightAlign = rightAlign, recordTargets = false).also {
             layoutResult = it
         }
         val measuredW = when (MeasureSpec.getMode(widthMeasureSpec)) {
@@ -1267,7 +1584,7 @@ class MiniMathView(
         if (scale < 1f) {
             canvas.scale(scale, scale)
         }
-        engine.draw(canvas, res, 0f, 0f, activeSlotId = -1)
+        getEngine().draw(canvas, res, 0f, 0f, activeSlotId = -1)
         canvas.restore()
     }
 }
