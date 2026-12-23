@@ -143,6 +143,7 @@ fn collect_expr_unknowns(expr: &Expr, present: &mut [bool; 4]) {
         | Expr::Mod(a, b)
         | Expr::Ncr(a, b)
         | Expr::Npr(a, b)
+        | Expr::Polar(a, b)
         | Expr::Pow(a, b)
         | Expr::NthRoot(a, b)
         | Expr::LogN(a, b) => {
@@ -192,6 +193,7 @@ fn expr_has_any_unknown(expr: &Expr, unknowns: &[VarKind]) -> bool {
         | Expr::Mod(a, b)
         | Expr::Ncr(a, b)
         | Expr::Npr(a, b)
+        | Expr::Polar(a, b)
         | Expr::Pow(a, b)
         | Expr::NthRoot(a, b)
         | Expr::LogN(a, b) => {
@@ -224,6 +226,7 @@ fn expr_has_binder_free_unknown(expr: &Expr, unknowns: &[VarKind]) -> bool {
         | Expr::Mod(a, b)
         | Expr::Ncr(a, b)
         | Expr::Npr(a, b)
+        | Expr::Polar(a, b)
         | Expr::Pow(a, b)
         | Expr::NthRoot(a, b)
         | Expr::LogN(a, b) => {
@@ -405,6 +408,7 @@ fn extract_affine_rat(
         | Expr::Mod(_, _)
         | Expr::Ncr(_, _)
         | Expr::Npr(_, _)
+        | Expr::Polar(_, _)
         | Expr::NthRoot(_, _)
         | Expr::LogN(_, _)
         | Expr::Abs(_)
@@ -571,6 +575,7 @@ fn extract_affine_f64(
         | Expr::Mod(_, _)
         | Expr::Ncr(_, _)
         | Expr::Npr(_, _)
+        | Expr::Polar(_, _)
         | Expr::NthRoot(_, _)
         | Expr::LogN(_, _)
         | Expr::Abs(_)
@@ -772,6 +777,10 @@ fn substitute_expr(expr: &Expr, map: &dyn Fn(VarKind) -> Option<Expr>) -> Expr {
             Box::new(substitute_expr(b, map)),
         ),
         Expr::Mod(a, b) => Expr::Mod(
+            Box::new(substitute_expr(a, map)),
+            Box::new(substitute_expr(b, map)),
+        ),
+        Expr::Polar(a, b) => Expr::Polar(
             Box::new(substitute_expr(a, map)),
             Box::new(substitute_expr(b, map)),
         ),
@@ -1095,6 +1104,7 @@ fn extract_biv_quad(
         | Expr::Mod(_, _)
         | Expr::Ncr(_, _)
         | Expr::Npr(_, _)
+        | Expr::Polar(_, _)
         | Expr::NthRoot(_, _)
         | Expr::LogN(_, _)
         | Expr::Abs(_)

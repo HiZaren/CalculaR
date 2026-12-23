@@ -14,6 +14,7 @@ pub enum OpKind {
     Mod,
     Ncr,
     Npr,
+    PolarAngle,
 }
 
 impl OpKind {
@@ -26,6 +27,7 @@ impl OpKind {
             OpKind::Mod => "mod",
             OpKind::Ncr => "nCr",
             OpKind::Npr => "nPr",
+            OpKind::PolarAngle => "∠",
         }
     }
 
@@ -38,6 +40,7 @@ impl OpKind {
             OpKind::Mod => "mod",
             OpKind::Ncr => "nCr",
             OpKind::Npr => "nPr",
+            OpKind::PolarAngle => "angle",
         }
     }
 
@@ -50,6 +53,7 @@ impl OpKind {
             "mod" => Some(OpKind::Mod),
             "nCr" => Some(OpKind::Ncr),
             "nPr" => Some(OpKind::Npr),
+            "angle" => Some(OpKind::PolarAngle),
             _ => None,
         }
     }

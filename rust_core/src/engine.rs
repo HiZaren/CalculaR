@@ -363,7 +363,12 @@ impl CalculatorEngine {
             "toggle_calc_mode" => {
                 self.calc_mode = match self.calc_mode {
                     CalcMode::Comp => CalcMode::Cmplx,
-                    CalcMode::Cmplx => CalcMode::Comp,
+                    CalcMode::Cmplx => {
+                        if self.format_mode == FormatMode::Polar {
+                            self.format_mode = self.default_format_mode();
+                        }
+                        CalcMode::Comp
+                    }
                 };
             }
             "toggle_sd" => {
@@ -1121,6 +1126,9 @@ impl CalculatorEngine {
         if let Some(cm) = val.get("calcMode").and_then(|v| v.as_str()) {
             if let Some(mode) = CalcMode::from_str(cm) {
                 self.calc_mode = mode;
+                if mode == CalcMode::Comp && self.format_mode == FormatMode::Polar {
+                    self.format_mode = self.default_format_mode();
+                }
             }
         }
         if let Some(am) = val.get("angleMode").and_then(|v| v.as_str()) {
@@ -1180,11 +1188,21 @@ impl CalculatorEngine {
     }
 
     fn toggle_sd(&mut self) {
-        self.format_mode = if self.format_mode == FormatMode::Fraction {
-            FormatMode::Decimal
+        if self.calc_mode == CalcMode::Cmplx {
+            if self.is_current_result_numeric() {
+                self.format_mode = if self.format_mode == FormatMode::Polar {
+                    self.default_format_mode()
+                } else {
+                    FormatMode::Polar
+                };
+            }
         } else {
-            FormatMode::Fraction
-        };
+            self.format_mode = if self.format_mode == FormatMode::Fraction {
+                FormatMode::Decimal
+            } else {
+                FormatMode::Fraction
+            };
+        }
     }
 
     fn handle_error_key(&mut self, key_code: &str) {
@@ -1295,6 +1313,7 @@ impl CalculatorEngine {
                         | "key_mod"
                         | "key_ncr"
                         | "key_npr"
+                        | "key_polar_angle"
                         | "key_frac"
                         | "key_pow2"
                         | "key_pow3"
@@ -1469,13 +1488,24 @@ impl CalculatorEngine {
                 "key_Ans" => Some("key_e"),
                 "key_log" => Some("key_logn"),
                 "key_rparen" => Some("key_deg"),
-                "key_lparen" => Some("key_perc"),
+                "key_lparen" => {
+                    if self.calc_mode == CalcMode::Cmplx {
+                        Some("key_abs")
+                    } else {
+                        Some("key_perc")
+                    }
+                }
                 "key_sqrt" => Some("key_sqrt3"),
                 "key_pow2" => Some("key_pow3"),
                 "key_pown" => Some("key_sqrtn"),
                 "key_pow_minus1" => Some("key_faculty"),
                 "key_integ" => Some("key_deriv"),
                 "key_sum" => Some("key_prod"),
+                "key_abs" => Some("key_mod"),
+                "key_i" => Some("key_polar_angle"),
+                "key_arg" => Some("key_conj"),
+                "key_re" => Some("key_im"),
+                "key_equals" => Some("key_eq_sign"),
                 "key_ln" => Some("key_epow"),
                 "key_sin" => Some("key_sin_minus1"),
                 "key_cos" => Some("key_cos_minus1"),
@@ -1526,6 +1556,7 @@ impl CalculatorEngine {
             "key_mod" => doc.insert_leaf(Node::Op(OpKind::Mod)),
             "key_ncr" => doc.insert_leaf(Node::Op(OpKind::Ncr)),
             "key_npr" => doc.insert_leaf(Node::Op(OpKind::Npr)),
+            "key_polar_angle" => doc.insert_leaf(Node::Op(OpKind::PolarAngle)),
             "key_eq_sign" => doc.insert_eq(),
             "key_lparen" => doc.insert_leaf(Node::LParen),
             "key_rparen" => doc.insert_leaf(Node::RParen),

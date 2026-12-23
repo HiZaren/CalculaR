@@ -14,7 +14,7 @@ CalculaR es una calculadora científica para Android que aprovecha los gestos y 
 - **Gestos directos, sin tecla `SHIFT`.** Desliza hacia arriba sobre una tecla (o mantén pulsado) para acceder a su segunda función, con `Σ□` / `Π□` directamente en el teclado y un menú flotante `f(x)` para funciones avanzadas. Un tutorial interactivo te lo enseña la primera vez (repetible en **Ajustes → Tutorial interactivo de gestos**).
 - **Resuelve ecuaciones.** Pulsa `x` e `=`: soluciones exactas hasta grado 4 (con radicales y raíces complejas en modo `CMPLX`) y resolución numérica para el resto.
 - **Resuelve sistemas de ecuaciones.** De 2 a 4 ecuaciones, en cualquier orden: lineales (exactos o numéricos) y no lineales de 2 variables, con guardado en historial y botones `→ Ans` directos en cada solución.
-- **Álgebra, combinatoria y números complejos.** Incluye `Σ`, `Π`, `|x|`, resto (`mod`), combinaciones (`nCr`), permutaciones (`nPr`), funciones hiperbólicas y herramientas complejas (`arg`, `conj`, `Re`, `Im`) con representación en forma polar (`r∠θ`).
+- **Álgebra, combinatoria y números complejos.** Incluye `Σ`, `Π`, `|x|`, resto (`mod`), combinaciones (`nCr`), permutaciones (`nPr`), funciones hiperbólicas y cálculos complejos en forma imaginaria (`a+bi`) y polar (`r∠θ`, p. ej. `5∠30 + 2∠-45`) con `arg`, `conj`, `Re` e `Im`.
 - **Tabla de valores y gráfica interactiva `f(x)`.** Visualiza expresiones o ecuaciones de `x` con gráfica 2D táctil (desplazamiento, zoom con pellizco y detección de raíces) junto a una tabla configurable (`Inicio`, `Fin`, `Paso`).
 - **Copia tus cálculos donde los necesites.** Resultado como texto normal, **LaTeX** o **Typst**, y pega expresiones o sistemas escritos en cualquiera de esos formatos.
 - **Herramientas científicas.** 40 constantes físicas actualizadas (SI 2019 / CODATA) con búsqueda instantánea, variables, vista previa en vivo e historial visual (incluyendo sistemas resueltos).
@@ -32,7 +32,7 @@ Los APK de release requieren Android con arquitectura ARM (`arm64-v8a` o `armeab
 ## Cómo se usa
 
 ### Resolver una ecuación
-Escribe `x^2 - 5x + 6 = 0` usando las teclas `x` e `=` y obtén `x = 2` y `x = 3`.
+Escribe `x^2 - 5x + 6 = 0` usando la tecla `x` y deslizando hacia arriba (o manteniendo pulsado) en `=` para insertar `= ec.`, y obtén `x = 2` y `x = 3`.
 
 ### Resolver un sistema
 Introduce las ecuaciones en cualquier orden, por ejemplo:
@@ -44,13 +44,17 @@ x - y = 1
 
 y obtén `x = 2`, `y = 1`. Puedes enviar cualquier solución a `Ans` con un toque (`→ Ans`) y volver a recuperar el sistema resuelto desde el **Historial**. También puedes **pegar** un sistema ya escrito en LaTeX (`\begin{cases} ... \end{cases}`), en Typst (`cases(...)`) o en varias líneas con `=`.
 
-### Menú `f(x)`, combinatoria, forma polar y gráfica/tabla
-Pulsa la píldora `f(x)` sobre el teclado para acceder a:
-- **Hiperbólicas:** `sinh`, `cosh`, `tanh` y sus inversas.
-- **Álgebra y combinatoria:** valor absoluto `|□|`, `mod`, `nCr`, `nPr` y el visor **Gráfica / Tabla `f(x)`** para explorar la expresión actual (o `LHS - RHS` si es una ecuación).
-- **Complejos (en modo `CMPLX`):** `arg`, `conj`, `Re`, `Im` y conmutador a forma polar `r∠θ`.
+### Números complejos y forma polar (`r∠θ`)
+Al activar el modo `CMPLX`, la fila superior del teclado científico se adapta automáticamente con acento cian:
+- **`i / ∠`** (arriba a la izquierda): toque para `i`, deslizamiento hacia arriba o pulsación larga para el operador polar `∠`. Admite expresiones mixtas estilo Casio usando la unidad angular activa (`DEG`/`RAD`/`GRA`), como `(3 + 4i) + 5∠30`, `5∠-90` o `2 × 5∠45°`, y también pegado en texto (`5∠30°`), LaTeX (`\angle`) o Typst (`angle`).
+- **`arg / conj`** y **`Re / Im`** en acceso directo.
+- **`( / |□|`**: desliza hacia arriba en `(` para calcular el módulo `|□|`.
+- **Conmutador `r∠θ` en el resultado:** en modo `CMPLX`, el botón izquierdo del resultado (antes `S⇔D`) pasa a ser `r∠θ` y alterna en 2 estados entre la forma imaginaria `a+bi` (respetando tu preferencia de fracción/decimal en Ajustes) y la forma polar `r∠θ`.
 
-Los sumatorios (`Σ□`) y productorios (`Π□`) se introducen directamente desde la primera tecla del bloque científico (toque para `Σ□`, deslizamiento hacia arriba o pulsación larga para `Π□`).
+### Menú `f(x)`, combinatoria y gráfica/tabla
+Pulsa la píldora `f(x)` sobre el teclado para acceder sin duplicados a:
+- **En `COMP`:** hiperbólicas (`sinh`, `cosh`, `tanh` e inversas), `nCr`, `nPr` y **Gráfica / Tabla `f(x)`**. En el teclado principal tienes `Σ□/Π□`, `∫□/d/dx` y `|□|/mod`.
+- **En `CMPLX`:** además de hiperbólicas, combinatoria y gráfica, recupera las funciones desplazadas del teclado (`Σ□`, `Π□`, `∫□`, `d/dx`, `%` y `mod`).
 
 ### Copiar a LaTeX o Typst
 - **Toque rápido** sobre el resultado (o en `Copiar` del historial): copia solo el resultado en texto plano.
@@ -150,7 +154,7 @@ CalculaR/
 - Al subir un tag `vX.Y.Z`, el workflow [release.yml](.github/workflows/release.yml) ejecuta `cargo clippy`, los tests de Rust, compila las librerías nativas, ejecuta `./gradlew testDebugUnitTest`, compila y firma el APK de release con los secrets del repositorio (`CALCULAR_KEYSTORE_BASE64`, `CALCULAR_KEYSTORE_PASSWORD`, `CALCULAR_KEY_ALIAS`, `CALCULAR_KEY_PASSWORD`) y publica un Release con el APK, su SHA-256 y las notas de [CHANGELOG.md](CHANGELOG.md).
 
 ```bash
-git tag v3.2.0 && git push origin v3.2.0
+git tag v3.2.1 && git push origin v3.2.1
 ```
 
 > No incluyas archivos `.jks`, `.keystore`, `keystore.properties` ni contraseñas reales en el repositorio.

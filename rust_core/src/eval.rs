@@ -158,6 +158,7 @@ pub enum Expr {
     Mod(Box<Expr>, Box<Expr>),
     Ncr(Box<Expr>, Box<Expr>),
     Npr(Box<Expr>, Box<Expr>),
+    Polar(Box<Expr>, Box<Expr>),
     Pow(Box<Expr>, Box<Expr>),
     NthRoot(Box<Expr>, Box<Expr>),
     LogN(Box<Expr>, Box<Expr>),
@@ -504,7 +505,7 @@ impl Parser {
     /// Combinatorics (`nCr`, `nPr`) binds tighter than `×`/`÷`/`mod` so
     /// `5 nCr 2 ÷ 10 nCr 2 = (5 nCr 2) ÷ (10 nCr 2) = 2/9`.
     fn parse_comb(&mut self) -> Result<Expr, MathError> {
-        let mut lhs = self.parse_implicit_mul()?;
+        let mut lhs = self.parse_polar()?;
         while let Some(Token::Op(op @ (OpKind::Ncr | OpKind::Npr))) = self.peek().copied_op() {
             self.pos += 1;
             let rhs = self.parse_unary()?;
@@ -515,6 +516,35 @@ impl Parser {
             };
         }
         Ok(lhs)
+    }
+
+    /// Polar operator (`r∠θ`) binds tighter than `×`/`÷`/`+`/`-`/`nCr`/`nPr`
+    /// and looser than implicit multiplication (`5∠2π` = `5∠(2π)`).
+    /// Non-associative: chained `5∠30∠45` is rejected as a syntax error.
+    fn parse_polar(&mut self) -> Result<Expr, MathError> {
+        let lhs = self.parse_implicit_mul()?;
+        if let Some(Token::Op(OpKind::PolarAngle)) = self.peek().copied_op() {
+            self.pos += 1;
+            let rhs = self.parse_polar_angle_rhs()?;
+            if matches!(self.peek().copied_op(), Some(Token::Op(OpKind::PolarAngle))) {
+                return Err(MathError::Syntax);
+            }
+            return Ok(Expr::Polar(Box::new(lhs), Box::new(rhs)));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_polar_angle_rhs(&mut self) -> Result<Expr, MathError> {
+        if let Some(Token::Op(OpKind::Plus)) = self.peek().copied_op() {
+            self.pos += 1;
+            return self.parse_polar_angle_rhs();
+        }
+        if let Some(Token::Op(OpKind::Minus)) = self.peek().copied_op() {
+            self.pos += 1;
+            let inner = self.parse_polar_angle_rhs()?;
+            return Ok(Expr::Neg(Box::new(inner)));
+        }
+        self.parse_implicit_mul()
     }
 
     fn parse_implicit_mul(&mut self) -> Result<Expr, MathError> {
@@ -667,6 +697,20 @@ fn eval_expr_inner(
             .ncr(eval_expr_inner(b, env, bindings, budget)?),
         Expr::Npr(a, b) => eval_expr_inner(a, env, bindings, budget)?
             .npr(eval_expr_inner(b, env, bindings, budget)?),
+        Expr::Polar(r_expr, theta_expr) => {
+            let r = eval_expr_inner(r_expr, env, bindings, budget)?.clean_tiny();
+            let theta = eval_expr_inner(theta_expr, env, bindings, budget)?.clean_tiny();
+            if !r.re.is_finite() || !theta.re.is_finite() || r.im != 0.0 || theta.im != 0.0 {
+                return Err(MathError::Calc);
+            }
+            let cos_t = Complex::real(theta.re).cos(env.angle_mode)?.re;
+            let sin_t = Complex::real(theta.re).sin(env.angle_mode)?.re;
+            let res = Complex::new(r.re * cos_t, r.re * sin_t).clean_tiny();
+            if !res.is_finite() {
+                return Err(MathError::Calc);
+            }
+            Ok(res)
+        }
         Expr::Pow(b, e) => eval_expr_inner(b, env, bindings, budget)?
             .pow(eval_expr_inner(e, env, bindings, budget)?),
         Expr::NthRoot(n, x) => Complex::nth_root_complex(

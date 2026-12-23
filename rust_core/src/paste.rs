@@ -329,6 +329,7 @@ fn preprocess(raw: &str) -> String {
     s = replace_single_brace_cmd(&s, "\\mathrm", true);
     s = replace_single_brace_cmd(&s, "\\text", false);
     s = replace_single_brace_cmd(&s, "\\operatorname", true);
+    s = s.replace("\"rad\"", " ").replace("\"gra\"", " ");
     s = s.replace('~', " ");
     s
 }
@@ -780,6 +781,24 @@ impl ExprParser {
                 out.push(Node::Degree);
                 continue;
             }
+            if ch == '∠' {
+                self.pos += 1;
+                out.push(Node::Op(OpKind::PolarAngle));
+                continue;
+            }
+            if ch.is_ascii_alphabetic()
+                && !out.is_empty()
+                && !matches!(out.last(), Some(Node::Op(_) | Node::Eq | Node::LParen))
+            {
+                let save = self.pos;
+                let word = self.read_word();
+                if (word.eq_ignore_ascii_case("rad") || word.eq_ignore_ascii_case("gra"))
+                    && !matches!(self.peek(), Some('('))
+                {
+                    continue;
+                }
+                self.pos = save;
+            }
 
             let atom = self.parse_atom(depth + 1)?;
             if atom.is_empty() {
@@ -1216,6 +1235,7 @@ impl ExprParser {
             "times" | "cdot" => Ok(vec![Node::Op(OpKind::Mul)]),
             "div" => Ok(vec![Node::Op(OpKind::Div)]),
             "bmod" | "mod" | "pmod" => Ok(vec![Node::Op(OpKind::Mod)]),
+            "angle" => Ok(vec![Node::Op(OpKind::PolarAngle)]),
             "plus" => Ok(vec![Node::Op(OpKind::Plus)]),
             "minus" => Ok(vec![Node::Op(OpKind::Minus)]),
             "circ" => Ok(vec![Node::Degree]),
@@ -1644,6 +1664,7 @@ impl ExprParser {
             "times" | "dot" => return Ok(vec![Node::Op(OpKind::Mul)]),
             "div" => return Ok(vec![Node::Op(OpKind::Div)]),
             "mod" => return Ok(vec![Node::Op(OpKind::Mod)]),
+            "angle" => return Ok(vec![Node::Op(OpKind::PolarAngle)]),
             "ncr" => return Ok(vec![Node::Op(OpKind::Ncr)]),
             "npr" => return Ok(vec![Node::Op(OpKind::Npr)]),
             "plus" => return Ok(vec![Node::Op(OpKind::Plus)]),

@@ -452,6 +452,10 @@ fn nodes_to_latex(nodes: &[Node]) -> String {
                 out.push_str(" \\mathrm{nPr} ");
                 prev_is_atom = false;
             }
+            Node::Op(OpKind::PolarAngle) => {
+                out.push_str(" \\angle ");
+                prev_is_atom = false;
+            }
             Node::Eq => {
                 while open_parens > 0 {
                     out.push(')');
@@ -807,6 +811,10 @@ fn nodes_to_typst(nodes: &[Node]) -> String {
             }
             Node::Op(OpKind::Npr) => {
                 out.push_str(" nPr ");
+                prev_is_atom = false;
+            }
+            Node::Op(OpKind::PolarAngle) => {
+                out.push_str(" angle ");
                 prev_is_atom = false;
             }
             Node::Eq => {

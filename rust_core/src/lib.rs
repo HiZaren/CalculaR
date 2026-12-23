@@ -445,9 +445,24 @@ mod tests {
         );
         assert_eq!(copy_text(&st), "11-2i");
 
-        // S⇔D in complex decimal mode emits newline node between real and imaginary parts
-        let st = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
-        let has_newline = st
+        // S⇔D in CMPLX mode toggles directly between a+bi and polar r∠θ
+        let st_polar = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert_eq!(
+            st_polar.get("indicators").and_then(|i| i.get("polarOutput")).and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(copy_text(&st_polar).contains('∠'), "got {}", copy_text(&st_polar));
+
+        let st_back = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert_eq!(
+            st_back.get("indicators").and_then(|i| i.get("polarOutput")).and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(copy_text(&st_back), "11-2i");
+
+        // Decimal preference in complex mode emits newline node between real and imaginary parts
+        let st_dec = cmd(&mut eng, r#"{"cmd":"set_settings","preferDecimals":true}"#);
+        let has_newline = st_dec
             .get("outputSlot")
             .and_then(|s| s.get("nodes"))
             .and_then(|n| n.as_array())
@@ -2287,6 +2302,146 @@ mod tests {
         assert_eq!(copy_text(&st_off), "1+i");
         assert_eq!(
             st_off.get("indicators").and_then(|i| i.get("polarOutput")).and_then(|v| v.as_bool()),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn test_v321_polar_input_and_cmplx_sd() {
+        let mut eng = CalculatorEngine::new();
+        cmd(&mut eng, r#"{"cmd":"set_settings","calcMode":"CMPLX","angleMode":"Deg"}"#);
+
+        // Basic polar values in DEG (exact quadrant reduction)
+        let st = press(&mut eng, &["key_5", "key_polar_angle", "key_9", "key_0", "key_equals"]);
+        assert_eq!(copy_text(&st), "5i");
+        let st = press(&mut eng, &["key_5", "key_polar_angle", "key_1", "key_8", "key_0", "key_equals"]);
+        assert_eq!(copy_text(&st), "-5");
+        let st = press(&mut eng, &["key_5", "key_polar_angle", "key_minus", "key_9", "key_0", "key_equals"]);
+        assert_eq!(copy_text(&st), "-5i");
+        let st = press(&mut eng, &["key_sqrt", "key_2", "key_dir2", "key_polar_angle", "key_4", "key_5", "key_equals"]);
+        assert_eq!(copy_text(&st), "1+i");
+
+        // Mixed cartesian + polar arithmetic & precedence
+        let st = press(
+            &mut eng,
+            &["key_lparen", "key_3", "key_plus", "key_4", "key_i", "key_rparen", "key_plus", "key_5", "key_polar_angle", "key_0", "key_equals"],
+        );
+        assert_eq!(copy_text(&st), "8+4i");
+
+        let st = press(&mut eng, &["key_2", "key_x", "key_5", "key_polar_angle", "key_9", "key_0", "key_equals"]);
+        assert_eq!(copy_text(&st), "10i");
+
+        let st = press(
+            &mut eng,
+            &["key_6", "key_polar_angle", "key_6", "key_0", "key_div", "key_2", "key_polar_angle", "key_3", "key_0", "key_equals"],
+        );
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert_eq!(copy_text(&st_p), "3∠30°");
+        let _ = st;
+
+        // 5∠30 + 2∠-30 = 3.5*sqrt(3) + 1.5i -> check real/imag approximately via Re/Im
+        let st = press(
+            &mut eng,
+            &["key_5", "key_polar_angle", "key_3", "key_0", "key_plus", "key_2", "key_polar_angle", "key_minus", "key_3", "key_0", "key_equals"],
+        );
+        assert!(!st.get("isError").and_then(|v| v.as_bool()).unwrap_or(true));
+        let st_im = press(&mut eng, &["key_im", "key_Ans", "key_rparen", "key_equals"]);
+        assert_eq!(copy_text(&st_im), "3/2");
+
+        // Rad and Gra angle modes & explicit degree node
+        cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Rad"}"#);
+        let st = press(&mut eng, &["key_1", "key_polar_angle", "key_pi", "key_equals"]);
+        assert_eq!(copy_text(&st), "-1");
+        cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Gra"}"#);
+        let st = press(&mut eng, &["key_1", "key_polar_angle", "key_1", "key_0", "key_0", "key_equals"]);
+        assert_eq!(copy_text(&st), "i");
+        cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Deg"}"#);
+        let st = press(&mut eng, &["key_5", "key_polar_angle", "key_3", "key_0", "key_deg", "key_equals"]);
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert_eq!(copy_text(&st_p), "5∠30°");
+        let _ = st;
+
+        // Ans∠ continuation from ResultView
+        let st = press(&mut eng, &["key_2", "key_equals"]);
+        assert_eq!(copy_text(&st), "2");
+        let st = press(&mut eng, &["key_polar_angle", "key_9", "key_0", "key_equals"]);
+        assert_eq!(copy_text(&st), "2i");
+
+        // Shift mappings: SHIFT+i -> ∠, SHIFT+arg -> conj, SHIFT+re -> im, SHIFT+( -> |□| in CMPLX, SHIFT+= -> = ec.
+        let st = press(&mut eng, &["key_5", "key_shift", "key_i", "key_9", "key_0", "key_equals"]);
+        assert_eq!(copy_text(&st), "5i");
+        let st = press(&mut eng, &["key_shift", "key_arg", "key_3", "key_plus", "key_4", "key_i", "key_rparen", "key_equals"]);
+        assert_eq!(copy_text(&st), "3-4i");
+        let st = press(&mut eng, &["key_shift", "key_re", "key_3", "key_plus", "key_4", "key_i", "key_rparen", "key_equals"]);
+        assert_eq!(copy_text(&st), "4");
+        let st = press(&mut eng, &["key_shift", "key_lparen", "key_3", "key_plus", "key_4", "key_i", "key_equals"]);
+        assert_eq!(copy_text(&st), "5");
+        let st = press(&mut eng, &["key_uservar_X", "key_shift", "key_equals", "key_7"]);
+        assert_eq!(st.get("isEquationMode").and_then(|v| v.as_bool()), Some(true));
+
+        // Error cases: chained 5∠30∠45, imaginary angle 5∠i, and complex result in COMP mode
+        let st = press(&mut eng, &["key_ac", "key_5", "key_polar_angle", "key_3", "key_0", "key_polar_angle", "key_4", "key_5", "key_equals"]);
+        assert_eq!(st.get("isError").and_then(|v| v.as_bool()), Some(true));
+        let st = press(&mut eng, &["key_ac", "key_5", "key_polar_angle", "key_i", "key_equals"]);
+        assert_eq!(st.get("isError").and_then(|v| v.as_bool()), Some(true));
+        cmd(&mut eng, r#"{"cmd":"set_settings","calcMode":"COMP"}"#);
+        let st = press(&mut eng, &["key_ac", "key_5", "key_polar_angle", "key_9", "key_0", "key_equals"]);
+        assert_eq!(st.get("isError").and_then(|v| v.as_bool()), Some(true));
+
+        // Paste round-trip: Unicode ∠, degree, rad, gra, LaTeX \angle, Typst angle
+        cmd(&mut eng, r#"{"cmd":"set_settings","calcMode":"CMPLX","angleMode":"Deg"}"#);
+        for (txt, expected_polar) in [
+            ("5∠30°", "5∠30°"),
+            ("5 \\angle 30", "5∠30°"),
+            ("5 angle 30", "5∠30°"),
+            ("5 \\angle 30^{\\circ}", "5∠30°"),
+        ] {
+            paste_json(&mut eng, txt);
+            let _ = press(&mut eng, &["key_equals"]);
+            let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+            assert_eq!(copy_text(&st_p), expected_polar, "paste input: {}", txt);
+        }
+        cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Rad"}"#);
+        paste_json(&mut eng, "2∠0.5 rad");
+        let _ = press(&mut eng, &["key_equals"]);
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert_eq!(copy_text(&st_p), "2∠0.5 rad");
+
+        paste_json(&mut eng, "2 angle 0.5 \"rad\"");
+        let _ = press(&mut eng, &["key_equals"]);
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert_eq!(copy_text(&st_p), "2∠0.5 rad");
+
+        cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Gra"}"#);
+        paste_json(&mut eng, "4∠50 gra");
+        let _ = press(&mut eng, &["key_equals"]);
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert_eq!(copy_text(&st_p), "4∠50 gra");
+
+        // toggle_sd in CMPLX respects preferDecimals when toggling back from Polar
+        cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Deg","preferDecimals":false}"#);
+        let st = press(&mut eng, &["key_ac", "key_1", "key_frac", "key_2", "key_dir2", "key_plus", "key_i", "key_equals"]);
+        assert_eq!(copy_text(&st), "1/2+i");
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert!(copy_text(&st_p).contains('∠'));
+        let st_r = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert_eq!(copy_text(&st_r), "1/2+i");
+
+        cmd(&mut eng, r#"{"cmd":"set_settings","preferDecimals":true}"#);
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert!(copy_text(&st_p).contains('∠'));
+        let st_r = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert_eq!(copy_text(&st_r), "0.5+i");
+
+        // Switching CMPLX -> COMP resets polarOutput
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert_eq!(
+            st_p.get("indicators").and_then(|i| i.get("polarOutput")).and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let st_comp = cmd(&mut eng, r#"{"cmd":"toggle_calc_mode"}"#);
+        assert_eq!(
+            st_comp.get("indicators").and_then(|i| i.get("polarOutput")).and_then(|v| v.as_bool()),
             Some(false)
         );
     }

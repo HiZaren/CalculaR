@@ -27,6 +27,7 @@ pub(super) fn expr_has_heavy_op(expr: &Expr) -> bool {
         | Expr::Mod(a, b)
         | Expr::Ncr(a, b)
         | Expr::Npr(a, b)
+        | Expr::Polar(a, b)
         | Expr::Pow(a, b)
         | Expr::NthRoot(a, b)
         | Expr::LogN(a, b) => expr_has_heavy_op(a) || expr_has_heavy_op(b),

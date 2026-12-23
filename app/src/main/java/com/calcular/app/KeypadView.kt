@@ -51,7 +51,6 @@ class KeypadView(context: Context) : LinearLayout(context) {
     private lateinit var addEqPill: UtilityPillView
     private lateinit var funcPill: UtilityPillView
     private lateinit var engPill: UtilityPillView
-    private lateinit var imagPill: UtilityPillView
 
     private var currentIndicators = Indicators()
 
@@ -106,7 +105,6 @@ class KeypadView(context: Context) : LinearLayout(context) {
         }
 
         engPill.isShiftMorphed = ind.shift
-        imagPill.visibility = if (ind.cmplx) VISIBLE else GONE
 
         for (k in allKeys) {
             k.updateIndicators(ind)
@@ -132,7 +130,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
             clipToPadding = false
         }
 
-        // 1. Normal Utility Strip: Sistemas | Variables | Constantes | f(x) | ENG | [i]
+        // 1. Normal Utility Strip: Sistemas | Variables | Constantes | f(x) | ENG
         normalStrip = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -183,23 +181,12 @@ class KeypadView(context: Context) : LinearLayout(context) {
                 }
             )
         )
-        imagPill = registerPill(
-            UtilityPillView(
-                context = context,
-                primaryLabel = "i",
-                isComplexAccent = true,
-                onTap = { onKeyPress?.invoke("key_i") }
-            ).apply {
-                visibility = GONE
-            }
-        )
 
         normalStrip.addView(systemsPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.18f).apply { rightMargin = gap })
         normalStrip.addView(variablesPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.18f).apply { rightMargin = gap })
         normalStrip.addView(constantsPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.32f).apply { rightMargin = gap })
         normalStrip.addView(funcPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.80f).apply { rightMargin = gap })
         normalStrip.addView(engPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.88f))
-        normalStrip.addView(imagPill, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.66f).apply { leftMargin = gap })
 
         // 2. System Mode Utility Strip (spacious 5 pills — Salir lives in SystemsModeView header)
         systemStrip = LinearLayout(context).apply {
@@ -272,10 +259,44 @@ class KeypadView(context: Context) : LinearLayout(context) {
                     primaryGlyph = CustomGlyph.SUM_BOX,
                     shiftCode = "key_prod",
                     shiftLabel = "Π□",
-                    shiftGlyph = CustomGlyph.PROD_BOX
+                    shiftGlyph = CustomGlyph.PROD_BOX,
+                    cmplxOverride = KeySpec(
+                        code = "key_i",
+                        style = KeyStyle.CMPLX,
+                        primaryLabel = "i",
+                        shiftCode = "key_polar_angle",
+                        shiftLabel = "∠"
+                    )
                 ),
-                KeySpec("key_uservar_X", KeyStyle.VAR_X, "x"),
-                KeySpec("key_eq_sign", KeyStyle.EQ_SIGN, "=", subtitle = "ec."),
+                KeySpec(
+                    code = "key_integ",
+                    style = KeyStyle.SCI,
+                    primaryLabel = "∫□",
+                    primaryGlyph = CustomGlyph.INTEGRAL_BOX,
+                    shiftCode = "key_deriv",
+                    shiftLabel = "d/dx",
+                    cmplxOverride = KeySpec(
+                        code = "key_arg",
+                        style = KeyStyle.CMPLX,
+                        primaryLabel = "arg",
+                        shiftCode = "key_conj",
+                        shiftLabel = "conj"
+                    )
+                ),
+                KeySpec(
+                    code = "key_abs",
+                    style = KeyStyle.SCI,
+                    primaryLabel = "|□|",
+                    shiftCode = "key_mod",
+                    shiftLabel = "mod",
+                    cmplxOverride = KeySpec(
+                        code = "key_re",
+                        style = KeyStyle.CMPLX,
+                        primaryLabel = "Re",
+                        shiftCode = "key_im",
+                        shiftLabel = "Im"
+                    )
+                ),
                 KeySpec(
                     code = "key_sqrt",
                     style = KeyStyle.SCI,
@@ -294,6 +315,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
                 )
             ),
             listOf(
+                KeySpec("key_uservar_X", KeyStyle.VAR_X, "x"),
                 KeySpec(
                     code = "key_pown",
                     style = KeyStyle.SCI,
@@ -309,14 +331,6 @@ class KeypadView(context: Context) : LinearLayout(context) {
                     primaryLabel = "x⁻¹",
                     shiftCode = "key_faculty",
                     shiftLabel = "x!"
-                ),
-                KeySpec(
-                    code = "key_integ",
-                    style = KeyStyle.SCI,
-                    primaryLabel = "∫□",
-                    primaryGlyph = CustomGlyph.INTEGRAL_BOX,
-                    shiftCode = "key_deriv",
-                    shiftLabel = "d/dx"
                 ),
                 KeySpec(
                     code = "key_ln",
@@ -362,7 +376,15 @@ class KeypadView(context: Context) : LinearLayout(context) {
                     style = KeyStyle.SCI,
                     primaryLabel = "(",
                     shiftCode = "key_perc",
-                    shiftLabel = "%"
+                    shiftLabel = "%",
+                    cmplxOverride = KeySpec(
+                        code = "key_lparen",
+                        style = KeyStyle.SCI,
+                        primaryLabel = "(",
+                        shiftCode = "key_abs",
+                        shiftLabel = "|□|",
+                        isCmplxShiftHint = true
+                    )
                 ),
                 KeySpec(
                     code = "key_rparen",
@@ -448,7 +470,13 @@ class KeypadView(context: Context) : LinearLayout(context) {
                     shiftCode = "key_e",
                     shiftLabel = "e"
                 ),
-                KeySpec("key_equals", KeyStyle.EQUALS, "=")
+                KeySpec(
+                    code = "key_equals",
+                    style = KeyStyle.EQUALS,
+                    primaryLabel = "=",
+                    shiftCode = "key_eq_sign",
+                    shiftLabel = "= ec."
+                )
             )
         )
 
@@ -504,7 +532,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
 }
 
 enum class KeyStyle {
-    VAR_X, EQ_SIGN, SCI, NUM, NUM_SCI, NUM_ANS, OP, ACTION, EQUALS
+    VAR_X, EQ_SIGN, CMPLX, SCI, NUM, NUM_SCI, NUM_ANS, OP, ACTION, EQUALS
 }
 
 enum class CustomGlyph {
@@ -520,7 +548,9 @@ data class KeySpec(
     val shiftCode: String? = null,
     val shiftLabel: String? = null,
     val shiftGlyph: CustomGlyph = CustomGlyph.NONE,
-    val repeatable: Boolean = false
+    val repeatable: Boolean = false,
+    val cmplxOverride: KeySpec? = null,
+    val isCmplxShiftHint: Boolean = false
 )
 
 /**
@@ -869,19 +899,23 @@ class CalcKeyView(
     private var equalsGradient: LinearGradient? = null
     private var resolverGradient: LinearGradient? = null
 
+    private val activeSpec: KeySpec
+        get() = if (indicators.cmplx && spec.cmplxOverride != null) spec.cmplxOverride else spec
+
     private val repeatRunnable = object : Runnable {
         override fun run() {
-            if (isKeyPressed && spec.repeatable) {
+            val cur = activeSpec
+            if (isKeyPressed && cur.repeatable) {
                 hasRepeated = true
                 Theme.performHaptic(this@CalcKeyView, HapticFeedbackConstants.CLOCK_TICK)
-                onTrigger(spec.code)
+                onTrigger(cur.code)
                 postDelayed(this, 75L)
             }
         }
     }
 
     private val longPressRunnable = Runnable {
-        val secCode = spec.shiftCode
+        val secCode = activeSpec.shiftCode
         if (isKeyPressed && !isSwipedUp && secCode != null) {
             hasLongPressed = true
             Theme.performHaptic(this, HapticFeedbackConstants.LONG_PRESS)
@@ -904,7 +938,7 @@ class CalcKeyView(
     }
 
     private fun rebuildGradients(w: Int, h: Int) {
-        if (spec.style == KeyStyle.EQUALS && w > 0 && h > 0) {
+        if (activeSpec.style == KeyStyle.EQUALS && w > 0 && h > 0) {
             equalsGradient = LinearGradient(
                 0f, 0f, w.toFloat(), h.toFloat(),
                 Theme.EQUALS_START, Theme.EQUALS_END, Shader.TileMode.CLAMP
@@ -932,7 +966,7 @@ class CalcKeyView(
 
     private fun dispatchSecondary(secCode: String) {
         if (indicators.shift) {
-            onTrigger(spec.code)
+            onTrigger(activeSpec.code)
         } else {
             onTrigger(secCode)
         }
@@ -959,8 +993,9 @@ class CalcKeyView(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        val cur = activeSpec
         val slop = dp(14f)
-        val canSwipeUp = spec.shiftCode != null && !indicators.shift && !hasLongPressed
+        val canSwipeUp = cur.shiftCode != null && !indicators.shift && !hasLongPressed
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 isKeyPressed = true
@@ -972,9 +1007,9 @@ class CalcKeyView(
                 animate().scaleX(0.94f).scaleY(0.94f).translationY(0f).setDuration(55L).start()
                 Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 invalidate()
-                if (spec.repeatable) {
+                if (cur.repeatable) {
                     postDelayed(repeatRunnable, 360L)
-                } else if (spec.shiftCode != null) {
+                } else if (cur.shiftCode != null) {
                     postDelayed(longPressRunnable, 380L)
                 }
                 return true
@@ -1020,12 +1055,12 @@ class CalcKeyView(
                 val shouldFirePrimary = isKeyPressed && !hasRepeated && !hasLongPressed && !isSwipedUp
                 cancelPress()
                 if (fireSwipeSecondary) {
-                    spec.shiftCode?.let { secCode ->
+                    cur.shiftCode?.let { secCode ->
                         triggerGoldFlash()
                         dispatchSecondary(secCode)
                     }
                 } else if (shouldFirePrimary) {
-                    onTrigger(spec.code)
+                    onTrigger(cur.code)
                 }
                 return true
             }
@@ -1054,20 +1089,21 @@ class CalcKeyView(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
+        val cur = activeSpec
         val shiftOn = indicators.shift
-        val hasSecondaryVisual = spec.shiftLabel != null || spec.shiftGlyph != CustomGlyph.NONE
+        val hasSecondaryVisual = cur.shiftLabel != null || cur.shiftGlyph != CustomGlyph.NONE
         val morphShift = (shiftOn || isSwipedUp) && hasSecondaryVisual
         val dimmed = shiftOn && !morphShift &&
-            spec.code != "key_equals" && spec.code != "key_ac" && spec.code != "key_del"
+            cur.code != "key_equals" && cur.code != "key_ac" && cur.code != "key_del"
 
-        val radius = when (spec.style) {
-            KeyStyle.VAR_X, KeyStyle.EQ_SIGN, KeyStyle.SCI -> dp(12.5f)
+        val radius = when (cur.style) {
+            KeyStyle.VAR_X, KeyStyle.EQ_SIGN, KeyStyle.CMPLX, KeyStyle.SCI -> dp(12.5f)
             else -> dp(14f)
         }
         rectF.set(dp(0.6f), dp(0.6f), w - dp(0.6f), h - dp(0.6f))
 
         // 1. Background & rim
-        if (spec.style == KeyStyle.EQUALS) {
+        if (cur.style == KeyStyle.EQUALS && !morphShift) {
             if (equalsGradient == null) rebuildGradients(width, height)
             bgPaint.shader = if (isEquationMode) resolverGradient else equalsGradient
             canvas.drawRoundRect(rectF, radius, radius, bgPaint)
@@ -1082,10 +1118,14 @@ class CalcKeyView(
             val (fillColor, rimColor) = when {
                 isSwipedUp -> Pair(Theme.SHIFT_BG, Theme.SHIFT_GOLD)
                 morphShift -> Pair(Theme.SHIFT_BG, Theme.SHIFT_BORDER)
-                else -> when (spec.style) {
+                else -> when (cur.style) {
                     KeyStyle.VAR_X -> Pair(Theme.X_KEY_BG, Theme.X_KEY_RIM)
                     KeyStyle.EQ_SIGN -> Pair(Theme.EQ_KEY_BG, Theme.EQ_KEY_RIM)
-                    KeyStyle.SCI -> Pair(Theme.SCI_KEY, Theme.SCI_KEY_RIM)
+                    KeyStyle.CMPLX -> Pair(Theme.CMPLX_BG, Theme.CMPLX_BORDER)
+                    KeyStyle.SCI -> Pair(
+                        Theme.SCI_KEY,
+                        if (cur.isCmplxShiftHint) Theme.CMPLX_BORDER else Theme.SCI_KEY_RIM
+                    )
                     KeyStyle.NUM, KeyStyle.NUM_SCI, KeyStyle.NUM_ANS -> Pair(Theme.NUM_KEY, Theme.NUM_KEY_RIM)
                     KeyStyle.OP -> Pair(Theme.OP_KEY, Theme.OP_KEY_RIM)
                     KeyStyle.ACTION -> Pair(Theme.ACTION_KEY, Theme.ACTION_KEY_RIM)
@@ -1109,7 +1149,7 @@ class CalcKeyView(
             rimPaint.strokeWidth = when {
                 isSwipedUp -> dp(1.55f)
                 morphShift || longPressFlashAlpha > 0.1f -> dp(1.3f)
-                spec.style == KeyStyle.VAR_X -> dp(1.2f)
+                cur.style == KeyStyle.VAR_X || cur.style == KeyStyle.CMPLX || cur.isCmplxShiftHint -> dp(1.1f)
                 else -> dp(0.9f)
             }
             canvas.drawRoundRect(rectF, radius, radius, rimPaint)
@@ -1132,42 +1172,49 @@ class CalcKeyView(
 
         // 2. Content: Swipe-Up Preview state vs Normal state
         if (morphShift) {
-            drawTopMutedSubLabel(canvas, w, h, dynamicPrimaryOverride ?: spec.primaryLabel)
-            val mainY = h * 0.62f
-            if (spec.shiftGlyph != CustomGlyph.NONE) {
-                drawCustomGlyph(canvas, spec.shiftGlyph, w * 0.5f, mainY, h, Theme.SHIFT_GOLD, 255)
+            val topLabel = if (cur.style == KeyStyle.EQUALS && isEquationMode) {
+                "Resolver"
             } else {
-                val sLabel = spec.shiftLabel ?: ""
-                drawMainLabel(canvas, sLabel, w * 0.5f, mainY, h, Theme.SHIFT_GOLD, 255, isCompact = sLabel.length >= 4)
+                dynamicPrimaryOverride ?: cur.primaryLabel
+            }
+            drawTopMutedSubLabel(canvas, w, h, topLabel)
+            val mainY = h * 0.62f
+            if (cur.shiftGlyph != CustomGlyph.NONE) {
+                drawCustomGlyph(canvas, cur.shiftGlyph, w * 0.5f, mainY, h, Theme.SHIFT_GOLD, 255)
+            } else {
+                val sLabel = cur.shiftLabel ?: ""
+                drawMainLabel(canvas, cur, sLabel, w * 0.5f, mainY, h, Theme.SHIFT_GOLD, 255, isCompact = sLabel.length >= 4)
             }
         } else {
-            val hasShiftHint = drawShiftHint(canvas, w, h, contentAlpha)
+            val hasShiftHint = drawShiftHint(canvas, cur, w, h, contentAlpha)
             val centerY = when {
-                spec.subtitle != null -> h * 0.43f
-                hasShiftHint && spec.style != KeyStyle.EQUALS -> h * 0.61f
+                cur.subtitle != null -> h * 0.43f
+                hasShiftHint -> h * 0.61f
                 else -> h * 0.51f
             }
-            val mainColor = when (spec.style) {
+            val mainColor = when (cur.style) {
                 KeyStyle.EQUALS -> Color.WHITE
                 KeyStyle.VAR_X -> Theme.X_KEY_TEXT
                 KeyStyle.EQ_SIGN -> Theme.EQ_KEY_TEXT
+                KeyStyle.CMPLX -> Theme.CMPLX_CYAN
                 KeyStyle.ACTION -> Theme.ACTION_TEXT
                 KeyStyle.OP -> Theme.OP_KEY_TEXT
                 KeyStyle.NUM_ANS -> Theme.ACCENT_PURPLE
                 else -> Theme.TEXT_PRIMARY
             }
 
-            if (spec.primaryGlyph != CustomGlyph.NONE) {
-                drawCustomGlyph(canvas, spec.primaryGlyph, w * 0.5f, centerY, h, mainColor, contentAlpha)
-            } else if (spec.style == KeyStyle.EQUALS && isEquationMode) {
-                drawMainLabel(canvas, "Resolver", w * 0.5f, h * 0.51f, h, Color.WHITE, 255, isResolver = true)
+            if (cur.primaryGlyph != CustomGlyph.NONE) {
+                drawCustomGlyph(canvas, cur.primaryGlyph, w * 0.5f, centerY, h, mainColor, contentAlpha)
+            } else if (cur.style == KeyStyle.EQUALS && isEquationMode) {
+                drawMainLabel(canvas, cur, "Resolver", w * 0.5f, centerY, h, Color.WHITE, 255, isResolver = true)
             } else {
-                val label = dynamicPrimaryOverride ?: spec.primaryLabel
-                val isLarge = spec.style == KeyStyle.NUM || spec.style == KeyStyle.OP ||
-                    spec.style == KeyStyle.EQUALS || spec.style == KeyStyle.VAR_X || spec.style == KeyStyle.EQ_SIGN
+                val label = dynamicPrimaryOverride ?: cur.primaryLabel
+                val isLarge = cur.style == KeyStyle.NUM || cur.style == KeyStyle.OP ||
+                    cur.style == KeyStyle.EQUALS || cur.style == KeyStyle.VAR_X || cur.style == KeyStyle.EQ_SIGN
                 val isCompact = label.length >= 4
                 drawMainLabel(
                     canvas = canvas,
+                    cur = cur,
                     label = label,
                     cx = w * 0.5f,
                     cy = centerY,
@@ -1179,7 +1226,7 @@ class CalcKeyView(
                 )
             }
 
-            spec.subtitle?.let { sub ->
+            cur.subtitle?.let { sub ->
                 drawBottomSubtitle(canvas, w, h, sub, contentAlpha)
             }
         }
@@ -1196,11 +1243,15 @@ class CalcKeyView(
         canvas.drawText(label, w * 0.5f, y, hintTextPaint)
     }
 
-    private fun drawShiftHint(canvas: Canvas, w: Float, h: Float, contentAlpha: Int): Boolean {
-        val hint = spec.shiftLabel ?: return false
+    private fun drawShiftHint(canvas: Canvas, cur: KeySpec, w: Float, h: Float, contentAlpha: Int): Boolean {
+        val hint = cur.shiftLabel ?: return false
         hintTextPaint.textSize = min(dp(9.8f), h * 0.20f)
-        hintTextPaint.color = Theme.SHIFT_GOLD
-        hintTextPaint.alpha = (contentAlpha * 0.85f).toInt()
+        hintTextPaint.color = when {
+            cur.isCmplxShiftHint -> Theme.CMPLX_CYAN
+            cur.style == KeyStyle.EQUALS -> 0xFFFCE39D.toInt()
+            else -> Theme.SHIFT_GOLD
+        }
+        hintTextPaint.alpha = if (cur.style == KeyStyle.EQUALS) 245 else (contentAlpha * 0.85f).toInt()
         hintTextPaint.textAlign = Paint.Align.CENTER
         val fm = hintTextPaint.fontMetrics
         val y = h * 0.23f - (fm.ascent + fm.descent) * 0.5f
@@ -1220,6 +1271,7 @@ class CalcKeyView(
 
     private fun drawMainLabel(
         canvas: Canvas,
+        cur: KeySpec,
         label: String,
         cx: Float,
         cy: Float,
@@ -1230,12 +1282,13 @@ class CalcKeyView(
         isCompact: Boolean = false,
         isResolver: Boolean = false
     ) {
+        val isCmplxI = cur.style == KeyStyle.CMPLX && cur.primaryLabel == "i"
         val size = when {
             isResolver -> min(dp(14.5f), h * 0.27f)
-            spec.style == KeyStyle.EQUALS -> min(dp(27f), h * 0.50f)
-            spec.style == KeyStyle.VAR_X -> min(dp(22.5f), h * 0.44f)
-            spec.style == KeyStyle.EQ_SIGN -> min(dp(22f), h * 0.43f)
-            spec.style == KeyStyle.OP -> min(dp(23.5f), h * 0.44f)
+            cur.style == KeyStyle.EQUALS -> min(dp(25f), h * 0.46f)
+            cur.style == KeyStyle.VAR_X || isCmplxI -> min(dp(22.5f), h * 0.44f)
+            cur.style == KeyStyle.EQ_SIGN -> min(dp(22f), h * 0.43f)
+            cur.style == KeyStyle.OP -> min(dp(23.5f), h * 0.44f)
             isLarge -> min(dp(21.5f), h * 0.41f)
             isCompact -> min(dp(14f), h * 0.29f)
             else -> min(dp(16f), h * 0.34f)
@@ -1243,9 +1296,10 @@ class CalcKeyView(
         mainTextPaint.textSize = size
         mainTextPaint.typeface = when {
             isResolver -> AppFonts.sansBold
-            spec.style == KeyStyle.VAR_X -> AppFonts.monoItalic
-            spec.style == KeyStyle.EQ_SIGN -> AppFonts.sansBold
-            spec.style == KeyStyle.NUM || spec.style == KeyStyle.OP || spec.style == KeyStyle.EQUALS -> AppFonts.sansSemiBold
+            cur.style == KeyStyle.VAR_X || isCmplxI -> AppFonts.monoItalic
+            cur.style == KeyStyle.CMPLX -> AppFonts.sansSemiBold
+            cur.style == KeyStyle.EQ_SIGN -> AppFonts.sansBold
+            cur.style == KeyStyle.NUM || cur.style == KeyStyle.OP || cur.style == KeyStyle.EQUALS -> AppFonts.sansSemiBold
             else -> AppFonts.sansMedium
         }
         mainTextPaint.color = color

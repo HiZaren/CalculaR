@@ -62,7 +62,6 @@ class MainActivity : Activity() {
     // Top bar pills & actions
     private lateinit var anglePill: TextView
     private lateinit var modePill: TextView
-    private lateinit var polarChip: TextView
     private lateinit var memChip: TextView
     private lateinit var fixChip: TextView
     private lateinit var pasteBtn: VectorIconButton
@@ -516,9 +515,6 @@ class MainActivity : Activity() {
             onOpenGraph = {
                 openGraphTableSheet()
             }
-            onTogglePolar = {
-                dispatchStateAction { engine.togglePolar() }
-            }
             onVisibilityChanged = { open ->
                 funcDismissLayer.visibility = if (open) View.VISIBLE else View.GONE
                 keypadView.setFuncOpen(open)
@@ -817,9 +813,6 @@ class MainActivity : Activity() {
 
         applyModePillStyle(currentState.indicators.cmplx, force = true)
 
-        polarChip.setTextColor(Theme.CMPLX_CYAN)
-        polarChip.background = Theme.roundedDrawable(Theme.CMPLX_BG, dp(8f), dpInt(1f), Theme.CMPLX_BORDER)
-
         fixChip.setTextColor(Theme.ACCENT_PURPLE)
         fixChip.background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(8f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
 
@@ -943,7 +936,7 @@ class MainActivity : Activity() {
         ),
         TutorialOverlayView.StepTarget(
             title = "Ecuaciones, Sistemas y f(x)",
-            body = "Usa x e = para resolver ecuaciones, Sistemas para 2 a 4 ecuaciones sin ordenar, Σ□/Π□ para sumatorios y f(x) para |x|, combinatoria, tabla y gráfica interactiva.",
+            body = "Usa x y desliza hacia arriba en = para resolver ecuaciones, Sistemas para 2 a 4 ecuaciones sin ordenar, Σ□/∫□/|□| en el teclado y f(x) para hiperbólicas, combinatoria y gráfica interactiva.",
             cornerRadiusDp = 14f,
             padDp = 6f,
             rectProvider = {
@@ -951,7 +944,7 @@ class MainActivity : Activity() {
                     keypadView.getSystemsPillView(),
                     keypadView.getFuncPillView(),
                     keypadView.getKeyView("key_uservar_X"),
-                    keypadView.getKeyView("key_eq_sign")
+                    keypadView.getKeyView("key_equals")
                 )
                 TutorialOverlayView.unionOf(targets, tutorialOverlay)
             }
@@ -1107,11 +1100,6 @@ class MainActivity : Activity() {
             funcPopupBar.close()
             dispatchStateAction { engine.toggleCalcMode() }
         }
-        // Tappable Polar output indicator when CMPLX + polar active
-        polarChip = makeStatusChip("r∠θ", Theme.CMPLX_CYAN, Theme.CMPLX_BG, Theme.CMPLX_BORDER) {
-            funcPopupBar.close()
-            dispatchStateAction { engine.togglePolar() }
-        }
         // Tappable FIX chip -> opens Ajustes directly
         fixChip = makeStatusChip("FIX", Theme.ACCENT_PURPLE, Theme.ACCENT_PURPLE_SOFT, Theme.ACCENT_PURPLE_BORDER) {
             funcPopupBar.close()
@@ -1128,7 +1116,6 @@ class MainActivity : Activity() {
 
         pillsRow.addView(anglePill, pillParams())
         pillsRow.addView(modePill, pillParams())
-        pillsRow.addView(polarChip, pillParams())
         pillsRow.addView(fixChip, pillParams())
         pillsRow.addView(memChip, pillParams())
 
@@ -1286,7 +1273,6 @@ class MainActivity : Activity() {
         anglePill.text = ind.angleMode.uppercase(Locale.US)
         applyModePillStyle(ind.cmplx)
 
-        polarChip.visibility = if (ind.cmplx && ind.polarOutput) View.VISIBLE else View.GONE
         memChip.visibility = if (ind.mem) View.VISIBLE else View.GONE
         if (ind.isFix) {
             val digits = ind.roundingMode.removePrefix("Fix_")

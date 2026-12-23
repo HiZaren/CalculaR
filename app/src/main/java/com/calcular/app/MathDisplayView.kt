@@ -852,6 +852,8 @@ class MathResultView(context: Context) : View(context) {
     private var showingFinalResult: Boolean = false
     private var showingPreview: Boolean = false
     private var isFractionOutput: Boolean = false
+    private var isCmplxMode: Boolean = false
+    private var isPolarOutput: Boolean = false
 
     private var layoutResult: MathLayoutResult? = null
     private var scrollXOffset = 0f
@@ -892,25 +894,16 @@ class MathResultView(context: Context) : View(context) {
         textAlign = Paint.Align.CENTER
         textSize = Theme.sp(context, 10.5f)
     }
-    private val copyIconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = dp(1.4f)
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-        color = Theme.TEXT_MUTED
-    }
     private val pressOverlayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = Theme.withAlpha(Theme.ACCENT_PURPLE, 0x18)
     }
     private val scratchRect = RectF()
-    private val scratchPath = Path()
 
     private fun dp(v: Float): Float = v * density
 
     fun applyTheme() {
         engine.refreshTheme()
-        copyIconPaint.color = Theme.TEXT_MUTED
         pressOverlayPaint.color = Theme.withAlpha(Theme.ACCENT_PURPLE, if (Theme.IS_LIGHT) 0x16 else 0x1A)
         recomputeLayout()
         invalidate()
@@ -922,6 +915,7 @@ class MathResultView(context: Context) : View(context) {
     }
 
     fun updateState(state: EngineState) {
+        isCmplxMode = state.indicators.cmplx
         if (state.isError || state.hasEquationOutput) {
             showingFinalResult = false
             showingPreview = false
@@ -930,6 +924,7 @@ class MathResultView(context: Context) : View(context) {
             outputCopyLatex = ""
             outputCopyTypst = ""
             isFractionOutput = false
+            isPolarOutput = false
         } else if (state.cursor.visible && state.hasPreview && state.previewSlot.nodes.isNotEmpty()) {
             showingFinalResult = false
             showingPreview = true
@@ -938,6 +933,7 @@ class MathResultView(context: Context) : View(context) {
             outputCopyLatex = ""
             outputCopyTypst = ""
             isFractionOutput = false
+            isPolarOutput = false
         } else if (state.hasResult && state.outputSlot.nodes.isNotEmpty()) {
             showingFinalResult = true
             showingPreview = false
@@ -946,6 +942,7 @@ class MathResultView(context: Context) : View(context) {
             outputCopyLatex = state.outputCopyLatex.ifEmpty { state.outputCopyText }
             outputCopyTypst = state.outputCopyTypst.ifEmpty { state.outputCopyText }
             isFractionOutput = state.isFractionOutput
+            isPolarOutput = state.indicators.polarOutput
         } else {
             showingFinalResult = false
             showingPreview = false
@@ -954,6 +951,7 @@ class MathResultView(context: Context) : View(context) {
             outputCopyLatex = ""
             outputCopyTypst = ""
             isFractionOutput = false
+            isPolarOutput = false
         }
         scrollXOffset = 0f
         recomputeLayout()
@@ -967,7 +965,7 @@ class MathResultView(context: Context) : View(context) {
 
     private fun leftControlsWidth(): Float {
         return if (showingFinalResult && outputCopyText.isNotEmpty()) {
-            dp(80f)
+            dp(62f)
         } else {
             dp(14f)
         }
@@ -1015,31 +1013,37 @@ class MathResultView(context: Context) : View(context) {
         val showControls = showingFinalResult && outputCopyText.isNotEmpty()
         var clipLeft = dp(12f)
         if (showControls) {
-            val iconCx = dp(20f)
-            val iconCy = h * 0.5f
-            copyIconPaint.color = Theme.TEXT_MUTED
-            drawCopyIcon(canvas, iconCx, iconCy, dp(6.2f))
-
-            val chipLeft = dp(33f)
-            val chipW = dp(40f)
+            val chipLeft = dp(12f)
+            val chipW = dp(42f)
             val chipH = dp(23f)
             val chipTop = (h - chipH) * 0.5f
             sdChipRect.set(chipLeft, chipTop, chipLeft + chipW, chipTop + chipH)
             sdChipVisible = true
 
-            chipBgPaint.color = when {
-                sdChipPressed -> Theme.withAlpha(Theme.ACCENT_PURPLE, 0x55)
-                isFractionOutput -> Theme.ACCENT_PURPLE_SOFT
-                else -> Theme.PILL_IDLE_BG
+            if (isCmplxMode) {
+                chipBgPaint.color = when {
+                    sdChipPressed -> Theme.withAlpha(Theme.CMPLX_CYAN, 0x55)
+                    isPolarOutput -> Theme.CMPLX_BG
+                    else -> Theme.PILL_IDLE_BG
+                }
+                chipStrokePaint.color = if (isPolarOutput) Theme.CMPLX_BORDER else Theme.PILL_IDLE_BORDER
+                chipTextPaint.color = if (isPolarOutput) Theme.CMPLX_CYAN else Theme.TEXT_SECONDARY
+            } else {
+                chipBgPaint.color = when {
+                    sdChipPressed -> Theme.withAlpha(Theme.ACCENT_PURPLE, 0x55)
+                    isFractionOutput -> Theme.ACCENT_PURPLE_SOFT
+                    else -> Theme.PILL_IDLE_BG
+                }
+                chipStrokePaint.color = if (isFractionOutput) Theme.ACCENT_PURPLE_BORDER else Theme.PILL_IDLE_BORDER
+                chipTextPaint.color = if (isFractionOutput) Theme.ACCENT_PURPLE else Theme.TEXT_SECONDARY
             }
-            chipStrokePaint.color = if (isFractionOutput) Theme.ACCENT_PURPLE_BORDER else Theme.PILL_IDLE_BORDER
             canvas.drawRoundRect(sdChipRect, chipH * 0.5f, chipH * 0.5f, chipBgPaint)
             canvas.drawRoundRect(sdChipRect, chipH * 0.5f, chipH * 0.5f, chipStrokePaint)
 
-            chipTextPaint.color = if (isFractionOutput) Theme.ACCENT_PURPLE else Theme.TEXT_SECONDARY
+            val chipLabel = if (isCmplxMode) "r∠θ" else "S⇔D"
             val fm = chipTextPaint.fontMetrics
             val textY = sdChipRect.centerY() - (fm.ascent + fm.descent) * 0.5f
-            canvas.drawText("S⇔D", sdChipRect.centerX(), textY, chipTextPaint)
+            canvas.drawText(chipLabel, sdChipRect.centerX(), textY, chipTextPaint)
 
             clipLeft = sdChipRect.right + dp(8f)
         }
@@ -1061,19 +1065,6 @@ class MathResultView(context: Context) : View(context) {
         canvas.clipRect(clipLeft, 0f, w - dp(6f), h)
         engine.draw(canvas, res, drawX, drawY, activeSlotId = -1)
         canvas.restore()
-    }
-
-    private fun drawCopyIcon(canvas: Canvas, cx: Float, cy: Float, r: Float) {
-        val cr = dp(1.6f)
-        scratchRect.set(cx - r * 0.25f, cy - r * 0.25f, cx + r * 0.9f, cy + r * 0.9f)
-        canvas.drawRoundRect(scratchRect, cr, cr, copyIconPaint)
-        scratchPath.reset()
-        scratchPath.moveTo(cx - r * 0.42f, cy + r * 0.45f)
-        scratchPath.lineTo(cx - r * 0.85f, cy + r * 0.45f)
-        scratchPath.lineTo(cx - r * 0.85f, cy - r * 0.85f)
-        scratchPath.lineTo(cx + r * 0.45f, cy - r * 0.85f)
-        scratchPath.lineTo(cx + r * 0.45f, cy - r * 0.42f)
-        canvas.drawPath(scratchPath, copyIconPaint)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {

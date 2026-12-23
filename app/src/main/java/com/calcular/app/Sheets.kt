@@ -125,15 +125,14 @@ class PurpleToggleSwitch(context: Context) : View(context) {
 
 /**
  * Multi-row floating `f(x)` popup card directly above the utility strip:
- * - Row 1 (Hiperbólicas): `sinh | cosh | tanh | sinh⁻¹ | cosh⁻¹ | tanh⁻¹`
- * - Row 2 (Álgebra y exploración): `|□| | mod | nCr | nPr | Gráfica`
- * - Row 3 (when CMPLX active): `arg | conj | Re | Im | r∠θ`
+ * - Row 1 (Hiperbólicas, always): `sinh | cosh | tanh | sinh⁻¹ | cosh⁻¹ | tanh⁻¹`
+ * - Row 2 (Desplazadas del teclado en CMPLX): `Σ□ | Π□ | ∫□ | d/dx | %`
+ * - Row 3 (Combinatoria y gráfica): `[mod] | nCr | nPr | Gráfica` (`mod` shown only in CMPLX)
  */
 class FuncPopupBar(context: Context) : LinearLayout(context) {
 
     var onSelectKey: ((String) -> Unit)? = null
     var onOpenGraph: (() -> Unit)? = null
-    var onTogglePolar: (() -> Unit)? = null
     var onVisibilityChanged: ((Boolean) -> Unit)? = null
 
     var isOpen: Boolean = false
@@ -143,14 +142,12 @@ class FuncPopupBar(context: Context) : LinearLayout(context) {
     private fun dp(v: Float): Float = v * density
     private fun dpInt(v: Float): Int = (v * density).toInt()
 
-    private val standardButtons = ArrayList<TextView>(10)
-    private val complexButtons = ArrayList<TextView>(4)
+    private val standardButtons = ArrayList<TextView>(14)
     private val graphButton: TextView
-    private val polarButton: TextView
-    private val complexRow: LinearLayout
+    private val modButton: TextView
+    private val cmplxDisplacedRow: LinearLayout
 
     private var isCmplxActive = false
-    private var isPolarOutput = false
 
     init {
         orientation = VERTICAL
@@ -190,25 +187,62 @@ class FuncPopupBar(context: Context) : LinearLayout(context) {
             bottomMargin = dpInt(5f)
         })
 
-        // Row 2: Algebra & Exploration
-        val row2 = LinearLayout(context).apply {
+        // Row 2: Functions displaced from the scientific keypad while in CMPLX mode
+        cmplxDisplacedRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            visibility = GONE
         }
-        val algItems = listOf(
-            "|□|" to "key_abs",
-            "mod" to "key_mod",
-            "nCr" to "key_ncr",
-            "nPr" to "key_npr"
+        val displacedItems = listOf(
+            "Σ□" to "key_sum",
+            "Π□" to "key_prod",
+            "∫□" to "key_integ",
+            "d/dx" to "key_deriv",
+            "%" to "key_perc"
         )
-        for (i in algItems.indices) {
-            val (label, keyCode) = algItems[i]
+        for (i in displacedItems.indices) {
+            val (label, keyCode) = displacedItems[i]
             val btn = makeFuncButton(label) {
                 close()
                 onSelectKey?.invoke(keyCode)
             }
             standardButtons.add(btn)
-            row2.addView(btn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+            cmplxDisplacedRow.addView(btn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (i < displacedItems.lastIndex) rightMargin = gap
+            })
+        }
+        addView(cmplxDisplacedRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dpInt(5f)
+        })
+
+        // Row 3: [mod (CMPLX only)] | nCr | nPr | Gráfica
+        val row3 = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        modButton = makeFuncButton("mod") {
+            close()
+            onSelectKey?.invoke("key_mod")
+        }.apply {
+            visibility = GONE
+        }
+        standardButtons.add(modButton)
+        row3.addView(modButton, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+            rightMargin = gap
+        })
+
+        val combItems = listOf(
+            "nCr" to "key_ncr",
+            "nPr" to "key_npr"
+        )
+        for (i in combItems.indices) {
+            val (label, keyCode) = combItems[i]
+            val btn = makeFuncButton(label) {
+                close()
+                onSelectKey?.invoke(keyCode)
+            }
+            standardButtons.add(btn)
+            row3.addView(btn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
                 rightMargin = gap
             })
         }
@@ -216,49 +250,16 @@ class FuncPopupBar(context: Context) : LinearLayout(context) {
             close()
             onOpenGraph?.invoke()
         }
-        row2.addView(graphButton, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.28f))
-        addView(row2, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-
-        // Row 3: Complex utilities (shown when CMPLX mode is active)
-        complexRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = GONE
-        }
-        val cmplxItems = listOf(
-            "arg" to "key_arg",
-            "conj" to "key_conj",
-            "Re" to "key_re",
-            "Im" to "key_im"
-        )
-        for (i in cmplxItems.indices) {
-            val (label, keyCode) = cmplxItems[i]
-            val btn = makeFuncButton(label) {
-                close()
-                onSelectKey?.invoke(keyCode)
-            }
-            complexButtons.add(btn)
-            complexRow.addView(btn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = gap
-            })
-        }
-        polarButton = makeFuncButton("r∠θ") {
-            close()
-            onTogglePolar?.invoke()
-        }
-        complexRow.addView(polarButton, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.15f))
-        addView(complexRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dpInt(5f)
-        })
+        row3.addView(graphButton, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.28f))
+        addView(row3, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         applyTheme()
     }
 
     fun updateIndicators(ind: Indicators) {
         isCmplxActive = ind.cmplx
-        isPolarOutput = ind.polarOutput
-        complexRow.visibility = if (isCmplxActive) VISIBLE else GONE
-        stylePolarButton()
+        cmplxDisplacedRow.visibility = if (isCmplxActive) VISIBLE else GONE
+        modButton.visibility = if (isCmplxActive) VISIBLE else GONE
     }
 
     fun applyTheme() {
@@ -274,27 +275,6 @@ class FuncPopupBar(context: Context) : LinearLayout(context) {
         }
         graphButton.setTextColor(Theme.ACCENT_PURPLE)
         graphButton.background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(10f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
-
-        for (btn in complexButtons) {
-            btn.setTextColor(Theme.CMPLX_CYAN)
-            btn.background = Theme.roundedDrawable(Theme.CMPLX_BG, dp(10f), dpInt(1f), Theme.CMPLX_BORDER)
-        }
-        stylePolarButton()
-    }
-
-    private fun stylePolarButton() {
-        if (isPolarOutput) {
-            polarButton.setTextColor(Color.WHITE)
-            polarButton.background = Theme.roundedDrawable(Theme.CMPLX_CYAN, dp(10f), dpInt(1.2f), Theme.CMPLX_CYAN)
-            if (Theme.IS_LIGHT) {
-                polarButton.setTextColor(Color.WHITE)
-            } else {
-                polarButton.setTextColor(0xFF0A1620.toInt())
-            }
-        } else {
-            polarButton.setTextColor(Theme.CMPLX_CYAN)
-            polarButton.background = Theme.roundedDrawable(Theme.CMPLX_BG, dp(10f), dpInt(1f), Theme.CMPLX_BORDER)
-        }
     }
 
     private fun makeFuncButton(label: String, onClick: () -> Unit): TextView = TextView(context).apply {
@@ -2018,9 +1998,9 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             } else {
                 pm.getPackageInfo(context.packageName, 0)
             }
-            info.versionName?.takeIf { it.isNotBlank() } ?: "3.2.0"
+            info.versionName?.takeIf { it.isNotBlank() } ?: "3.2.1"
         } catch (_: Exception) {
-            "3.2.0"
+            "3.2.1"
         }
     }
 
