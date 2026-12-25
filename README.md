@@ -154,7 +154,7 @@ CalculaR/
 - Al subir un tag `vX.Y.Z`, el workflow [release.yml](.github/workflows/release.yml) ejecuta `cargo clippy`, los tests de Rust, compila las librerías nativas, ejecuta `./gradlew testDebugUnitTest`, compila y firma el APK de release con los secrets del repositorio (`CALCULAR_KEYSTORE_BASE64`, `CALCULAR_KEYSTORE_PASSWORD`, `CALCULAR_KEY_ALIAS`, `CALCULAR_KEY_PASSWORD`) y publica un Release con el APK, su SHA-256 y las notas de [CHANGELOG.md](CHANGELOG.md).
 
 ```bash
-git tag v3.3.0 && git push origin v3.3.0
+git tag v3.3.1 && git push origin v3.3.1
 ```
 
 > No incluyas archivos `.jks`, `.keystore`, `keystore.properties` ni contraseñas reales en el repositorio.

@@ -72,4 +72,29 @@ class ThemeTest {
         assertEquals(0xFF15203B.toInt(), Theme.CMPLX_BG)
         assertEquals(0x777AA2F7, Theme.CMPLX_BORDER)
     }
+
+    @Test
+    fun hapticSpecScalesAcrossStrengthsAndTiers() {
+        for (tier in 0..2) {
+            val light = Theme.hapticSpec(HapticStrength.LIGHT, tier)
+            val medium = Theme.hapticSpec(HapticStrength.MEDIUM, tier)
+            val strong = Theme.hapticSpec(HapticStrength.STRONG, tier)
+            assertTrue(light.durationMs < medium.durationMs && medium.durationMs < strong.durationMs)
+            assertTrue(light.noAmpDurationMs < medium.noAmpDurationMs && medium.noAmpDurationMs < strong.noAmpDurationMs)
+            assertTrue(light.amplitude <= medium.amplitude && medium.amplitude <= strong.amplitude)
+            assertTrue(light.primitiveScale < medium.primitiveScale && medium.primitiveScale < strong.primitiveScale)
+            for (spec in listOf(light, medium, strong)) {
+                assertTrue(spec.amplitude in 1..255)
+                assertTrue(spec.primitiveScale in 0.1f..1.0f)
+            }
+        }
+        for (strength in HapticStrength.entries) {
+            val tick = Theme.hapticSpec(strength, 0)
+            val tap = Theme.hapticSpec(strength, 1)
+            val longPress = Theme.hapticSpec(strength, 2)
+            assertTrue(tick.durationMs < tap.durationMs && tap.durationMs < longPress.durationMs)
+            assertTrue(tick.amplitude <= tap.amplitude && tap.amplitude <= longPress.amplitude)
+            assertTrue(tick.primitiveScale <= tap.primitiveScale && tap.primitiveScale <= longPress.primitiveScale)
+        }
+    }
 }

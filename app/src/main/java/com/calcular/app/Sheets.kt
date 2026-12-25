@@ -1595,7 +1595,6 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
     var onHapticsChanged: ((Boolean) -> Unit)? = null
     var onHapticStrengthChanged: ((HapticStrength) -> Unit)? = null
     var onThousandsGroupingChanged: ((Boolean) -> Unit)? = null
-    var onKeepScreenOnChanged: ((Boolean) -> Unit)? = null
     var onDecimalSeparatorChanged: ((String) -> Unit)? = null
     var onPreferDecimalsChanged: ((Boolean) -> Unit)? = null
     var onAngleModeChanged: ((String) -> Unit)? = null
@@ -1609,16 +1608,16 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
     private val scrollView: MaxHeightScrollView
 
     private val sectionLabels = ArrayList<TextView>(8)
-    private val toggleCardViews = ArrayList<LinearLayout>(4)
-    private val toggleTitleViews = ArrayList<TextView>(4)
-    private val toggleSubViews = ArrayList<TextView>(4)
+    private val toggleCardViews = ArrayList<LinearLayout>(3)
+    private val toggleTitleViews = ArrayList<TextView>(3)
+    private val toggleSubViews = ArrayList<TextView>(3)
 
     private val themePills = LinkedHashMap<AppTheme, TextView>(4)
+    private val hapticsRow: View
     private val hapticsSwitch: PurpleToggleSwitch
     private val hapticStrengthRow: LinearLayout
     private val hapticStrengthPills = LinkedHashMap<HapticStrength, TextView>(3)
     private val thousandsSwitch: PurpleToggleSwitch
-    private val keepScreenOnSwitch: PurpleToggleSwitch
 
     private val dotPill: TextView
     private val commaPill: TextView
@@ -1654,7 +1653,6 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
     private var currentHapticsEnabled = Theme.hapticsEnabled
     private var currentHapticStrength = Theme.hapticStrength
     private var currentThousandsGrouping = Theme.thousandsGroupingEnabled
-    private var currentKeepScreenOn = Theme.keepScreenOn
 
     init {
         val header = LinearLayout(context).apply {
@@ -1702,18 +1700,19 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             setChecked(Theme.hapticsEnabled, animate = false)
             onCheckedChange = { checked ->
                 currentHapticsEnabled = checked
-                hapticStrengthRow.visibility = if (checked) VISIBLE else GONE
+                updateHapticsRowLayout(checked)
                 onHapticsChanged?.invoke(checked)
             }
         }
+        hapticsRow = makeToggleRow(
+            "Vibración háptica",
+            "Respuesta táctil al pulsar teclas y controles",
+            hapticsSwitch
+        )
         body.addView(
-            makeToggleRow(
-                "Vibración háptica",
-                "Respuesta táctil al pulsar teclas y controles",
-                hapticsSwitch
-            ),
+            hapticsRow,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dpInt(6f)
+                bottomMargin = dpInt(if (Theme.hapticsEnabled) 6f else 12f)
             }
         )
 
@@ -1723,7 +1722,7 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
         val allStrengths = HapticStrength.entries
         for (i in allStrengths.indices) {
             val s = allStrengths[i]
-            val pill = makeSegmentPill(s.labelEs, compact = true) {
+            val pill = makeSegmentPill(s.labelEs, compact = true, fireHaptic = false) {
                 currentHapticStrength = s
                 Theme.hapticStrength = s
                 for ((st, p) in hapticStrengthPills) {
@@ -1736,23 +1735,6 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             hapticStrengthRow.addView(pill, segmentParams(marginEnd = if (i < allStrengths.lastIndex) dpInt(6f) else 0))
         }
         body.addView(hapticStrengthRow, rowParams())
-
-        // 2b. Keep screen on toggle
-        keepScreenOnSwitch = PurpleToggleSwitch(context).apply {
-            setChecked(Theme.keepScreenOn, animate = false)
-            onCheckedChange = { checked ->
-                currentKeepScreenOn = checked
-                onKeepScreenOnChanged?.invoke(checked)
-            }
-        }
-        body.addView(
-            makeToggleRow(
-                "Mantener pantalla encendida",
-                "Evita que la pantalla se apague mientras calculas",
-                keepScreenOnSwitch
-            ),
-            rowParams()
-        )
 
         // 3. Decimal Separator
         body.addView(makeSectionLabel("Separador decimal"))
@@ -1900,7 +1882,6 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             tv.setTextColor(Theme.TEXT_MUTED)
         }
         hapticsSwitch.invalidate()
-        keepScreenOnSwitch.invalidate()
         thousandsSwitch.invalidate()
         preferDecimalsSwitch.invalidate()
 
@@ -1927,34 +1908,41 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             currentThemeSelection,
             currentHapticsEnabled,
             currentHapticStrength,
-            currentThousandsGrouping,
-            currentKeepScreenOn
+            currentThousandsGrouping
         )
         updateIndicators(currentIndicators)
+    }
+
+    private fun updateHapticsRowLayout(enabled: Boolean) {
+        hapticStrengthRow.visibility = if (enabled) VISIBLE else GONE
+        (hapticsRow.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+            val targetBottom = dpInt(if (enabled) 6f else 12f)
+            if (lp.bottomMargin != targetBottom) {
+                lp.bottomMargin = targetBottom
+                hapticsRow.layoutParams = lp
+            }
+        }
     }
 
     fun updatePreferences(
         theme: AppTheme,
         hapticsEnabled: Boolean,
         hapticStrength: HapticStrength = Theme.hapticStrength,
-        thousandsGrouping: Boolean = Theme.thousandsGroupingEnabled,
-        keepScreenOn: Boolean = Theme.keepScreenOn
+        thousandsGrouping: Boolean = Theme.thousandsGroupingEnabled
     ) {
         currentThemeSelection = theme
         currentHapticsEnabled = hapticsEnabled
         currentHapticStrength = hapticStrength
         currentThousandsGrouping = thousandsGrouping
-        currentKeepScreenOn = keepScreenOn
         for ((t, pill) in themePills) {
             stylePill(pill, t == theme)
         }
         hapticsSwitch.setChecked(hapticsEnabled, animate = false)
-        hapticStrengthRow.visibility = if (hapticsEnabled) VISIBLE else GONE
+        updateHapticsRowLayout(hapticsEnabled)
         for ((s, pill) in hapticStrengthPills) {
             stylePill(pill, s == hapticStrength)
         }
         thousandsSwitch.setChecked(thousandsGrouping, animate = false)
-        keepScreenOnSwitch.setChecked(keepScreenOn, animate = false)
     }
 
     fun updateIndicators(ind: Indicators) {
@@ -2018,7 +2006,7 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
         }
         tutorialSubTv = TextView(context).apply {
-            text = "Repetir la guía rápida de gestos, variables, exactos, FACT y gráfica"
+            text = "Guía interactiva paso a paso de gestos, exactos, STO → y f(x)"
             typeface = AppFonts.sansRegular
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
         }
@@ -2053,7 +2041,12 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
         orientation = LinearLayout.HORIZONTAL
     }
 
-    private fun makeSegmentPill(label: String, compact: Boolean = false, onClick: () -> Unit): TextView =
+    private fun makeSegmentPill(
+        label: String,
+        compact: Boolean = false,
+        fireHaptic: Boolean = true,
+        onClick: () -> Unit
+    ): TextView =
         TextView(context).apply {
             text = label
             typeface = AppFonts.sansSemiBold
@@ -2065,7 +2058,9 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                if (fireHaptic) {
+                    Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                }
                 onClick()
             }
         }
@@ -2130,9 +2125,9 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             } else {
                 pm.getPackageInfo(context.packageName, 0)
             }
-            info.versionName?.takeIf { it.isNotBlank() } ?: "3.3.0"
+            info.versionName?.takeIf { it.isNotBlank() } ?: "3.3.1"
         } catch (_: Exception) {
-            "3.3.0"
+            "3.3.1"
         }
     }
 

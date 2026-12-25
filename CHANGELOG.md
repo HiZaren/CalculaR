@@ -2,6 +2,12 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
+## [3.3.1]
+
+- **Vibración háptica fiable en Android 7–16**: uso explícito de `VibrationAttributes.USAGE_MEDIA` (Android 13+) y `AudioAttributes.USAGE_MEDIA` (Android 7–12) para evitar que pulsos cortos se silencien cuando la respuesta táctil del sistema está desactivada o el móvil está en silencio; primitivas HD (`PRIMITIVE_CLICK` / `PRIMITIVE_TICK`) en Android 12+, pulsos `createOneShot` calibrados, fallback a `VIBRATOR_SERVICE` y vista previa única al elegir `Suave | Media | Fuerte`.
+- **Limpieza de Ajustes**: eliminado el ajuste «Mantener pantalla encendida» y corregido el espaciado inferior de la fila «Vibración háptica» al ocultar el selector de intensidad.
+- **Tutorial interactivo renovado (5 pasos en vivo)**: indicaciones animadas de gesto (`↑` y toque), guía que pasa a confirmación con háptica al completar cada acción (deslizar ↑ en `√□`, demo en vivo de `√2` con `S⇔D`, activación real de `STO →` iluminando las teclas doradas `→A…→x`, apertura del panel `f(x)` y cambio rápido `COMP`/`DEG`), restaurando íntegramente sesión, historial y modos al terminar o saltar.
+
 ## [3.3.0]
 
 ### Cálculo simbólico exacto y FACT

@@ -997,6 +997,21 @@ class MathResultView(context: Context) : View(context) {
         }
     }
 
+    fun getSdChipRectRelativeTo(relativeTo: View): RectF? {
+        if (width <= 0 || height <= 0 || visibility != VISIBLE) return null
+        val vLoc = IntArray(2)
+        val rLoc = IntArray(2)
+        getLocationInWindow(vLoc)
+        relativeTo.getLocationInWindow(rLoc)
+        val dx = (vLoc[0] - rLoc[0]).toFloat()
+        val dy = (vLoc[1] - rLoc[1]).toFloat()
+        val chipLeft = dp(12f)
+        val chipW = if (isCmplxMode) dp(46f) else dp(42f)
+        val chipH = if (isCmplxMode) dp(32f) else dp(23f)
+        val chipTop = (height - chipH) * 0.5f
+        return RectF(dx + chipLeft, dy + chipTop, dx + chipLeft + chipW, dy + chipTop + chipH)
+    }
+
     private fun recomputeLayout() {
         if ((!showingFinalResult && !showingPreview) || activeSlot.nodes.isEmpty()) {
             layoutResult = null

@@ -24,7 +24,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
-import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -48,8 +47,7 @@ class MainActivity : Activity() {
         private const val KEY_HAPTICS = "haptics_enabled"
         private const val KEY_HAPTIC_STRENGTH = "haptic_strength"
         private const val KEY_THOUSANDS_GROUPING = "thousands_grouping"
-        private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
-        private const val KEY_TUTORIAL_SEEN = "tutorial_v33_seen"
+        private const val KEY_TUTORIAL_SEEN = "tutorial_v331_seen"
         private const val STATE_SESSION_BUNDLE = "bundle_session_state"
     }
 
@@ -113,9 +111,11 @@ class MainActivity : Activity() {
     private var lastPersistedHistory: String = ""
     private var lastPersistedIndicators: Indicators? = null
     private var lastConstantsSeparator: String = ""
-    private var tutorialAnyKeyPressed = false
-    private var docEmptyBeforeTutorial = true
     private var tutorialSnapshotSession: String = ""
+    private var tutorialSnapshotHistory: String = ""
+    private var tutorialSnapshotAngle: String = "Deg"
+    private var tutorialSnapshotCalcMode: String = "COMP"
+    private var tutorialSnapshotPreferDecimals: Boolean = false
 
     private val startTutorialRunnable = Runnable {
         if (!isFinishing && !isDestroyed) {
@@ -154,9 +154,7 @@ class MainActivity : Activity() {
         Theme.hapticsEnabled = prefs.getBoolean(KEY_HAPTICS, true)
         Theme.hapticStrength = HapticStrength.fromKey(prefs.getString(KEY_HAPTIC_STRENGTH, null))
         Theme.thousandsGroupingEnabled = prefs.getBoolean(KEY_THOUSANDS_GROUPING, true)
-        Theme.keepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN_ON, false)
         Theme.apply(this, activeTheme)
-        applyKeepScreenOnFlag()
 
         isLandscapeLayout = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -169,14 +167,6 @@ class MainActivity : Activity() {
 
         if (!prefs.getBoolean(KEY_TUTORIAL_SEEN, false)) {
             rootFrame.post(startTutorialRunnable)
-        }
-    }
-
-    private fun applyKeepScreenOnFlag() {
-        if (Theme.keepScreenOn) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
@@ -200,7 +190,7 @@ class MainActivity : Activity() {
             }
             return true
         }
-        if (::keypadView.isInitialized && keypadView.isStoMode && ev.actionMasked == MotionEvent.ACTION_DOWN) {
+        if (!tutorialOverlay.isOpen && ::keypadView.isInitialized && keypadView.isStoMode && ev.actionMasked == MotionEvent.ACTION_DOWN) {
             if (hasAnyOverlayOpen() || !keypadView.isPointOnStoTarget(ev.rawX, ev.rawY)) {
                 keypadView.setStoMode(false)
                 swallowStoCancelGesture = true
@@ -331,7 +321,12 @@ class MainActivity : Activity() {
                 dismissPasteBubble()
                 copyFormatOverlay.show(plain, latex, typst)
             }
-            onToggleSd = { dispatchStateAction { engine.toggleSd() } }
+            onToggleSd = {
+                dispatchStateAction { engine.toggleSd() }
+                if (tutorialOverlay.isOnStep(1)) {
+                    tutorialOverlay.notifyStepCompleted(1)
+                }
+            }
             onTogglePolar = { dispatchStateAction { engine.togglePolar() } }
         }
         equationSolutionsView = EquationSolutionsView(this).apply {
@@ -509,9 +504,6 @@ class MainActivity : Activity() {
             onKeyPress = { keyCode ->
                 funcPopupBar.close()
                 dismissPasteBubble()
-                if (tutorialOverlay.isOpen) {
-                    tutorialAnyKeyPressed = true
-                }
                 if (keyCode == "key_equals") {
                     dispatchHeavyStateAction(action = { engine.handleKey(keyCode) })
                 } else {
@@ -530,10 +522,12 @@ class MainActivity : Activity() {
                 dispatchStateAction { engine.systemAddEq() }
             }
             onOpenVariables = {
-                funcPopupBar.close()
-                dismissPasteBubble()
-                variablesSheet.updateVariables(currentState.variables)
-                variablesSheet.open()
+                if (!tutorialOverlay.isOpen) {
+                    funcPopupBar.close()
+                    dismissPasteBubble()
+                    variablesSheet.updateVariables(currentState.variables)
+                    variablesSheet.open()
+                }
             }
             onToggleStoMode = {
                 funcPopupBar.close()
@@ -541,7 +535,11 @@ class MainActivity : Activity() {
                 if (currentState.indicators.shift) {
                     dispatchStateAction { engine.handleKey("key_shift") }
                 }
-                setStoMode(!isStoMode)
+                val activate = !isStoMode
+                setStoMode(activate)
+                if (activate && tutorialOverlay.isOnStep(2)) {
+                    tutorialOverlay.notifyStepCompleted(2)
+                }
             }
             onStoreToVar = { varName ->
                 setStoMode(false)
@@ -556,6 +554,9 @@ class MainActivity : Activity() {
             onToggleFunc = {
                 dismissPasteBubble()
                 toggleFuncBar()
+                if (tutorialOverlay.isOnStep(3) && funcPopupBar.isOpen) {
+                    funcPopupBar.post { tutorialOverlay.notifyStepCompleted(3) }
+                }
             }
             onToggleEng = { dir ->
                 funcPopupBar.close()
@@ -563,9 +564,8 @@ class MainActivity : Activity() {
                 dispatchStateAction { engine.toggleEng(dir) }
             }
             onSecondaryGestureTriggered = {
-                if (tutorialOverlay.isOpen && tutorialOverlay.isOnSwipeStep()) {
-                    tutorialAnyKeyPressed = true
-                    tutorialOverlay.notifyStep1GestureCompleted()
+                if (tutorialOverlay.isOnStep(0)) {
+                    tutorialOverlay.notifyStepCompleted(0)
                 }
             }
         }
@@ -735,11 +735,6 @@ class MainActivity : Activity() {
                 }
                 applyState(currentState, persist = false)
             }
-            onKeepScreenOnChanged = { enabled ->
-                Theme.keepScreenOn = enabled
-                prefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, enabled).apply()
-                applyKeepScreenOnFlag()
-            }
             onDecimalSeparatorChanged = { sep ->
                 dispatchStateAction { engine.setSettings(decimalSeparator = sep) }
             }
@@ -863,16 +858,7 @@ class MainActivity : Activity() {
             setSteps(buildTutorialSteps())
             onFinished = {
                 prefs.edit().putBoolean(KEY_TUTORIAL_SEEN, true).apply()
-                if (tutorialAnyKeyPressed) {
-                    if (docEmptyBeforeTutorial && !currentState.system.active) {
-                        dispatchStateAction { engine.handleKey("key_ac") }
-                    } else if (tutorialSnapshotSession.isNotEmpty()) {
-                        val snap = tutorialSnapshotSession
-                        dispatchStateAction { engine.importSessionState(snap) }
-                    }
-                }
-                tutorialAnyKeyPressed = false
-                tutorialSnapshotSession = ""
+                restoreTutorialSnapshot()
             }
         }
         rootFrame.addView(
@@ -1037,53 +1023,97 @@ class MainActivity : Activity() {
 
     private fun buildTutorialSteps(): List<TutorialOverlayView.StepTarget> = listOf(
         TutorialOverlayView.StepTarget(
-            title = "Desliza arriba: 2ª función y ↶",
-            body = "En teclas con texto dorado, desliza arriba o mantén pulsado: prueba √□, + / − (M+/M−) y AC (↶ deshacer).",
+            title = "2ª función con un gesto",
+            body = "Las teclas con texto dorado tienen 2ª función: desliza arriba o mantén pulsado (por ejemplo ↶ en AC o M+ / M− en + y −).",
+            tryPrompt = "↑ Pruébalo: desliza hacia arriba en √□",
+            successText = "✓ ¡Perfecto! Has activado la raíz cúbica ∛□",
+            interactive = true,
+            gestureCue = TutorialOverlayView.GestureCue.SWIPE_UP,
             cornerRadiusDp = 14f,
             padDp = 6f,
+            onEnter = {
+                engine.invalidatePendingStateOps()
+                engine.setSettings(calcMode = "COMP")
+                applyState(engine.handleKey("key_ac"), persist = false)
+            },
             rectProvider = {
                 keypadView.getKeyView("key_sqrt")?.let { TutorialOverlayView.rectOf(it, tutorialOverlay) }
             }
         ),
         TutorialOverlayView.StepTarget(
-            title = "Variables rápidas y modo STO →",
-            body = "Escribe A–F e y deslizando en 7–9, 4–6 y 1. Desliza en Variables para activar STO → y guardar con un toque (toca fuera para cancelar).",
+            title = "Resultados exactos y S⇔D",
+            body = "CalculaR da fracciones, raíces y múltiplos de π exactos. Toca S⇔D para alternar con decimal (en CMPLX, desliza ↑ en r∠θ).",
+            tryPrompt = "Toca S⇔D para cambiar entre √2 y decimal",
+            successText = "✓ ¡Genial! Cambia de formato sin perder precisión",
+            interactive = true,
+            gestureCue = TutorialOverlayView.GestureCue.TAP,
+            cornerRadiusDp = 14f,
+            padDp = 4f,
+            onEnter = {
+                engine.invalidatePendingStateOps()
+                engine.setSettings(calcMode = "COMP", preferDecimals = false)
+                engine.handleKey("key_ac")
+                engine.handleKey("key_sqrt")
+                engine.handleKey("key_2")
+                applyState(engine.handleKey("key_equals"), persist = false)
+            },
+            rectProvider = { TutorialOverlayView.rectOf(resultHost, tutorialOverlay) },
+            cueRectProvider = { mathResultView.getSdChipRectRelativeTo(tutorialOverlay) },
+            touchRectProvider = { mathResultView.getSdChipRectRelativeTo(tutorialOverlay) }
+        ),
+        TutorialOverlayView.StepTarget(
+            title = "Variables rápidas y STO →",
+            body = "Escribe A–F e y deslizando ↑ en 7–9, 4–6 y 1. Para guardar al instante, activa STO → en Variables y toca una tecla dorada.",
+            tryPrompt = "↑ Pruébalo: desliza arriba (o mantén) en Variables",
+            successText = "✓ ¡STO → activo! Las teclas doradas guardan con un toque",
+            interactive = true,
+            gestureCue = TutorialOverlayView.GestureCue.SWIPE_UP,
             cornerRadiusDp = 12f,
             padDp = 6f,
-            rectProvider = {
-                TutorialOverlayView.rectOf(keypadView.getVariablesPillView(), tutorialOverlay)
-            }
-        ),
-        TutorialOverlayView.StepTarget(
-            title = "Cálculo exacto, S⇔D y cursor 2D",
-            body = "Obtén fracciones, raíces y múltiplos de π exactos. Usa S⇔D para pasar a decimal (en CMPLX, desliza en r∠θ). Toca la fórmula para mover el cursor.",
-            cornerRadiusDp = 16f,
-            padDp = 4f,
-            rectProvider = {
-                TutorialOverlayView.unionOf(listOf(mathDisplayView, resultHost), tutorialOverlay)
-            }
-        ),
-        TutorialOverlayView.StepTarget(
-            title = "Ecuaciones, Sistemas, FACT y Trazar",
-            body = "Desliza en = o usa Sistemas; mantén pulsado → Ans para guardar una raíz en una variable. En f(x) encontrarás FACT y gráficas con modo Trazar.",
-            cornerRadiusDp = 14f,
-            padDp = 6f,
-            rectProvider = {
-                val targets = listOfNotNull(
-                    keypadView.getSystemsPillView(),
-                    keypadView.getFuncPillView(),
-                    keypadView.getKeyView("key_uservar_X"),
-                    keypadView.getKeyView("key_equals")
+            autoAdvanceMs = 1700L,
+            onEnter = { keypadView.setStoMode(false) },
+            onExit = { keypadView.setStoMode(false) },
+            rectProvider = { TutorialOverlayView.rectOf(keypadView.getVariablesPillView(), tutorialOverlay) },
+            completedRectProvider = {
+                TutorialOverlayView.unionOf(
+                    keypadView.getStoTargetViews() + keypadView.getVariablesPillView(),
+                    tutorialOverlay
                 )
-                TutorialOverlayView.unionOf(targets, tutorialOverlay)
             }
         ),
         TutorialOverlayView.StepTarget(
-            title = "Barra superior, Historial y Ajustes",
-            body = "Cambia DEG/RAD y COMP/CMPLX, o toca M para insertarla. En el historial usa Insertar/+ sin borrar tu expresión. En Ajustes: temas, vibración, millares y pantalla activa.",
+            title = "f(x), FACT, gráficas y ecuaciones",
+            body = "En f(x) tienes hiperbólicas, combinatoria, factores primos (FACT) y gráfica con modo Trazar. Para ecuaciones, desliza ↑ en =.",
+            tryPrompt = "Toca f(x) para abrir el panel de funciones",
+            successText = "✓ ¡Listo! Aquí tienes FACT, hiperbólicas y Gráfica",
+            interactive = true,
+            gestureCue = TutorialOverlayView.GestureCue.TAP,
+            cornerRadiusDp = 12f,
+            padDp = 6f,
+            autoAdvanceMs = 1700L,
+            onEnter = { funcPopupBar.close() },
+            onExit = { funcPopupBar.close() },
+            rectProvider = { TutorialOverlayView.rectOf(keypadView.getFuncPillView(), tutorialOverlay) },
+            completedRectProvider = {
+                TutorialOverlayView.unionOf(
+                    listOf(funcPopupBar, keypadView.getFuncPillView()),
+                    tutorialOverlay
+                )
+            }
+        ),
+        TutorialOverlayView.StepTarget(
+            title = "Barra rápida, Historial y Ajustes",
+            body = "Cambia DEG/RAD o COMP/CMPLX con un toque. En el historial usa Insertar/+ sin borrar tu fórmula, y ajusta temas y vibración en Ajustes.",
+            tryPrompt = "Toca COMP (o DEG) para probar el cambio rápido",
+            successText = "✓ ¡Todo listo! Pulsa «¡Empezar!» para usar CalculaR",
+            interactive = true,
+            gestureCue = TutorialOverlayView.GestureCue.TAP,
             cornerRadiusDp = 14f,
             padDp = 4f,
-            rectProvider = { TutorialOverlayView.rectOf(topBarView, tutorialOverlay) }
+            autoAdvanceMs = 0L,
+            rectProvider = { TutorialOverlayView.rectOf(topBarView, tutorialOverlay) },
+            cueRectProvider = { TutorialOverlayView.rectOf(modePill, tutorialOverlay) },
+            touchRectProvider = { TutorialOverlayView.unionOf(listOf(anglePill, modePill), tutorialOverlay) }
         )
     )
 
@@ -1093,17 +1123,47 @@ class MainActivity : Activity() {
         keypadView.setStoMode(false)
         storeVarOverlay.close()
         copyFormatOverlay.close()
-        if (currentState.system.active) {
-            dispatchStateAction { engine.exitSystemMode() }
-        }
-        docEmptyBeforeTutorial = currentState.inputSlot.nodes.isEmpty()
-        tutorialSnapshotSession = if (!docEmptyBeforeTutorial && !engine.isBusy) {
+
+        tutorialSnapshotAngle = currentState.indicators.angleMode
+        tutorialSnapshotCalcMode = if (currentState.indicators.cmplx) "CMPLX" else "COMP"
+        tutorialSnapshotPreferDecimals = currentState.indicators.preferDecimals
+        tutorialSnapshotHistory = lastPersistedHistory
+        tutorialSnapshotSession = if (!engine.isBusy) {
             engine.exportSessionState()
         } else {
             ""
         }
-        tutorialAnyKeyPressed = false
+
+        if (currentState.system.active) {
+            engine.invalidatePendingStateOps()
+            applyState(engine.exitSystemMode(), persist = false)
+        }
         tutorialOverlay.start()
+    }
+
+    private fun restoreTutorialSnapshot() {
+        funcPopupBar.close()
+        keypadView.setStoMode(false)
+        engine.invalidatePendingStateOps()
+        var restored = engine.setSettings(
+            preferDecimals = tutorialSnapshotPreferDecimals,
+            angleMode = tutorialSnapshotAngle,
+            calcMode = tutorialSnapshotCalcMode
+        )
+        restored = if (tutorialSnapshotHistory.isEmpty()) {
+            engine.clearHistory()
+        } else {
+            engine.importHistory(tutorialSnapshotHistory)
+        }
+        if (tutorialSnapshotSession.isNotEmpty()) {
+            restored = engine.importSessionState(tutorialSnapshotSession)
+        }
+        tutorialSnapshotSession = ""
+        tutorialSnapshotHistory = ""
+        tutorialSnapshotAngle = "Deg"
+        tutorialSnapshotCalcMode = "COMP"
+        tutorialSnapshotPreferDecimals = false
+        applyState(restored, persist = false)
     }
 
     private fun performPasteFromClipboard() {
@@ -1218,11 +1278,17 @@ class MainActivity : Activity() {
         anglePill = makeTopBarPill("DEG") {
             funcPopupBar.close()
             dispatchStateAction { engine.cycleAngleMode() }
+            if (tutorialOverlay.isOnStep(4)) {
+                tutorialOverlay.notifyStepCompleted(4)
+            }
         }
         // Always-visible tappable COMP/CMPLX pill
         modePill = makeTopBarPill("COMP") {
             funcPopupBar.close()
             dispatchStateAction { engine.toggleCalcMode() }
+            if (tutorialOverlay.isOnStep(4)) {
+                tutorialOverlay.notifyStepCompleted(4)
+            }
         }
         // Tappable FIX chip -> opens Ajustes directly
         fixChip = makeStatusChip("FIX", Theme.ACCENT_PURPLE, Theme.ACCENT_PURPLE_SOFT, Theme.ACCENT_PURPLE_BORDER) {
@@ -1231,8 +1297,7 @@ class MainActivity : Activity() {
                 activeTheme,
                 Theme.hapticsEnabled,
                 Theme.hapticStrength,
-                Theme.thousandsGroupingEnabled,
-                Theme.keepScreenOn
+                Theme.thousandsGroupingEnabled
             )
             settingsSheet.updateIndicators(currentState.indicators)
             settingsSheet.open()
@@ -1291,8 +1356,7 @@ class MainActivity : Activity() {
                     activeTheme,
                     Theme.hapticsEnabled,
                     Theme.hapticStrength,
-                    Theme.thousandsGroupingEnabled,
-                    Theme.keepScreenOn
+                    Theme.thousandsGroupingEnabled
                 )
                 settingsSheet.updateIndicators(currentState.indicators)
                 settingsSheet.open()
@@ -1480,7 +1544,7 @@ class MainActivity : Activity() {
             variablesSheet.updateVariables(state.variables)
         }
 
-        if (persist) {
+        if (persist && !tutorialOverlay.isOpen) {
             persistIfChanged(state)
             if (state.actionMessage.isNotEmpty()) {
                 showToast(state.actionMessage)

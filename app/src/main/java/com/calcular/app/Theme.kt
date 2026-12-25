@@ -10,7 +10,9 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
 import android.os.Build
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -55,10 +57,13 @@ object Theme {
     var hapticsEnabled: Boolean = true
     var hapticStrength: HapticStrength = HapticStrength.MEDIUM
     var thousandsGroupingEnabled: Boolean = true
-    var keepScreenOn: Boolean = false
 
     private var cachedVibrator: Vibrator? = null
-    private var vibratorResolved: Boolean = false
+    private var primitivesChecked: Boolean = false
+    private var supportsClickPrimitive: Boolean = false
+    private var supportsTickPrimitive: Boolean = false
+    private var cachedVibrationAttrs: Any? = null
+    private var cachedAudioAttrs: AudioAttributes? = null
 
     // Core Surfaces
     var BG: Int = 0xFF0C0A13.toInt()
@@ -159,23 +164,79 @@ object Theme {
         }
     }
 
+    internal data class HapticSpec(
+        val durationMs: Long,
+        val amplitude: Int,
+        val noAmpDurationMs: Long,
+        val primitiveScale: Float
+    )
+
+    internal fun hapticSpec(strength: HapticStrength, tier: Int): HapticSpec = when (strength) {
+        HapticStrength.LIGHT -> when (tier) {
+            0 -> HapticSpec(durationMs = 12L, amplitude = 105, noAmpDurationMs = 12L, primitiveScale = 0.45f)
+            2 -> HapticSpec(durationMs = 28L, amplitude = 185, noAmpDurationMs = 30L, primitiveScale = 0.72f)
+            else -> HapticSpec(durationMs = 18L, amplitude = 145, noAmpDurationMs = 18L, primitiveScale = 0.55f)
+        }
+        HapticStrength.MEDIUM -> when (tier) {
+            0 -> HapticSpec(durationMs = 18L, amplitude = 165, noAmpDurationMs = 18L, primitiveScale = 0.68f)
+            2 -> HapticSpec(durationMs = 38L, amplitude = 240, noAmpDurationMs = 42L, primitiveScale = 0.94f)
+            else -> HapticSpec(durationMs = 25L, amplitude = 210, noAmpDurationMs = 26L, primitiveScale = 0.80f)
+        }
+        HapticStrength.STRONG -> when (tier) {
+            0 -> HapticSpec(durationMs = 24L, amplitude = 225, noAmpDurationMs = 26L, primitiveScale = 0.90f)
+            2 -> HapticSpec(durationMs = 50L, amplitude = 255, noAmpDurationMs = 58L, primitiveScale = 1.0f)
+            else -> HapticSpec(durationMs = 36L, amplitude = 255, noAmpDurationMs = 38L, primitiveScale = 1.0f)
+        }
+    }
+
+    private fun resolveAudioAttrs(): AudioAttributes {
+        cachedAudioAttrs?.let { return it }
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        cachedAudioAttrs = attrs
+        return attrs
+    }
+
     private fun resolveVibrator(context: Context): Vibrator? {
-        if (!vibratorResolved) {
-            vibratorResolved = true
-            cachedVibrator = try {
-                val appCtx = context.applicationContext ?: context
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val vm = appCtx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
-                    vm?.defaultVibrator
-                } else {
-                    @Suppress("DEPRECATION")
-                    appCtx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-                }
+        cachedVibrator?.let { return it }
+        val appCtx = context.applicationContext ?: context
+        var resolved: Vibrator? = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            resolved = try {
+                val vm = appCtx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
             } catch (_: Throwable) {
                 null
             }
         }
-        return cachedVibrator
+        if (resolved == null || !resolved.hasVibrator()) {
+            resolved = try {
+                @Suppress("DEPRECATION")
+                appCtx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        if (resolved != null && resolved.hasVibrator()) {
+            cachedVibrator = resolved
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !primitivesChecked) {
+                primitivesChecked = true
+                supportsClickPrimitive = try {
+                    resolved.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_CLICK)
+                } catch (_: Throwable) {
+                    false
+                }
+                supportsTickPrimitive = try {
+                    resolved.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK)
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            return resolved
+        }
+        return null
     }
 
     fun performHaptic(view: View, feedbackConstant: Int) {
@@ -185,53 +246,39 @@ object Theme {
             HapticFeedbackConstants.LONG_PRESS -> 2
             else -> 1
         }
+        val spec = hapticSpec(hapticStrength, tier)
         val vib = resolveVibrator(view.context)
-        if (vib != null && vib.hasVibrator()) {
+        if (vib != null) {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    val effect = if (vib.hasAmplitudeControl()) {
-                        val (ms, amp) = when (hapticStrength) {
-                            HapticStrength.LIGHT -> when (tier) {
-                                0 -> 8L to 45
-                                2 -> 18L to 110
-                                else -> 10L to 70
-                            }
-                            HapticStrength.MEDIUM -> when (tier) {
-                                0 -> 10L to 85
-                                2 -> 24L to 185
-                                else -> 14L to 130
-                            }
-                            HapticStrength.STRONG -> when (tier) {
-                                0 -> 14L to 145
-                                2 -> 32L to 255
-                                else -> 20L to 210
-                            }
+                    val effect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && supportsClickPrimitive) {
+                        val prim = if (tier == 0 && supportsTickPrimitive) {
+                            VibrationEffect.Composition.PRIMITIVE_TICK
+                        } else {
+                            VibrationEffect.Composition.PRIMITIVE_CLICK
                         }
-                        VibrationEffect.createOneShot(ms, amp)
-                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hapticStrength == HapticStrength.MEDIUM) {
-                        val predefined = when (tier) {
-                            0 -> VibrationEffect.EFFECT_TICK
-                            2 -> VibrationEffect.EFFECT_HEAVY_CLICK
-                            else -> VibrationEffect.EFFECT_CLICK
-                        }
-                        VibrationEffect.createPredefined(predefined)
+                        VibrationEffect.startComposition()
+                            .addPrimitive(prim, spec.primitiveScale)
+                            .compose()
+                    } else if (vib.hasAmplitudeControl()) {
+                        VibrationEffect.createOneShot(spec.durationMs, spec.amplitude)
                     } else {
-                        val ms = when (hapticStrength) {
-                            HapticStrength.LIGHT -> when (tier) { 0 -> 6L; 2 -> 16L; else -> 9L }
-                            HapticStrength.MEDIUM -> when (tier) { 0 -> 10L; 2 -> 24L; else -> 14L }
-                            HapticStrength.STRONG -> when (tier) { 0 -> 16L; 2 -> 34L; else -> 22L }
-                        }
-                        VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE)
+                        VibrationEffect.createOneShot(spec.noAmpDurationMs, VibrationEffect.DEFAULT_AMPLITUDE)
                     }
-                    vib.vibrate(effect)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val attrs = (cachedVibrationAttrs as? VibrationAttributes)
+                            ?: VibrationAttributes.Builder()
+                                .setUsage(VibrationAttributes.USAGE_MEDIA)
+                                .build()
+                                .also { cachedVibrationAttrs = it }
+                        vib.vibrate(effect, attrs)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        vib.vibrate(effect, resolveAudioAttrs())
+                    }
                 } else {
-                    val ms = when (hapticStrength) {
-                        HapticStrength.LIGHT -> when (tier) { 0 -> 6L; 2 -> 16L; else -> 9L }
-                        HapticStrength.MEDIUM -> when (tier) { 0 -> 10L; 2 -> 24L; else -> 14L }
-                        HapticStrength.STRONG -> when (tier) { 0 -> 16L; 2 -> 34L; else -> 22L }
-                    }
                     @Suppress("DEPRECATION")
-                    vib.vibrate(ms)
+                    vib.vibrate(spec.noAmpDurationMs, resolveAudioAttrs())
                 }
                 return
             } catch (_: Throwable) {
@@ -240,7 +287,11 @@ object Theme {
         }
         try {
             @Suppress("DEPRECATION")
-            view.performHapticFeedback(feedbackConstant, HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING)
+            view.performHapticFeedback(
+                feedbackConstant,
+                HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING or
+                    HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
+            )
         } catch (_: Throwable) {
         }
     }

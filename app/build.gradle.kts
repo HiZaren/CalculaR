@@ -33,8 +33,8 @@ android {
         applicationId = "com.calcular.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 9
-        versionName = "3.3.0"
+        versionCode = 10
+        versionName = "3.3.1"
     }
 
     if (hasReleaseSigning) {

@@ -98,6 +98,8 @@ class KeypadView(context: Context) : LinearLayout(context) {
 
     fun getVariablesPillView(): View = variablesPill
 
+    fun getStoTargetViews(): List<View> = stoTargets.keys.mapNotNull { keyMap[it] }
+
     fun setStoMode(active: Boolean) {
         if (isStoMode == active) return
         isStoMode = active
