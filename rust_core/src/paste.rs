@@ -1705,7 +1705,7 @@ impl ExprParser {
             // Allow short implicit variable products strictly composed of [xyzw] (e.g. "xy", "xyz")
             let all_sys_vars = word
                 .chars()
-                .all(|c| matches!(c.to_ascii_lowercase(), 'x' | 'y' | 'z' | 'w'));
+                .all(|c| matches!(c.to_ascii_lowercase(), 'w'..='z'));
             if all_sys_vars && word.len() <= 4 {
                 let mut out = Vec::with_capacity(word.len());
                 for ch in word.chars() {
