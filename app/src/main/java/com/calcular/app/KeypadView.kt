@@ -37,17 +37,25 @@ class KeypadView(context: Context) : LinearLayout(context) {
     var onOpenConstants: (() -> Unit)? = null
     var onToggleFunc: (() -> Unit)? = null
     var onToggleEng: ((dir: Int) -> Unit)? = null
+    var onToggleStoMode: (() -> Unit)? = null
+    var onStoreToVar: ((String) -> Unit)? = null
     var onSecondaryGestureTriggered: ((String) -> Unit)? = null
+
+    var isStoMode: Boolean = false
+        private set
 
     private val allKeys = ArrayList<CalcKeyView>(36)
     private val allPills = ArrayList<UtilityPillView>(12)
     private val keyMap = HashMap<String, CalcKeyView>(36)
+    private val stoTargets = HashMap<String, String>(8)
+    private val scratchLoc = IntArray(2)
     private lateinit var commaKey: CalcKeyView
     private lateinit var equalsKey: CalcKeyView
 
     private lateinit var normalStrip: LinearLayout
     private lateinit var systemStrip: LinearLayout
     private lateinit var systemsPill: UtilityPillView
+    private lateinit var variablesPill: UtilityPillView
     private lateinit var addEqPill: UtilityPillView
     private lateinit var funcPill: UtilityPillView
     private lateinit var engPill: UtilityPillView
@@ -58,6 +66,15 @@ class KeypadView(context: Context) : LinearLayout(context) {
     private fun dpInt(v: Float): Int = (v * density).toInt()
 
     init {
+        stoTargets["key_7"] = "A"
+        stoTargets["key_8"] = "B"
+        stoTargets["key_9"] = "C"
+        stoTargets["key_4"] = "D"
+        stoTargets["key_5"] = "E"
+        stoTargets["key_6"] = "F"
+        stoTargets["key_1"] = "y"
+        stoTargets["key_uservar_X"] = "x"
+
         orientation = VERTICAL
         clipChildren = false
         clipToPadding = false
@@ -79,6 +96,32 @@ class KeypadView(context: Context) : LinearLayout(context) {
 
     fun getFuncPillView(): View = funcPill
 
+    fun getVariablesPillView(): View = variablesPill
+
+    fun setStoMode(active: Boolean) {
+        if (isStoMode == active) return
+        isStoMode = active
+        variablesPill.isToggledActive = active
+        for (k in allKeys) {
+            k.stoModeActive = active
+        }
+    }
+
+    fun isPointOnStoTarget(rawX: Float, rawY: Float): Boolean {
+        if (!isStoMode || !isShown) return false
+        for (code in stoTargets.keys) {
+            val v = keyMap[code] ?: continue
+            if (!v.isShown) continue
+            v.getLocationOnScreen(scratchLoc)
+            val l = scratchLoc[0].toFloat()
+            val t = scratchLoc[1].toFloat()
+            if (rawX >= l && rawX <= l + v.width && rawY >= t && rawY <= t + v.height) {
+                return true
+            }
+        }
+        return false
+    }
+
     fun applyTheme() {
         for (p in allPills) {
             p.applyTheme()
@@ -96,6 +139,9 @@ class KeypadView(context: Context) : LinearLayout(context) {
         equalsKey.isEquationMode = state.isEquationMode
 
         val inSys = state.system.active
+        if (inSys && isStoMode) {
+            setStoMode(false)
+        }
         normalStrip.visibility = if (inSys) GONE else VISIBLE
         systemStrip.visibility = if (inSys) VISIBLE else GONE
         if (inSys) {
@@ -104,6 +150,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
             addEqPill.alpha = if (canAdd) 1f else 0.42f
         }
 
+        variablesPill.isShiftMorphed = ind.shift
         engPill.isShiftMorphed = ind.shift
 
         for (k in allKeys) {
@@ -146,11 +193,19 @@ class KeypadView(context: Context) : LinearLayout(context) {
                 onTap = { onOpenSystems?.invoke() }
             )
         )
-        val variablesPill = registerPill(
+        variablesPill = registerPill(
             UtilityPillView(
                 context = context,
                 primaryLabel = "Variables",
-                onTap = { onOpenVariables?.invoke() }
+                shiftLabel = "STO",
+                onTap = {
+                    if (currentIndicators.shift) {
+                        onToggleStoMode?.invoke()
+                    } else {
+                        onOpenVariables?.invoke()
+                    }
+                },
+                onLongPress = { onToggleStoMode?.invoke() }
             )
         )
         val constantsPill = registerPill(
@@ -425,16 +480,16 @@ class KeypadView(context: Context) : LinearLayout(context) {
     private fun buildNumericPad() {
         val rows = listOf(
             listOf(
-                KeySpec("key_7", KeyStyle.NUM, "7"),
-                KeySpec("key_8", KeyStyle.NUM, "8"),
-                KeySpec("key_9", KeyStyle.NUM, "9"),
+                KeySpec("key_7", KeyStyle.NUM, "7", shiftCode = "key_uservar_A", shiftLabel = "A"),
+                KeySpec("key_8", KeyStyle.NUM, "8", shiftCode = "key_uservar_B", shiftLabel = "B"),
+                KeySpec("key_9", KeyStyle.NUM, "9", shiftCode = "key_uservar_C", shiftLabel = "C"),
                 KeySpec("key_del", KeyStyle.ACTION, "DEL", repeatable = true),
-                KeySpec("key_ac", KeyStyle.ACTION, "AC")
+                KeySpec("key_ac", KeyStyle.ACTION, "AC", shiftCode = "key_undo", shiftLabel = "↶")
             ),
             listOf(
-                KeySpec("key_4", KeyStyle.NUM, "4"),
-                KeySpec("key_5", KeyStyle.NUM, "5"),
-                KeySpec("key_6", KeyStyle.NUM, "6"),
+                KeySpec("key_4", KeyStyle.NUM, "4", shiftCode = "key_uservar_D", shiftLabel = "D"),
+                KeySpec("key_5", KeyStyle.NUM, "5", shiftCode = "key_uservar_E", shiftLabel = "E"),
+                KeySpec("key_6", KeyStyle.NUM, "6", shiftCode = "key_uservar_F", shiftLabel = "F"),
                 KeySpec("key_x", KeyStyle.OP, "×"),
                 KeySpec(
                     code = "key_frac",
@@ -446,11 +501,11 @@ class KeypadView(context: Context) : LinearLayout(context) {
                 )
             ),
             listOf(
-                KeySpec("key_1", KeyStyle.NUM, "1"),
+                KeySpec("key_1", KeyStyle.NUM, "1", shiftCode = "key_uservar_Y", shiftLabel = "y"),
                 KeySpec("key_2", KeyStyle.NUM, "2"),
                 KeySpec("key_3", KeyStyle.NUM, "3"),
-                KeySpec("key_plus", KeyStyle.OP, "+"),
-                KeySpec("key_minus", KeyStyle.OP, "−")
+                KeySpec("key_plus", KeyStyle.OP, "+", shiftCode = "key_M_plus", shiftLabel = "M+"),
+                KeySpec("key_minus", KeyStyle.OP, "−", shiftCode = "key_M_minus", shiftLabel = "M−")
             ),
             listOf(
                 KeySpec("key_0", KeyStyle.NUM, "0"),
@@ -512,11 +567,18 @@ class KeypadView(context: Context) : LinearLayout(context) {
     }
 
     private fun makeKey(spec: KeySpec): CalcKeyView {
+        val stoLabel = stoTargets[spec.code]
         val key = CalcKeyView(
             context = context,
             spec = spec,
+            stoDisplayName = stoLabel,
             onTrigger = { code -> onKeyPress?.invoke(code) },
-            onSecondaryTriggered = { secCode -> onSecondaryGestureTriggered?.invoke(secCode) }
+            onSecondaryTriggered = { secCode -> onSecondaryGestureTriggered?.invoke(secCode) },
+            onStoStore = stoLabel?.let { label ->
+                val engineName = label.uppercase(java.util.Locale.US)
+                val callback: () -> Unit = { onStoreToVar?.invoke(engineName) }
+                callback
+            }
         )
         allKeys.add(key)
         keyMap[spec.code] = key
@@ -827,9 +889,20 @@ private class UtilityPillView(
 class CalcKeyView(
     context: Context,
     val spec: KeySpec,
+    private val stoDisplayName: String? = null,
     private val onTrigger: (String) -> Unit,
-    private val onSecondaryTriggered: ((String) -> Unit)? = null
+    private val onSecondaryTriggered: ((String) -> Unit)? = null,
+    private val onStoStore: (() -> Unit)? = null
 ) : View(context) {
+
+    var stoModeActive: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                cancelPress()
+                invalidate()
+            }
+        }
 
     var dynamicPrimaryOverride: String? = null
         set(value) {
@@ -993,6 +1066,41 @@ class CalcKeyView(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (stoModeActive) {
+            if (stoDisplayName == null) return false
+            val slop = dp(14f)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    isKeyPressed = true
+                    hasRepeated = false
+                    hasLongPressed = false
+                    isSwipedUp = false
+                    animate().scaleX(0.94f).scaleY(0.94f).translationY(0f).setDuration(55L).start()
+                    Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!isKeyPressed) return true
+                    val inside = event.x >= -slop && event.x <= width + slop &&
+                        event.y >= -slop && event.y <= height + slop
+                    if (!inside) cancelPress()
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val fire = isKeyPressed
+                    cancelPress()
+                    if (fire) onStoStore?.invoke()
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    cancelPress()
+                    return true
+                }
+            }
+            return true
+        }
+
         val cur = activeSpec
         val slop = dp(14f)
         val canSwipeUp = cur.shiftCode != null && !indicators.shift && !hasLongPressed
@@ -1090,17 +1198,38 @@ class CalcKeyView(
         if (w <= 0f || h <= 0f) return
 
         val cur = activeSpec
-        val shiftOn = indicators.shift
-        val hasSecondaryVisual = cur.shiftLabel != null || cur.shiftGlyph != CustomGlyph.NONE
-        val morphShift = (shiftOn || isSwipedUp) && hasSecondaryVisual
-        val dimmed = shiftOn && !morphShift &&
-            cur.code != "key_equals" && cur.code != "key_ac" && cur.code != "key_del"
-
         val radius = when (cur.style) {
             KeyStyle.VAR_X, KeyStyle.EQ_SIGN, KeyStyle.CMPLX, KeyStyle.SCI -> dp(12.5f)
             else -> dp(14f)
         }
         rectF.set(dp(0.6f), dp(0.6f), w - dp(0.6f), h - dp(0.6f))
+
+        if (stoModeActive && stoDisplayName != null) {
+            bgPaint.shader = null
+            bgPaint.color = Theme.SHIFT_BG
+            canvas.drawRoundRect(rectF, radius, radius, bgPaint)
+            rimPaint.color = Theme.SHIFT_GOLD
+            rimPaint.strokeWidth = dp(1.35f)
+            canvas.drawRoundRect(rectF, radius, radius, rimPaint)
+            if (isKeyPressed) {
+                pressPaint.color = Theme.KEY_PRESS_OVERLAY
+                canvas.drawRoundRect(rectF, radius, radius, pressPaint)
+            }
+            mainTextPaint.color = Theme.SHIFT_GOLD
+            mainTextPaint.alpha = 255
+            mainTextPaint.typeface = AppFonts.monoBold
+            mainTextPaint.textSize = min(dp(18f), h * 0.36f)
+            val fm = mainTextPaint.fontMetrics
+            val baseline = h * 0.51f - (fm.ascent + fm.descent) * 0.5f
+            canvas.drawText("→$stoDisplayName", w * 0.5f, baseline, mainTextPaint)
+            return
+        }
+
+        val shiftOn = indicators.shift && !stoModeActive
+        val hasSecondaryVisual = cur.shiftLabel != null || cur.shiftGlyph != CustomGlyph.NONE
+        val morphShift = ((shiftOn && cur.code != "key_ac") || isSwipedUp) && hasSecondaryVisual
+        val dimmed = !stoModeActive && shiftOn && !morphShift &&
+            cur.code != "key_equals" && cur.code != "key_ac" && cur.code != "key_del"
 
         // 1. Background & rim
         if (cur.style == KeyStyle.EQUALS && !morphShift) {
@@ -1119,7 +1248,7 @@ class CalcKeyView(
                 isSwipedUp -> Pair(Theme.SHIFT_BG, Theme.SHIFT_GOLD)
                 morphShift -> Pair(Theme.SHIFT_BG, Theme.SHIFT_BORDER)
                 else -> when (cur.style) {
-                    KeyStyle.VAR_X -> Pair(Theme.X_KEY_BG, Theme.X_KEY_RIM)
+                    KeyStyle.VAR_X -> Pair(Theme.SCI_KEY, Theme.SCI_KEY_RIM)
                     KeyStyle.EQ_SIGN -> Pair(Theme.EQ_KEY_BG, Theme.EQ_KEY_RIM)
                     KeyStyle.CMPLX -> Pair(Theme.CMPLX_BG, Theme.CMPLX_BORDER)
                     KeyStyle.SCI -> Pair(
@@ -1149,7 +1278,7 @@ class CalcKeyView(
             rimPaint.strokeWidth = when {
                 isSwipedUp -> dp(1.55f)
                 morphShift || longPressFlashAlpha > 0.1f -> dp(1.3f)
-                cur.style == KeyStyle.VAR_X || cur.style == KeyStyle.CMPLX || cur.isCmplxShiftHint -> dp(1.1f)
+                cur.style == KeyStyle.CMPLX || cur.isCmplxShiftHint -> dp(1.1f)
                 else -> dp(0.9f)
             }
             canvas.drawRoundRect(rectF, radius, radius, rimPaint)
@@ -1168,7 +1297,11 @@ class CalcKeyView(
             canvas.drawRoundRect(rectF, radius, radius, pressPaint)
         }
 
-        val contentAlpha = if (dimmed) 104 else 255
+        val contentAlpha = when {
+            stoModeActive -> 92
+            dimmed -> 104
+            else -> 255
+        }
 
         // 2. Content: Swipe-Up Preview state vs Normal state
         if (morphShift) {
@@ -1194,7 +1327,7 @@ class CalcKeyView(
             }
             val mainColor = when (cur.style) {
                 KeyStyle.EQUALS -> Color.WHITE
-                KeyStyle.VAR_X -> Theme.X_KEY_TEXT
+                KeyStyle.VAR_X -> Theme.TEXT_PRIMARY
                 KeyStyle.EQ_SIGN -> Theme.EQ_KEY_TEXT
                 KeyStyle.CMPLX -> Theme.CMPLX_CYAN
                 KeyStyle.ACTION -> Theme.ACTION_TEXT

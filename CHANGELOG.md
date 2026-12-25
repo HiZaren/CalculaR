@@ -2,6 +2,27 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
+## [3.3.0]
+
+### Cálculo simbólico exacto y FACT
+- Evaluación simbólica exacta por defecto (estilo ClassWiz): fracciones irreducibles (`p/q`), radicales cuadráticos simplificados, racionalizados y desanidados cuando aplica (`k√r/q`, `(a + b√r)/q`), múltiplos exactos de `π` y valores trigonométricos e inversos notables en `Deg`, `Rad` y `Gra`.
+- Soporte exacto en modo `CMPLX` (`a+bi`, `e^(iπq)` y forma polar `r∠θ` exacta), manteniendo decimal en logaritmos, raíces no cuadráticas, sumas simbólicas mixtas, radicales anidados no simplificables y fracciones grandes; `Fix_n`/`Sci_n` se respetan en enteros.
+- Separación entre `r∠θ` y `S⇔D` en `CMPLX`: tocar `r∠θ` alterna rectangular/polar y deslizar arriba, mantener pulsado o usar `SHIFT + toque` en `r∠θ` alterna exacto/decimal (`S⇔D`) sin alterar el valor numérico de `Ans` ni las gráficas.
+- Factorización en números primos (**`FACT`**) desde el panel `f(x)` con detección de primos y deshacer (**`↶`**) deslizando hacia arriba en `AC` (sin sobrescribir el snapshot con doble `AC`, compatible con `DEL`, pegado y Sistemas).
+
+### Variables rápidas, modo STO e historial
+- Acceso rápido a variables con `SHIFT`/deslizar/mantener pulsado en teclas numéricas (`7→A`, `8→B`, `9→C`, `4→D`, `5→E`, `6→F`, `1→y`) y memoria acumulada `M+`/`M−` en `+`/`−`.
+- Nuevo **modo `STO →`** deslizando arriba o manteniendo pulsado `Variables`: las 8 teclas objetivo pasan a dorado `→A…→F, →y, →x` para guardar con un toque (tocar fuera cancela y consume el gesto).
+- El chip **`M`** de la barra superior inserta `M` directamente al tocarlo (mantener pulsado abre el panel de Variables) y se retiran los botones redundantes `M+`/`M−` de la hoja de Variables.
+- Guardado directo de raíces de ecuaciones y sistemas en variables (`A–F, x, y`) manteniendo pulsado **`→ Ans`** (conservando el valor exacto si existe).
+- Inserción no destructiva de resultados desde el historial (**`Insertar`** / **`+`**) en la expresión actual sin borrar lo escrito.
+
+### Gráficas, interfaz, háptica y ajustes
+- Nuevo modo **`Trazar`** en gráficas `f(x)` con retícula discontinua, lectura `(x, f(x))` e imán con háptica a raíces, intersección con el eje Y y extremos locales.
+- Separador visual de millares desde **4 cifras** (configurable en Ajustes, activado por defecto) sin alterar el AST, cursor ni copiado en Texto/LaTeX/Typst.
+- Color **azul zafiro** para el modo complejo en temas oscuros (`Oscuro`, `AMOLED` y `Dinámico` oscuro), tecla `x` con estilo neutro y eliminación del contador numérico sobre el icono del historial.
+- Vibración háptica real mediante `Vibrator`/`VibratorManager` (permiso `VIBRATE`) con selector de intensidad (**`Suave | Media | Fuerte`**), nueva opción **«Mantener pantalla encendida»** y tutorial interactivo de 5 pasos actualizado.
+
 ## [3.2.0]
 
 ### Precisión matemática y correcciones

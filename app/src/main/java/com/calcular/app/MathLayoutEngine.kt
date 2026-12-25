@@ -219,7 +219,9 @@ class MathLayoutEngine(context: Context) {
         val padLeft: Float,
         override val width: Float,
         override val ascent: Float,
-        override val descent: Float
+        override val descent: Float,
+        val groupedBreaks: IntArray? = null,
+        val groupGap: Float = 0f
     ) : MathBox()
 
     private class ScaledParenBox(
@@ -653,10 +655,47 @@ class MathLayoutEngine(context: Context) {
                 }
             }
 
+            val extraLeftGap = if (Theme.thousandsGroupingEnabled && currentEntries.size >= 4) {
+                val gaps = FloatArray(currentEntries.size)
+                val gapPx = textSize * 0.18f
+                fun isSingleDigit(idx: Int): Boolean {
+                    val b = currentEntries[idx].box
+                    return b is TextBox && !b.italic && !b.bold && b.text.length == 1 && b.text[0] in '0'..'9'
+                }
+                fun isDecimalSep(idx: Int): Boolean {
+                    val b = currentEntries[idx].box
+                    return b is TextBox && (b.text == "." || b.text == ",")
+                }
+                var i = 0
+                while (i < currentEntries.size) {
+                    if (isSingleDigit(i)) {
+                        val skip = i > 0 && isDecimalSep(i - 1)
+                        var j = i
+                        while (j < currentEntries.size && isSingleDigit(j)) j++
+                        val len = j - i
+                        if (!skip && len >= 4) {
+                            for (k in 1 until len) {
+                                if ((len - k) % 3 == 0) {
+                                    gaps[i + k] = gapPx
+                                }
+                            }
+                        }
+                        i = j
+                    } else {
+                        i++
+                    }
+                }
+                gaps
+            } else {
+                null
+            }
+
             var x = 0f
             var asc = baseAscent
             var desc = baseDescent
-            for (entry in currentEntries) {
+            for (idx in currentEntries.indices) {
+                val entry = currentEntries[idx]
+                if (extraLeftGap != null) x += extraLeftGap[idx]
                 entry.relX = x
                 x += entry.box.width
                 if (entry.box.ascent > asc) asc = entry.box.ascent
@@ -765,6 +804,35 @@ class MathLayoutEngine(context: Context) {
         }
     }
 
+    private fun computeNumericGroupBreaks(text: String): IntArray? {
+        if (text.length < 4) return null
+        val n = text.length
+        val out = ArrayList<Int>(4)
+        var i = 0
+        while (i < n) {
+            val ch = text[i]
+            if (ch in '0'..'9') {
+                val prev = if (i > 0) text[i - 1] else '\u0000'
+                val skip = prev == '.' || prev == ',' || prev == '^' || prev == '_' ||
+                    prev in 'a'..'z' || prev in 'A'..'Z'
+                var j = i
+                while (j < n && text[j] in '0'..'9') j++
+                val len = j - i
+                if (!skip && len >= 4) {
+                    for (k in 1 until len) {
+                        if ((len - k) % 3 == 0) {
+                            out.add(i + k)
+                        }
+                    }
+                }
+                i = j
+            } else {
+                i++
+            }
+        }
+        return if (out.isEmpty()) null else out.toIntArray()
+    }
+
     private fun measureText(
         text: String,
         textSize: Float,
@@ -776,7 +844,23 @@ class MathLayoutEngine(context: Context) {
     ): TextBox {
         configureFont(textSize, italic = italic, bold = bold)
         val fm = textPaint.fontMetrics
-        val tw = textPaint.measureText(text)
+        val breaks = if (Theme.thousandsGroupingEnabled && !italic && !bold) {
+            computeNumericGroupBreaks(text)
+        } else {
+            null
+        }
+        val groupGap = if (breaks != null) textSize * 0.18f else 0f
+        val tw = if (breaks == null) {
+            textPaint.measureText(text)
+        } else {
+            var acc = 0f
+            var start = 0
+            for (b in breaks) {
+                acc += textPaint.measureText(text, start, b) + groupGap
+                start = b
+            }
+            acc + textPaint.measureText(text, start, text.length)
+        }
         return TextBox(
             text = text,
             textSize = textSize,
@@ -786,7 +870,9 @@ class MathLayoutEngine(context: Context) {
             padLeft = padLeft,
             width = padLeft + tw + padRight,
             ascent = -fm.ascent,
-            descent = fm.descent
+            descent = fm.descent,
+            groupedBreaks = breaks,
+            groupGap = groupGap
         )
     }
 
@@ -1725,7 +1811,19 @@ class MathLayoutEngine(context: Context) {
                 }
                 configureFont(box.textSize, italic = box.italic, bold = box.bold || highlightParen)
                 textPaint.color = if (highlightParen) Theme.ACCENT_PURPLE else box.color
-                canvas.drawText(box.text, x + box.padLeft, baselineY, textPaint)
+                val breaks = box.groupedBreaks
+                if (breaks == null) {
+                    canvas.drawText(box.text, x + box.padLeft, baselineY, textPaint)
+                } else {
+                    var cx = x + box.padLeft
+                    var start = 0
+                    for (b in breaks) {
+                        canvas.drawText(box.text, start, b, cx, baselineY, textPaint)
+                        cx += textPaint.measureText(box.text, start, b) + box.groupGap
+                        start = b
+                    }
+                    canvas.drawText(box.text, start, box.text.length, cx, baselineY, textPaint)
+                }
             }
 
             is ScaledParenBox -> {

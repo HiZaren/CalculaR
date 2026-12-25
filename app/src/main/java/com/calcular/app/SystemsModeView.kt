@@ -27,6 +27,7 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
     var onExit: (() -> Unit)? = null
     var onToggleSd: (() -> Unit)? = null
     var onUseAsAns: ((setIndex: Int, varIndex: Int) -> Unit)? = null
+    var onStoreSolutionToVar: ((setIndex: Int, varIndex: Int, label: String) -> Unit)? = null
     var onLongPressPaste: ((rawX: Float, rawY: Float) -> Unit)? = null
     var onCopyText: ((String) -> Unit)? = null
     var onLongPressCopy: ((plain: String, latex: String, typst: String) -> Unit)? = null
@@ -561,6 +562,11 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
             setOnClickListener {
                 Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 onUseAsAns?.invoke(setIndex, varIndex)
+            }
+            setOnLongClickListener {
+                Theme.performHaptic(this, HapticFeedbackConstants.LONG_PRESS)
+                onStoreSolutionToVar?.invoke(setIndex, varIndex, sol.label)
+                true
             }
         }
 

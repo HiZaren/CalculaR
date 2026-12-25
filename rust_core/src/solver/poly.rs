@@ -179,7 +179,7 @@ pub(super) enum ExtractErr {
 pub(super) fn expr_has_free_x(expr: &Expr) -> bool {
     match expr {
         Expr::Var(VarKind::X) => true,
-        Expr::Num(_) | Expr::Var(_) => false,
+        Expr::Num(_) | Expr::Lit { .. } | Expr::Const(_) | Expr::Var(_) => false,
         Expr::Neg(a) | Expr::Factorial(a) | Expr::Func(_, a) | Expr::Abs(a) => expr_has_free_x(a),
         Expr::Add(a, b)
         | Expr::Sub(a, b)
@@ -215,6 +215,16 @@ pub(super) fn eval_const_exact_rat(expr: &Expr, env: &EvalEnv<'_>) -> Result<Opt
             }
             Ok(Rat::from_f64_exact(c.re))
         }
+        Expr::Lit { val, exact } => {
+            if !val.is_finite() {
+                return Err(MathError::Calc);
+            }
+            Ok((*exact).or_else(|| Rat::from_f64_exact(*val)))
+        }
+        Expr::Const(c) => match c {
+            crate::ast::ConstKind::Percent => Ok(Rat::new(1, 100)),
+            _ => Ok(None),
+        },
         Expr::Var(v) => {
             let c = env.vars.get(*v).clean_tiny();
             if c.im != 0.0 {
@@ -430,6 +440,8 @@ pub(super) fn extract_rat_func(
             }
         }
         Expr::Num(_)
+        | Expr::Lit { .. }
+        | Expr::Const(_)
         | Expr::Var(_)
         | Expr::Mod(_, _)
         | Expr::Ncr(_, _)
@@ -558,6 +570,8 @@ pub(super) fn extract_f64_func(
             }
         }
         Expr::Num(_)
+        | Expr::Lit { .. }
+        | Expr::Const(_)
         | Expr::Var(_)
         | Expr::Mod(_, _)
         | Expr::Ncr(_, _)

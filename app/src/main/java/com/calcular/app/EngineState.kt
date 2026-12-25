@@ -142,7 +142,8 @@ data class Indicators(
     val roundingMode: String = "Norm_2",
     val decimalSeparator: String = ".",
     val preferDecimals: Boolean = false,
-    val polarOutput: Boolean = false
+    val polarOutput: Boolean = false,
+    val factOutput: Boolean = false
 ) {
     val isFix: Boolean get() = roundingMode.startsWith("Fix")
 
@@ -157,7 +158,8 @@ data class Indicators(
                 roundingMode = obj.optString("roundingMode", "Norm_2"),
                 decimalSeparator = obj.optString("decimalSeparator", "."),
                 preferDecimals = obj.optBoolean("preferDecimals", false),
-                polarOutput = obj.optBoolean("polarOutput", false)
+                polarOutput = obj.optBoolean("polarOutput", false),
+                factOutput = obj.optBoolean("factOutput", false)
             )
         }
     }
@@ -559,7 +561,8 @@ data class EngineState(
     val serializedHistory: String = "",
     val historyVersion: Long = 0L,
     val system: SystemModeState = SystemModeState(),
-    val pasteResult: PasteResult? = null
+    val pasteResult: PasteResult? = null,
+    val actionMessage: String = ""
 ) {
     val hasEquationOutput: Boolean
         get() = !isError && (solutions.isNotEmpty() || solutionNote.isNotEmpty())
@@ -603,7 +606,8 @@ data class EngineState(
                     serializedHistory = serializedHistory,
                     historyVersion = obj.optLong("historyVersion", previous?.historyVersion ?: 0L),
                     system = SystemModeState.fromJson(obj.optJSONObject("system")),
-                    pasteResult = PasteResult.fromJson(obj.optJSONObject("pasteResult"))
+                    pasteResult = PasteResult.fromJson(obj.optJSONObject("pasteResult")),
+                    actionMessage = obj.optString("actionMessage", "")
                 )
             } catch (_: Exception) {
                 EngineState(

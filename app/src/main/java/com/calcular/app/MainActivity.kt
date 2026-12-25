@@ -20,9 +20,11 @@ import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -44,7 +46,10 @@ class MainActivity : Activity() {
         private const val KEY_SESSION_STATE = "session_state_v32"
         private const val KEY_THEME = "app_theme"
         private const val KEY_HAPTICS = "haptics_enabled"
-        private const val KEY_TUTORIAL_SEEN = "tutorial_v31_seen"
+        private const val KEY_HAPTIC_STRENGTH = "haptic_strength"
+        private const val KEY_THOUSANDS_GROUPING = "thousands_grouping"
+        private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
+        private const val KEY_TUTORIAL_SEEN = "tutorial_v33_seen"
         private const val STATE_SESSION_BUNDLE = "bundle_session_state"
     }
 
@@ -52,6 +57,7 @@ class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
 
     private var activeTheme: AppTheme = AppTheme.DARK_PURPLE
+    private var swallowStoCancelGesture: Boolean = false
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var mainContent: LinearLayout
@@ -95,6 +101,7 @@ class MainActivity : Activity() {
     private lateinit var pasteDismissLayer: View
     private lateinit var pasteBubble: TextView
     private lateinit var copyFormatOverlay: CopyFormatOverlayView
+    private lateinit var storeVarOverlay: StoreVarOverlayView
     private lateinit var variablesSheet: VariablesSheetView
     private lateinit var constantsSheet: ConstantsSheetView
     private lateinit var historySheet: HistorySheetView
@@ -142,10 +149,14 @@ class MainActivity : Activity() {
         AppFonts.init(assets)
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-        // Apply saved theme & haptics BEFORE inflating any views
+        // Apply saved theme & preferences BEFORE inflating any views
         activeTheme = AppTheme.fromKey(prefs.getString(KEY_THEME, null))
         Theme.hapticsEnabled = prefs.getBoolean(KEY_HAPTICS, true)
+        Theme.hapticStrength = HapticStrength.fromKey(prefs.getString(KEY_HAPTIC_STRENGTH, null))
+        Theme.thousandsGroupingEnabled = prefs.getBoolean(KEY_THOUSANDS_GROUPING, true)
+        Theme.keepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN_ON, false)
         Theme.apply(this, activeTheme)
+        applyKeepScreenOnFlag()
 
         isLandscapeLayout = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -161,8 +172,47 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun applyKeepScreenOnFlag() {
+        if (Theme.keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun hasAnyOverlayOpen(): Boolean {
+        return tutorialOverlay.isOpen ||
+            storeVarOverlay.isOpen ||
+            copyFormatOverlay.isOpen ||
+            pasteBubble.visibility == View.VISIBLE ||
+            funcPopupBar.isOpen ||
+            graphTableSheet.isOpen ||
+            constantsSheet.isOpen ||
+            variablesSheet.isOpen ||
+            settingsSheet.isOpen ||
+            historySheet.isOpen
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (swallowStoCancelGesture) {
+            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                swallowStoCancelGesture = false
+            }
+            return true
+        }
+        if (::keypadView.isInitialized && keypadView.isStoMode && ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (hasAnyOverlayOpen() || !keypadView.isPointOnStoTarget(ev.rawX, ev.rawY)) {
+                keypadView.setStoMode(false)
+                swallowStoCancelGesture = true
+                return true
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        keypadView.setStoMode(false)
         funcPopupBar.close()
         dismissPasteBubble()
 
@@ -282,6 +332,7 @@ class MainActivity : Activity() {
                 copyFormatOverlay.show(plain, latex, typst)
             }
             onToggleSd = { dispatchStateAction { engine.toggleSd() } }
+            onTogglePolar = { dispatchStateAction { engine.togglePolar() } }
         }
         equationSolutionsView = EquationSolutionsView(this).apply {
             visibility = View.GONE
@@ -293,6 +344,13 @@ class MainActivity : Activity() {
             onUseAsAns = { idx ->
                 dispatchStateAction { engine.useSolutionAsAns(idx) }
                 showToast("Guardado en Ans")
+            }
+            onStoreSolutionToVar = { idx, label ->
+                dismissPasteBubble()
+                storeVarOverlay.show(label, currentState.variables) { v ->
+                    dispatchStateAction { engine.storeSolutionVar(idx, v) }
+                    showToast("Guardado en ${formatVarLabel(v)}")
+                }
             }
             onToggleSd = { dispatchStateAction { engine.toggleSd() } }
         }
@@ -364,6 +422,13 @@ class MainActivity : Activity() {
             onUseAsAns = { setIndex, varIndex ->
                 dispatchStateAction { engine.useSystemSolutionAsAns(setIndex, varIndex) }
                 showToast("Guardado en Ans")
+            }
+            onStoreSolutionToVar = { setIndex, varIndex, label ->
+                dismissPasteBubble()
+                storeVarOverlay.show(label, currentState.variables) { v ->
+                    dispatchStateAction { engine.storeSystemSolutionVar(setIndex, varIndex, v) }
+                    showToast("Guardado en ${formatVarLabel(v)}")
+                }
             }
             onLongPressPaste = { rawX, rawY ->
                 funcPopupBar.close()
@@ -454,6 +519,7 @@ class MainActivity : Activity() {
                 }
             }
             onOpenSystems = {
+                setStoMode(false)
                 funcPopupBar.close()
                 dismissPasteBubble()
                 dispatchStateAction { engine.enterSystemMode() }
@@ -468,6 +534,19 @@ class MainActivity : Activity() {
                 dismissPasteBubble()
                 variablesSheet.updateVariables(currentState.variables)
                 variablesSheet.open()
+            }
+            onToggleStoMode = {
+                funcPopupBar.close()
+                dismissPasteBubble()
+                if (currentState.indicators.shift) {
+                    dispatchStateAction { engine.handleKey("key_shift") }
+                }
+                setStoMode(!isStoMode)
+            }
+            onStoreToVar = { varName ->
+                setStoMode(false)
+                dispatchStateAction { engine.storeVar(varName) }
+                showToast("Guardado en ${formatVarLabel(varName)}")
             }
             onOpenConstants = {
                 funcPopupBar.close()
@@ -511,6 +590,10 @@ class MainActivity : Activity() {
         funcPopupBar = FuncPopupBar(this).apply {
             onSelectKey = { keyCode ->
                 dispatchStateAction { engine.handleKey(keyCode) }
+            }
+            onToggleFact = {
+                close()
+                dispatchStateAction { engine.toggleFact() }
             }
             onOpenGraph = {
                 openGraphTableSheet()
@@ -611,6 +694,9 @@ class MainActivity : Activity() {
                 dispatchStateAction { engine.clearHistory() }
                 showToast("Historial borrado")
             }
+            onInsertHistoryResult = { idx, setIdx, solIdx ->
+                dispatchStateAction { engine.insertHistoryResult(idx, setIdx, solIdx) }
+            }
         }
         rootFrame.addView(
             historySheet,
@@ -632,6 +718,27 @@ class MainActivity : Activity() {
             onHapticsChanged = { enabled ->
                 Theme.hapticsEnabled = enabled
                 prefs.edit().putBoolean(KEY_HAPTICS, enabled).apply()
+            }
+            onHapticStrengthChanged = { strength ->
+                Theme.hapticStrength = strength
+                prefs.edit().putString(KEY_HAPTIC_STRENGTH, strength.key).apply()
+            }
+            onThousandsGroupingChanged = { enabled ->
+                Theme.thousandsGroupingEnabled = enabled
+                prefs.edit().putBoolean(KEY_THOUSANDS_GROUPING, enabled).apply()
+                mathDisplayView.applyTheme()
+                mathResultView.applyTheme()
+                equationSolutionsView.applyTheme()
+                systemsModeView.applyTheme()
+                if (variablesSheet.isOpen) {
+                    variablesSheet.updateVariables(currentState.variables)
+                }
+                applyState(currentState, persist = false)
+            }
+            onKeepScreenOnChanged = { enabled ->
+                Theme.keepScreenOn = enabled
+                prefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, enabled).apply()
+                applyKeepScreenOnFlag()
             }
             onDecimalSeparatorChanged = { sep ->
                 dispatchStateAction { engine.setSettings(decimalSeparator = sep) }
@@ -709,6 +816,16 @@ class MainActivity : Activity() {
         }
         rootFrame.addView(
             copyFormatOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        // 10b. Quick Variable Picker Overlay for Equation/System Solutions
+        storeVarOverlay = StoreVarOverlayView(this)
+        rootFrame.addView(
+            storeVarOverlay,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -847,6 +964,7 @@ class MainActivity : Activity() {
         historySheet.applyTheme()
         settingsSheet.applyTheme()
         copyFormatOverlay.applyTheme()
+        storeVarOverlay.applyTheme()
         tutorialOverlay.applyTheme()
     }
 
@@ -919,8 +1037,8 @@ class MainActivity : Activity() {
 
     private fun buildTutorialSteps(): List<TutorialOverlayView.StepTarget> = listOf(
         TutorialOverlayView.StepTarget(
-            title = "Desliza hacia arriba (2ª función)",
-            body = "En las teclas con texto dorado arriba, desliza el dedo hacia arriba o mantén pulsado para activar su 2ª función al instante. ¡Pruébalo ahora sobre √□!",
+            title = "Desliza arriba: 2ª función y ↶",
+            body = "En teclas con texto dorado, desliza arriba o mantén pulsado: prueba √□, + / − (M+/M−) y AC (↶ deshacer).",
             cornerRadiusDp = 14f,
             padDp = 6f,
             rectProvider = {
@@ -928,15 +1046,26 @@ class MainActivity : Activity() {
             }
         ),
         TutorialOverlayView.StepTarget(
-            title = "Cursor táctil en fórmulas 2D",
-            body = "Toca cualquier parte de una fracción, raíz, sumatorio o exponente para colocar el cursor allí, o arrastra la gota morada para moverte con precisión.",
-            cornerRadiusDp = 16f,
-            padDp = 4f,
-            rectProvider = { TutorialOverlayView.rectOf(mathDisplayView, tutorialOverlay) }
+            title = "Variables rápidas y modo STO →",
+            body = "Escribe A–F e y deslizando en 7–9, 4–6 y 1. Desliza en Variables para activar STO → y guardar con un toque (toca fuera para cancelar).",
+            cornerRadiusDp = 12f,
+            padDp = 6f,
+            rectProvider = {
+                TutorialOverlayView.rectOf(keypadView.getVariablesPillView(), tutorialOverlay)
+            }
         ),
         TutorialOverlayView.StepTarget(
-            title = "Ecuaciones, Sistemas y f(x)",
-            body = "Usa x y desliza hacia arriba en = para resolver ecuaciones, Sistemas para 2 a 4 ecuaciones sin ordenar, Σ□/∫□/|□| en el teclado y f(x) para hiperbólicas, combinatoria y gráfica interactiva.",
+            title = "Cálculo exacto, S⇔D y cursor 2D",
+            body = "Obtén fracciones, raíces y múltiplos de π exactos. Usa S⇔D para pasar a decimal (en CMPLX, desliza en r∠θ). Toca la fórmula para mover el cursor.",
+            cornerRadiusDp = 16f,
+            padDp = 4f,
+            rectProvider = {
+                TutorialOverlayView.unionOf(listOf(mathDisplayView, resultHost), tutorialOverlay)
+            }
+        ),
+        TutorialOverlayView.StepTarget(
+            title = "Ecuaciones, Sistemas, FACT y Trazar",
+            body = "Desliza en = o usa Sistemas; mantén pulsado → Ans para guardar una raíz en una variable. En f(x) encontrarás FACT y gráficas con modo Trazar.",
             cornerRadiusDp = 14f,
             padDp = 6f,
             rectProvider = {
@@ -950,15 +1079,8 @@ class MainActivity : Activity() {
             }
         ),
         TutorialOverlayView.StepTarget(
-            title = "Pegar y copiar en LaTeX y Typst",
-            body = "Pulsa el icono de pegar (o mantén pulsada la pantalla) para pegar números, ecuaciones o sistemas en Texto, LaTeX o Typst. Mantén pulsado un resultado o «Copiar» en el historial para elegir formato.",
-            cornerRadiusDp = 12f,
-            padDp = 6f,
-            rectProvider = { TutorialOverlayView.rectOf(pasteBtn, tutorialOverlay) }
-        ),
-        TutorialOverlayView.StepTarget(
-            title = "Barra rápida, Temas y Ajustes",
-            body = "Cambia DEG/RAD y COMP/CMPLX con un toque. En Ajustes puedes elegir tema (Oscuro, AMOLED, Claro o Dinámico), configurar vibración, redondeo y repetir este tutorial.",
+            title = "Barra superior, Historial y Ajustes",
+            body = "Cambia DEG/RAD y COMP/CMPLX, o toca M para insertarla. En el historial usa Insertar/+ sin borrar tu expresión. En Ajustes: temas, vibración, millares y pantalla activa.",
             cornerRadiusDp = 14f,
             padDp = 4f,
             rectProvider = { TutorialOverlayView.rectOf(topBarView, tutorialOverlay) }
@@ -968,6 +1090,8 @@ class MainActivity : Activity() {
     private fun startTutorial() {
         funcPopupBar.close()
         dismissPasteBubble()
+        keypadView.setStoMode(false)
+        storeVarOverlay.close()
         copyFormatOverlay.close()
         if (currentState.system.active) {
             dispatchStateAction { engine.exitSystemMode() }
@@ -1103,15 +1227,28 @@ class MainActivity : Activity() {
         // Tappable FIX chip -> opens Ajustes directly
         fixChip = makeStatusChip("FIX", Theme.ACCENT_PURPLE, Theme.ACCENT_PURPLE_SOFT, Theme.ACCENT_PURPLE_BORDER) {
             funcPopupBar.close()
-            settingsSheet.updatePreferences(activeTheme, Theme.hapticsEnabled)
+            settingsSheet.updatePreferences(
+                activeTheme,
+                Theme.hapticsEnabled,
+                Theme.hapticStrength,
+                Theme.thousandsGroupingEnabled,
+                Theme.keepScreenOn
+            )
             settingsSheet.updateIndicators(currentState.indicators)
             settingsSheet.open()
         }
-        // Tappable M chip -> opens Variables sheet directly
+        // Tappable M chip -> inserts M directly; long-press opens Variables sheet
         memChip = makeStatusChip("M", Theme.ACCENT_PURPLE, Theme.ACCENT_PURPLE_SOFT, Theme.ACCENT_PURPLE_BORDER) {
             funcPopupBar.close()
-            variablesSheet.updateVariables(currentState.variables)
-            variablesSheet.open()
+            dispatchStateAction { engine.insertVar("M") }
+        }.apply {
+            setOnLongClickListener {
+                Theme.performHaptic(it, HapticFeedbackConstants.LONG_PRESS)
+                funcPopupBar.close()
+                variablesSheet.updateVariables(currentState.variables)
+                variablesSheet.open()
+                true
+            }
         }
 
         pillsRow.addView(anglePill, pillParams())
@@ -1150,7 +1287,13 @@ class MainActivity : Activity() {
                 Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                 funcPopupBar.close()
                 dismissPasteBubble()
-                settingsSheet.updatePreferences(activeTheme, Theme.hapticsEnabled)
+                settingsSheet.updatePreferences(
+                    activeTheme,
+                    Theme.hapticsEnabled,
+                    Theme.hapticStrength,
+                    Theme.thousandsGroupingEnabled,
+                    Theme.keepScreenOn
+                )
                 settingsSheet.updateIndicators(currentState.indicators)
                 settingsSheet.open()
             }
@@ -1282,8 +1425,6 @@ class MainActivity : Activity() {
             fixChip.visibility = View.GONE
         }
 
-        historyBtn.badgeCount = state.history.size
-
         // Switch cleanly between Integrated Systems Mode and Normal Calculator Mode
         val inSys = state.system.active
         if (inSys != showingSystemLayout) {
@@ -1341,6 +1482,9 @@ class MainActivity : Activity() {
 
         if (persist) {
             persistIfChanged(state)
+            if (state.actionMessage.isNotEmpty()) {
+                showToast(state.actionMessage)
+            }
         }
     }
 
@@ -1385,6 +1529,12 @@ class MainActivity : Activity() {
         val preview = if (singleLine.length > 26) singleLine.take(26) + "…" else singleLine
         val msg = if (labelPrefix != null) "Copiado ($labelPrefix): $preview" else "Copiado: $preview"
         showToast(msg)
+    }
+
+    private fun formatVarLabel(name: String): String = when (name) {
+        "X" -> "x"
+        "Y" -> "y"
+        else -> name
     }
 
     private fun showToast(message: String) {
@@ -1480,6 +1630,8 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         when {
             tutorialOverlay.isOpen -> tutorialOverlay.finish(skipped = true)
+            keypadView.isStoMode -> keypadView.setStoMode(false)
+            storeVarOverlay.isOpen -> storeVarOverlay.close()
             copyFormatOverlay.isOpen -> copyFormatOverlay.close()
             pasteBubble.visibility == View.VISIBLE -> dismissPasteBubble()
             funcPopupBar.isOpen -> funcPopupBar.close()

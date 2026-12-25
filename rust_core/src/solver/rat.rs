@@ -191,7 +191,7 @@ pub fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
-pub(super) fn lcm_i128(a: i128, b: i128) -> Option<i128> {
+pub(crate) fn lcm_i128(a: i128, b: i128) -> Option<i128> {
     if a == 0 || b == 0 {
         return Some(0);
     }
@@ -201,7 +201,7 @@ pub(super) fn lcm_i128(a: i128, b: i128) -> Option<i128> {
     (aa / g).checked_mul(bb)
 }
 
-pub(super) fn isqrt_u128(n: u128) -> u128 {
+pub(crate) fn isqrt_u128(n: u128) -> u128 {
     if n < 2 {
         return n;
     }
@@ -226,7 +226,7 @@ pub(super) fn isqrt_u128(n: u128) -> u128 {
 }
 
 /// Factors positive `n = k^2 * r` with largest integer square factor `k` and square-free `r`.
-pub(super) fn extract_square_factor(n: i128) -> (i128, i128) {
+pub(crate) fn extract_square_factor(n: i128) -> (i128, i128) {
     if n <= 0 {
         return (1, n);
     }

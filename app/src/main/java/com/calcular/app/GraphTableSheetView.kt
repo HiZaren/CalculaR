@@ -3,6 +3,7 @@ package com.calcular.app
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -51,6 +52,7 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
     private val graphSection: LinearLayout
     private val plotView: FunctionPlotView
     private val rangeInfoTv: TextView
+    private val traceBtn: TextView
     private val zoomOutBtn: TextView
     private val zoomInBtn: TextView
     private val resetZoomBtn: TextView
@@ -172,6 +174,10 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+        traceBtn = makeMiniControlChip("Trazar") {
+            plotView.setTraceMode(!plotView.isTraceMode)
+            styleTraceButton()
+        }
         zoomOutBtn = makeMiniControlChip("−") {
             plotView.zoomBy(1.35)
             updateRangeInfo()
@@ -189,6 +195,9 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
         }
         controlsRow.addView(rangeInfoTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
             rightMargin = dpInt(6f)
+        })
+        controlsRow.addView(traceBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            rightMargin = dpInt(4f)
         })
         controlsRow.addView(zoomOutBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
             rightMargin = dpInt(4f)
@@ -337,6 +346,7 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
         plotView.applyTheme()
 
         rangeInfoTv.setTextColor(Theme.TEXT_MUTED)
+        styleTraceButton()
         for (btn in listOf(zoomOutBtn, zoomInBtn, resetZoomBtn)) {
             btn.setTextColor(Theme.TEXT_SECONDARY)
             btn.background = Theme.roundedDrawable(Theme.PILL_IDLE_BG, dp(8f), dpInt(1f), Theme.PILL_IDLE_BORDER)
@@ -358,6 +368,17 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
         tableColY.setTextColor(Theme.ACCENT_PURPLE)
 
         lastResult?.let { renderResult(it, autoFitY = false) }
+    }
+
+    private fun styleTraceButton() {
+        val active = plotView.isTraceMode
+        traceBtn.setTextColor(if (active) Theme.ACCENT_PURPLE else Theme.TEXT_SECONDARY)
+        traceBtn.background = Theme.roundedDrawable(
+            fillColor = if (active) Theme.ACCENT_PURPLE_SOFT else Theme.PILL_IDLE_BG,
+            radiusPx = dp(8f),
+            strokeWidthPx = dpInt(1f),
+            strokeColor = if (active) Theme.ACCENT_PURPLE_BORDER else Theme.PILL_IDLE_BORDER
+        )
     }
 
     fun openWithSeparator(sep: String) {
@@ -464,16 +485,18 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
                     }
                 }
             }
+            val rawX = r.xStr.ifEmpty { formatCompact(r.x).replace(".", decimalSeparator) }
             val xTv = TextView(context).apply {
-                text = r.xStr.ifEmpty { formatCompact(r.x).replace(".", decimalSeparator) }
+                text = Theme.formatGroupedCharSequence(rawX)
                 typeface = AppFonts.monoMedium
                 setTextColor(Theme.TEXT_SECONDARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
+            val rawY = if (r.valid) r.yStr else (r.yStr.ifEmpty { "Indef." })
             val yTv = TextView(context).apply {
-                text = if (r.valid) r.yStr else (r.yStr.ifEmpty { "Indef." })
+                text = if (r.valid) Theme.formatGroupedCharSequence(rawY) else rawY
                 typeface = if (r.valid) AppFonts.monoMedium else AppFonts.sansRegular
                 setTextColor(if (r.valid) Theme.TEXT_RESULT else Theme.TEXT_MUTED)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -656,6 +679,15 @@ private class FunctionPlotView(context: Context) : View(context) {
 
     private var curvePoints: List<PlotPoint> = emptyList()
     private var roots: List<Double> = emptyList()
+    private var yIntercept: Pair<Double, Double>? = null
+    private var extrema: List<Triple<Double, Double, Boolean>> = emptyList()
+
+    var isTraceMode: Boolean = false
+        private set
+    private var traceX: Double? = null
+    private var traceY: Double? = null
+    private var traceSnapLabel: String? = null
+    private var lastSnapKey: String? = null
 
     private val density = context.resources.displayMetrics.density
     private fun dp(v: Float): Float = v * density
@@ -688,12 +720,35 @@ private class FunctionPlotView(context: Context) : View(context) {
         style = Paint.Style.STROKE
         strokeWidth = dp(1.5f)
     }
+    private val yIntPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val extremaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val traceLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1.1f)
+        pathEffect = DashPathEffect(floatArrayOf(dp(4f), dp(4f)), 0f)
+    }
+    private val traceDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val tracePillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val tracePillStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1f)
+    }
+    private val tracePillTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = AppFonts.monoMedium
+        textSize = dp(10.5f)
+        textAlign = Paint.Align.CENTER
+    }
 
     private val curvePath = Path()
+    private val diamondPath = Path()
     private val boundsRect = RectF()
+    private val pillRect = RectF()
 
     private var lastTouchX = 0f
     private var lastTouchY = 0f
+    private var downTouchX = 0f
+    private var downTouchY = 0f
+    private var totalDragDist = 0f
     private var isDragging = false
 
     private val scaleDetector = ScaleGestureDetector(
@@ -727,7 +782,30 @@ private class FunctionPlotView(context: Context) : View(context) {
         curvePaint.color = Theme.ACCENT_PURPLE
         rootFillPaint.color = Theme.SHIFT_GOLD
         rootRingPaint.color = Theme.INPUT_BG
+        yIntPaint.color = Theme.CMPLX_CYAN
+        extremaPaint.color = Theme.withAlpha(Theme.ACCENT_PURPLE, 210)
+        traceLinePaint.color = Theme.withAlpha(Theme.TEXT_SECONDARY, 185)
+        traceDotPaint.color = Theme.TEXT_PRIMARY
+        tracePillBgPaint.color = Theme.withAlpha(Theme.CARD_ELEVATED, 238)
+        tracePillStrokePaint.color = Theme.ACCENT_PURPLE_BORDER
+        tracePillTextPaint.color = Theme.TEXT_PRIMARY
         invalidate()
+    }
+
+    fun setTraceMode(enabled: Boolean) {
+        if (isTraceMode == enabled) return
+        isTraceMode = enabled
+        if (!enabled) {
+            clearTrace()
+        }
+        invalidate()
+    }
+
+    fun clearTrace() {
+        traceX = null
+        traceY = null
+        traceSnapLabel = null
+        lastSnapKey = null
     }
 
     fun resetViewport() {
@@ -736,6 +814,7 @@ private class FunctionPlotView(context: Context) : View(context) {
         yMin = -5.0
         yMax = 5.0
         hasUserAdjustedY = false
+        clearTrace()
         invalidate()
     }
 
@@ -764,7 +843,168 @@ private class FunctionPlotView(context: Context) : View(context) {
         if (autoFitY) {
             autoFitYRange(points)
         }
+        recomputeFeatures(points)
+        val tx = traceX
+        if (tx != null) {
+            refreshTraceAtWorldX(tx, allowHaptic = false)
+        }
         invalidate()
+    }
+
+    private fun recomputeFeatures(points: List<PlotPoint>) {
+        yIntercept = null
+        val ySpan = (yMax - yMin).coerceAtLeast(1e-9)
+        val jumpLim = ySpan * 4.0
+
+        // Y-intercept at x = 0 via linear interpolation across adjacent valid points
+        if (points.size >= 2) {
+            for (i in 1 until points.size) {
+                val a = points[i - 1]
+                val b = points[i]
+                if (!a.valid || !b.valid || !a.y.isFinite() || !b.y.isFinite()) continue
+                if (abs(b.y - a.y) > jumpLim) continue
+                if ((a.x <= 0.0 && b.x >= 0.0) || (b.x <= 0.0 && a.x >= 0.0)) {
+                    val dx = b.x - a.x
+                    val y0 = if (abs(dx) < 1e-12) a.y else a.y + (b.y - a.y) * (-a.x / dx)
+                    if (y0.isFinite()) {
+                        yIntercept = 0.0 to y0
+                        break
+                    }
+                }
+            }
+        }
+
+        // Local extrema (max 12), skipping vertical asymptotes/discontinuities
+        val found = ArrayList<Triple<Double, Double, Boolean>>(12)
+        if (points.size >= 3) {
+            for (i in 1 until points.lastIndex) {
+                if (found.size >= 12) break
+                val p0 = points[i - 1]
+                val p1 = points[i]
+                val p2 = points[i + 1]
+                if (!p0.valid || !p1.valid || !p2.valid) continue
+                if (!p0.y.isFinite() || !p1.y.isFinite() || !p2.y.isFinite()) continue
+                if (abs(p1.y - p0.y) > jumpLim || abs(p2.y - p1.y) > jumpLim) continue
+                val isMax = p1.y > p0.y && p1.y >= p2.y && (p1.y > p0.y + 1e-10 || p1.y > p2.y + 1e-10)
+                val isMin = p1.y < p0.y && p1.y <= p2.y && (p1.y < p0.y - 1e-10 || p1.y < p2.y - 1e-10)
+                if (isMax || isMin) {
+                    found.add(Triple(p1.x, p1.y, isMax))
+                }
+            }
+        }
+        extrema = found
+    }
+
+    private fun interpolateCurveY(wx: Double): Double? {
+        if (curvePoints.isEmpty()) return null
+        val ySpan = (yMax - yMin).coerceAtLeast(1e-9)
+        val jumpLim = ySpan * 3.5
+        for (i in 1 until curvePoints.size) {
+            val a = curvePoints[i - 1]
+            val b = curvePoints[i]
+            if (!a.valid || !b.valid || !a.y.isFinite() || !b.y.isFinite()) continue
+            if (wx in a.x..b.x || wx in b.x..a.x) {
+                if (abs(b.y - a.y) > jumpLim) return null
+                val dx = b.x - a.x
+                return if (abs(dx) < 1e-12) a.y else a.y + (b.y - a.y) * ((wx - a.x) / dx)
+            }
+        }
+        var best: PlotPoint? = null
+        var bestDist = Double.MAX_VALUE
+        for (pt in curvePoints) {
+            if (!pt.valid || !pt.y.isFinite()) continue
+            val d = abs(pt.x - wx)
+            if (d < bestDist) {
+                bestDist = d
+                best = pt
+            }
+        }
+        val xSpan = (xMax - xMin).coerceAtLeast(1e-9)
+        return if (best != null && bestDist <= xSpan * 0.04) best.y else null
+    }
+
+    private fun updateTraceAtScreenX(sx: Float) {
+        if (width <= 0 || height <= 0) return
+        val w = width.toFloat()
+        val xSpan = (xMax - xMin).coerceAtLeast(1e-9)
+        val wx = xMin + (sx.coerceIn(0f, w) / w) * xSpan
+        refreshTraceAtWorldX(wx, allowHaptic = true)
+        invalidate()
+    }
+
+    private fun refreshTraceAtWorldX(wx: Double, allowHaptic: Boolean) {
+        val w = width.toFloat().coerceAtLeast(1f)
+        val h = height.toFloat().coerceAtLeast(1f)
+        val xSpan = (xMax - xMin).coerceAtLeast(1e-9)
+        val ySpan = (yMax - yMin).coerceAtLeast(1e-9)
+        fun toSx(x: Double): Float = ((x - xMin) / xSpan * w).toFloat()
+        fun toSy(y: Double): Float = (h - (y - yMin) / ySpan * h).toFloat()
+
+        val rawY = interpolateCurveY(wx)
+        val snapRadius = dp(14f)
+        val curSx = toSx(wx)
+        var bestDist = snapRadius
+        var snapX: Double? = null
+        var snapY: Double? = null
+        var snapLabel: String? = null
+        var snapKey: String? = null
+
+        for (i in roots.indices) {
+            val r = roots[i]
+            if (!r.isFinite() || r < xMin || r > xMax) continue
+            val d = abs(toSx(r) - curSx)
+            if (d < bestDist) {
+                bestDist = d
+                snapX = r
+                snapY = 0.0
+                snapLabel = "Raíz"
+                snapKey = "r:$i"
+            }
+        }
+        yIntercept?.let { (ix, iy) ->
+            if (ix in xMin..xMax && iy in yMin..yMax) {
+                val d = abs(toSx(ix) - curSx)
+                if (d < bestDist) {
+                    bestDist = d
+                    snapX = ix
+                    snapY = iy
+                    snapLabel = "Eje Y"
+                    snapKey = "y0"
+                }
+            }
+        }
+        for (i in extrema.indices) {
+            val (ex, ey, isMax) = extrema[i]
+            if (ex !in xMin..xMax || ey !in yMin..yMax) continue
+            val d = abs(toSx(ex) - curSx)
+            if (d < bestDist) {
+                bestDist = d
+                snapX = ex
+                snapY = ey
+                snapLabel = if (isMax) "Máx" else "Mín"
+                snapKey = "e:$i"
+            }
+        }
+
+        if (snapX != null && snapY != null) {
+            traceX = snapX
+            traceY = snapY
+            traceSnapLabel = snapLabel
+            if (allowHaptic && snapKey != lastSnapKey) {
+                Theme.performHaptic(this, HapticFeedbackConstants.CLOCK_TICK)
+            }
+            lastSnapKey = snapKey
+        } else if (rawY != null && rawY.isFinite()) {
+            traceX = wx
+            traceY = rawY
+            traceSnapLabel = null
+            lastSnapKey = null
+        } else {
+            traceX = null
+            traceY = null
+            traceSnapLabel = null
+            lastSnapKey = null
+        }
     }
 
     private fun autoFitYRange(points: List<PlotPoint>) {
@@ -812,7 +1052,13 @@ private class FunctionPlotView(context: Context) : View(context) {
             MotionEvent.ACTION_DOWN -> {
                 lastTouchX = event.x
                 lastTouchY = event.y
+                downTouchX = event.x
+                downTouchY = event.y
+                totalDragDist = 0f
                 isDragging = true
+                if (isTraceMode && event.pointerCount == 1) {
+                    updateTraceAtScreenX(event.x)
+                }
                 return true
             }
 
@@ -823,24 +1069,37 @@ private class FunctionPlotView(context: Context) : View(context) {
 
             MotionEvent.ACTION_MOVE -> {
                 if (!scaleDetector.isInProgress && isDragging && event.pointerCount == 1 && width > 0 && height > 0) {
-                    val dx = event.x - lastTouchX
-                    val dy = event.y - lastTouchY
-                    lastTouchX = event.x
-                    lastTouchY = event.y
-                    val shiftX = -(dx.toDouble() / width.toDouble()) * (xMax - xMin)
-                    val shiftY = (dy.toDouble() / height.toDouble()) * (yMax - yMin)
-                    xMin += shiftX
-                    xMax += shiftX
-                    yMin += shiftY
-                    yMax += shiftY
-                    hasUserAdjustedY = true
-                    invalidate()
-                    onViewportEdited?.invoke()
+                    if (isTraceMode) {
+                        updateTraceAtScreenX(event.x)
+                    } else {
+                        val dx = event.x - lastTouchX
+                        val dy = event.y - lastTouchY
+                        totalDragDist += abs(dx) + abs(dy)
+                        lastTouchX = event.x
+                        lastTouchY = event.y
+                        val shiftX = -(dx.toDouble() / width.toDouble()) * (xMax - xMin)
+                        val shiftY = (dy.toDouble() / height.toDouble()) * (yMax - yMin)
+                        xMin += shiftX
+                        xMax += shiftX
+                        yMin += shiftY
+                        yMax += shiftY
+                        hasUserAdjustedY = true
+                        invalidate()
+                        onViewportEdited?.invoke()
+                    }
                 }
                 return true
             }
 
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_UP -> {
+                if (!isTraceMode && isDragging && totalDragDist < dp(8f) && !scaleDetector.isInProgress) {
+                    updateTraceAtScreenX(downTouchX)
+                }
+                isDragging = false
+                return true
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
                 isDragging = false
                 return true
             }
@@ -972,6 +1231,34 @@ private class FunctionPlotView(context: Context) : View(context) {
             canvas.drawPath(curvePath, curvePaint)
         }
 
+        // Subtle local extrema markers (diamonds)
+        if (extrema.isNotEmpty()) {
+            val d = dp(3.8f)
+            for ((ex, ey, _) in extrema) {
+                if (ex !in xMin..xMax || ey !in yMin..yMax) continue
+                val sx = toScreenX(ex)
+                val sy = toScreenY(ey)
+                diamondPath.reset()
+                diamondPath.moveTo(sx, sy - d)
+                diamondPath.lineTo(sx + d, sy)
+                diamondPath.lineTo(sx, sy + d)
+                diamondPath.lineTo(sx - d, sy)
+                diamondPath.close()
+                canvas.drawPath(diamondPath, rootRingPaint)
+                canvas.drawPath(diamondPath, extremaPaint)
+            }
+        }
+
+        // Subtle Y-intercept marker (sapphire dot)
+        yIntercept?.let { (ix, iy) ->
+            if (ix in xMin..xMax && iy in yMin..yMax) {
+                val sx = toScreenX(ix)
+                val sy = toScreenY(iy)
+                canvas.drawCircle(sx, sy, dp(4.7f), rootRingPaint)
+                canvas.drawCircle(sx, sy, dp(3.5f), yIntPaint)
+            }
+        }
+
         // Highlighted root dots on y = 0
         if (roots.isNotEmpty() && axisY in -dp(8f)..(h + dp(8f))) {
             val dotR = dp(4.3f)
@@ -983,8 +1270,53 @@ private class FunctionPlotView(context: Context) : View(context) {
             }
         }
 
+        // Trace crosshairs, dot, and top readout pill
+        val tx = traceX
+        val ty = traceY
+        if (tx != null && ty != null && tx.isFinite() && ty.isFinite()) {
+            val sx = toScreenX(tx)
+            val sy = toScreenY(ty)
+            if (sx in -2f..(w + 2f)) {
+                canvas.drawLine(sx, 0f, sx, h, traceLinePaint)
+            }
+            if (sy in -2f..(h + 2f)) {
+                canvas.drawLine(0f, sy, w, sy, traceLinePaint)
+            }
+            if (sx in -dp(8f)..(w + dp(8f)) && sy in -dp(8f)..(h + dp(8f))) {
+                canvas.drawCircle(sx, sy, dp(6.2f), rootRingPaint)
+                canvas.drawCircle(sx, sy, dp(4.6f), traceDotPaint)
+            }
+            val gxStr = Theme.formatGroupedNumberString(formatTraceNum(tx))
+            val gyStr = Theme.formatGroupedNumberString(formatTraceNum(ty))
+            val snapSuffix = traceSnapLabel?.let { " · $it" } ?: ""
+            val label = "x = $gxStr · y = $gyStr$snapSuffix"
+            val tw = tracePillTextPaint.measureText(label)
+            val pillW = min(w - dp(16f), tw + dp(18f))
+            val pillH = dp(22f)
+            val pillLeft = (w - pillW) * 0.5f
+            val pillTop = dp(8f)
+            pillRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+            canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, tracePillBgPaint)
+            canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, tracePillStrokePaint)
+            val fm = tracePillTextPaint.fontMetrics
+            val textY = pillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+            canvas.drawText(label, pillRect.centerX(), textY, tracePillTextPaint)
+        }
+
         canvas.restore()
         canvas.drawRoundRect(boundsRect, radius, radius, borderPaint)
+    }
+
+    private fun formatTraceNum(v: Double): String {
+        val clean = if (abs(v) < 1e-10) 0.0 else v
+        val a = abs(clean)
+        val raw = when {
+            a == 0.0 -> "0"
+            a >= 1e5 || a < 1e-3 -> String.format(Locale.US, "%.3e", clean)
+            abs(clean - clean.toLong()) < 1e-8 -> clean.toLong().toString()
+            else -> String.format(Locale.US, "%.4f", clean).trimEnd('0').trimEnd('.')
+        }
+        return raw.replace(".", decimalSeparator)
     }
 
     private fun niceStep(rawStep: Double): Double {

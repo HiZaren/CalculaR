@@ -16,6 +16,7 @@ use crate::format::{
 };
 use crate::json::{JsonValue, JsonWriter};
 
+pub(crate) use rat::{extract_square_factor, isqrt_u128, lcm_i128};
 pub use rat::{gcd_u128, Rat};
 pub use systems::solve_unordered_system;
 

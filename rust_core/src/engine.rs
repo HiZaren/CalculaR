@@ -13,11 +13,15 @@ use crate::ast::{
 use crate::complex::{AngleMode, Complex, MathError};
 use crate::constants::PHYSICAL_CONSTANTS;
 use crate::eval::{compile_nodes, eval_expr, evaluate_root, EvalEnv, Expr, UserVars};
+use crate::exact::{
+    eval_exact_root, exact_val_needs_parens, exact_val_to_ast_nodes, factorizable_i64,
+    factorize_i64, plain_number_to_ast_nodes, ExactVal,
+};
 use crate::format::{
-    format_complex, format_complex_inline, format_complex_with_angle, format_equation_copy_latex,
+    format_complex, format_complex_inline, format_equation_copy_latex,
     format_equation_copy_typst, format_numeric_copy_latex, format_numeric_copy_typst,
-    format_system_copy_latex, format_system_copy_plain, format_system_copy_typst, FormatMode,
-    FormattedOutput, OutputNode, RoundingMode,
+    format_numeric_result, format_system_copy_latex, format_system_copy_plain,
+    format_system_copy_typst, FormatMode, FormattedOutput, OutputNode, RoundingMode,
 };
 use crate::json::{parse_json, JsonValue, JsonWriter};
 use crate::paste::{parse_clipboard_text, ParsedPaste};
@@ -26,9 +30,18 @@ use crate::solver::{
 };
 
 pub const MAX_HISTORY: usize = 50;
+const MAX_UNDO: usize = 30;
 const MAX_TABLE_ROWS: usize = 200;
 const MAX_PLOT_POINTS: usize = 400;
 const MAX_TABLE_ROOTS: usize = 24;
+
+#[derive(Clone, Debug)]
+struct UndoSnapshot {
+    doc: Document,
+    view_mode: ViewMode,
+    history_index: usize,
+    format_mode: FormatMode,
+}
 
 #[derive(Clone, Debug)]
 pub struct SystemModeState {
@@ -92,7 +105,10 @@ pub enum ViewMode {
 
 #[derive(Clone, Debug)]
 pub enum HistoryKind {
-    Numeric(Complex),
+    Numeric {
+        value: Complex,
+        exact: Option<ExactVal>,
+    },
     Equation {
         solutions: Vec<SolvedRoot>,
         note: String,
@@ -103,19 +119,19 @@ pub enum HistoryKind {
     },
 }
 
+impl HistoryEntry {
+    pub fn numeric_result(&self) -> Option<Complex> {
+        match &self.kind {
+            HistoryKind::Numeric { value, .. } => Some(*value),
+            HistoryKind::Equation { .. } | HistoryKind::System { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
     pub input: Slot,
     pub kind: HistoryKind,
-}
-
-impl HistoryEntry {
-    pub fn numeric_result(&self) -> Option<Complex> {
-        match &self.kind {
-            HistoryKind::Numeric(c) => Some(*c),
-            HistoryKind::Equation { .. } | HistoryKind::System { .. } => None,
-        }
-    }
 }
 
 pub struct CalculatorEngine {
@@ -134,9 +150,14 @@ pub struct CalculatorEngine {
     pub decimal_separator: String,
     pub prefer_decimals: bool,
 
-    // Integrated Systems Mode & Paste feedback
+    // Integrated Systems Mode & Paste / Toast feedback
     pub system: SystemModeState,
     pub last_paste: Option<PasteFeedback>,
+    pub last_toast: Option<String>,
+
+    // Undo stacks (normal mode + system mode)
+    undo_stack: Vec<UndoSnapshot>,
+    system_undo_stack: Vec<(Vec<Document>, usize)>,
 
     // Incremental history emission & cooperative cancellation
     pub history_version: u64,
@@ -168,6 +189,9 @@ impl CalculatorEngine {
             prefer_decimals: false,
             system: SystemModeState::default(),
             last_paste: None,
+            last_toast: None,
+            undo_stack: Vec::new(),
+            system_undo_stack: Vec::new(),
             history_version: 1,
             last_emitted_history_version: 0,
             compact_updates: false,
@@ -202,6 +226,68 @@ impl CalculatorEngine {
         self.history_version = self.history_version.wrapping_add(1).max(1);
     }
 
+    fn push_undo_snapshot(&mut self) {
+        let snap = UndoSnapshot {
+            doc: self.doc.clone(),
+            view_mode: self.view_mode,
+            history_index: self.history_index,
+            format_mode: self.format_mode,
+        };
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snap);
+    }
+
+    fn push_system_undo_snapshot(&mut self) {
+        let snap = (self.system.equations.clone(), self.system.active_eq);
+        if self.system_undo_stack.len() >= MAX_UNDO {
+            self.system_undo_stack.remove(0);
+        }
+        self.system_undo_stack.push(snap);
+    }
+
+    fn perform_undo(&mut self) {
+        self.shift = false;
+        if self.system.active {
+            if let Some((eqs, active_eq)) = self.system_undo_stack.pop() {
+                self.system.equations = eqs;
+                self.system.active_eq = active_eq.min(self.system.equations.len().saturating_sub(1));
+                self.system.result = None;
+            } else {
+                self.last_toast = Some("Nada que deshacer".to_string());
+            }
+            return;
+        }
+        if let Some(snap) = self.undo_stack.pop() {
+            self.doc = snap.doc;
+            self.view_mode = match snap.view_mode {
+                ViewMode::ResultView if self.history.is_empty() => ViewMode::Edit,
+                other => other,
+            };
+            self.history_index = if self.history.is_empty() {
+                0
+            } else {
+                snap.history_index.min(self.history.len() - 1)
+            };
+            self.format_mode = snap.format_mode;
+        } else {
+            self.last_toast = Some("Nada que deshacer".to_string());
+        }
+    }
+
+    fn verify_exact_matches(&self, slot: &Slot, numeric: Complex, env: &EvalEnv<'_>) -> Option<ExactVal> {
+        let ex = eval_exact_root(slot, env)?;
+        let ec = ex.to_complex();
+        let scale = numeric.abs().max(1.0);
+        if (ec.re - numeric.re).abs() <= 1e-9 * scale && (ec.im - numeric.im).abs() <= 1e-9 * scale
+        {
+            Some(ex)
+        } else {
+            None
+        }
+    }
+
     /// True when top-level expression contains `Node::Eq`, OR (no `Node::Eq`,
     /// expression contains a free `Var(X)` outside `Deriv`/`Integ`/`Sum`/`Prod`, and `!user_x_defined`).
     pub fn is_slot_equation_mode(&self, slot: &Slot) -> bool {
@@ -214,34 +300,43 @@ impl CalculatorEngine {
         slot.has_free_x() && !self.vars.user_x_defined()
     }
 
-    fn current_storable_value(&self) -> Complex {
+    fn current_storable_value_with_exact(&self) -> (Complex, Option<ExactVal>) {
         if self.system.active {
             if let Some(ref res) = self.system.result {
                 if let Some(first) = res.sets.first().and_then(|s| s.values.first()) {
-                    return first.value;
+                    let ex = first.symbolic.as_ref().and_then(ExactVal::from_symbolic_root);
+                    return (first.value, ex);
                 }
             }
-            return self.vars.ans;
+            return (self.vars.ans, self.vars.ans_exact.clone());
         }
         match self.view_mode {
             ViewMode::ResultView => {
                 if let Some(entry) = self.history.get(self.history_index) {
                     match &entry.kind {
-                        HistoryKind::Numeric(val) => return *val,
+                        HistoryKind::Numeric { value, exact } => return (*value, exact.clone()),
                         HistoryKind::Equation { solutions, .. } => {
                             if let Some(first) = solutions.first() {
-                                return first.value;
+                                let ex = first
+                                    .symbolic
+                                    .as_ref()
+                                    .and_then(ExactVal::from_symbolic_root);
+                                return (first.value, ex);
                             }
                         }
                         HistoryKind::System { output, .. } => {
                             if let Some(first) = output.sets.first().and_then(|s| s.values.first())
                             {
-                                return first.value;
+                                let ex = first
+                                    .symbolic
+                                    .as_ref()
+                                    .and_then(ExactVal::from_symbolic_root);
+                                return (first.value, ex);
                             }
                         }
                     }
                 }
-                self.vars.ans
+                (self.vars.ans, self.vars.ans_exact.clone())
             }
             ViewMode::Edit => {
                 if !self.doc.is_empty()
@@ -250,18 +345,20 @@ impl CalculatorEngine {
                 {
                     let env = self.eval_env();
                     if let Ok((val, None)) = evaluate_root(&self.doc.root, &env) {
-                        return val;
+                        let ex = self.verify_exact_matches(&self.doc.root, val, &env);
+                        return (val, ex);
                     }
                 }
-                self.vars.ans
+                (self.vars.ans, self.vars.ans_exact.clone())
             }
-            ViewMode::Error(_) => self.vars.ans,
+            ViewMode::Error(_) => (self.vars.ans, self.vars.ans_exact.clone()),
         }
     }
 
     /// Main entry point for keypad events (`nativeHandleKey`).
     pub fn handle_key(&mut self, key_code: &str) -> String {
         self.last_paste = None;
+        self.last_toast = None;
         if self.system.active {
             self.handle_system_key(key_code);
             return self.render_state_json();
@@ -277,6 +374,7 @@ impl CalculatorEngine {
     /// Main entry point for 2D touch cursor positioning (`nativeSetCursor`).
     pub fn set_cursor(&mut self, slot_id: i32, offset: i32) -> String {
         self.last_paste = None;
+        self.last_toast = None;
         if self.system.active {
             if slot_id >= 1000 {
                 let eq_idx = ((slot_id / 1000) - 1) as usize;
@@ -318,6 +416,7 @@ impl CalculatorEngine {
         if cmd != "paste_text" {
             self.last_paste = None;
         }
+        self.last_toast = None;
 
         match cmd {
             "get_state" => {}
@@ -330,6 +429,7 @@ impl CalculatorEngine {
                 }
             }
             "set_settings" => self.apply_settings(&val),
+            "undo" => self.perform_undo(),
             "select_history" => {
                 if let Some(idx) = val.get("index").and_then(|v| v.as_usize()) {
                     let enter_edit = val
@@ -338,6 +438,9 @@ impl CalculatorEngine {
                         .unwrap_or(false);
                     self.select_history_entry(idx, enter_edit);
                 }
+            }
+            "insert_history_result" => {
+                self.handle_insert_history_result(&val);
             }
             "clear_history" => {
                 self.history.clear();
@@ -364,7 +467,7 @@ impl CalculatorEngine {
                 self.calc_mode = match self.calc_mode {
                     CalcMode::Comp => CalcMode::Cmplx,
                     CalcMode::Cmplx => {
-                        if self.format_mode == FormatMode::Polar {
+                        if matches!(self.format_mode, FormatMode::Polar { .. }) {
                             self.format_mode = self.default_format_mode();
                         }
                         CalcMode::Comp
@@ -372,6 +475,7 @@ impl CalculatorEngine {
                 };
             }
             "toggle_sd" => {
+                self.shift = false;
                 if self.system.active {
                     if self.system.result.is_some() {
                         self.system.use_exact = !self.system.use_exact;
@@ -386,12 +490,24 @@ impl CalculatorEngine {
                     && self.view_mode == ViewMode::ResultView
                     && self.is_current_result_numeric()
                 {
-                    self.format_mode = if self.format_mode == FormatMode::Polar {
-                        self.default_format_mode()
-                    } else {
-                        FormatMode::Polar
+                    self.format_mode = match self.format_mode {
+                        FormatMode::Polar { exact } => {
+                            if exact {
+                                FormatMode::Fraction
+                            } else {
+                                FormatMode::Decimal
+                            }
+                        }
+                        FormatMode::Decimal => FormatMode::Polar { exact: false },
+                        FormatMode::Fraction => FormatMode::Polar { exact: true },
+                        _ => FormatMode::Polar {
+                            exact: !self.prefer_decimals,
+                        },
                     };
                 }
+            }
+            "toggle_fact" => {
+                self.handle_toggle_fact();
             }
             "enter_system_mode" => {
                 self.shift = false;
@@ -416,6 +532,7 @@ impl CalculatorEngine {
             }
             "system_add_eq" => {
                 if self.system.equations.len() < 4 {
+                    self.push_system_undo_snapshot();
                     self.system.equations.push(Document::new());
                     self.system.active_eq = self.system.equations.len() - 1;
                     self.system.result = None;
@@ -425,6 +542,7 @@ impl CalculatorEngine {
                 if self.system.equations.len() > 2 {
                     if let Some(idx) = val.get("index").and_then(|v| v.as_usize()) {
                         if idx < self.system.equations.len() {
+                            self.push_system_undo_snapshot();
                             self.system.equations.remove(idx);
                             if self.system.active_eq >= self.system.equations.len() {
                                 self.system.active_eq = self.system.equations.len() - 1;
@@ -436,6 +554,9 @@ impl CalculatorEngine {
             }
             "system_clear" => {
                 self.shift = false;
+                if self.system.equations.iter().any(|d| !d.is_empty()) {
+                    self.push_system_undo_snapshot();
+                }
                 self.system.equations = vec![Document::new(), Document::new()];
                 self.system.active_eq = 0;
                 self.system.result = None;
@@ -459,7 +580,11 @@ impl CalculatorEngine {
                         if let Some(entry) = self.history.get(self.history_index) {
                             if let HistoryKind::Equation { solutions, .. } = &entry.kind {
                                 if let Some(sol) = solutions.get(idx) {
-                                    self.vars.ans = sol.value;
+                                    let ex = sol
+                                        .symbolic
+                                        .as_ref()
+                                        .and_then(ExactVal::from_symbolic_root);
+                                    self.vars.set_ans(sol.value, ex);
                                 }
                             }
                         }
@@ -471,7 +596,58 @@ impl CalculatorEngine {
                 let var_idx = val.get("varIndex").and_then(|v| v.as_usize()).unwrap_or(0);
                 if let Some(ref res) = self.system.result {
                     if let Some(sol) = res.sets.get(set_idx).and_then(|s| s.values.get(var_idx)) {
-                        self.vars.ans = sol.value;
+                        let ex = sol
+                            .symbolic
+                            .as_ref()
+                            .and_then(ExactVal::from_symbolic_root);
+                        self.vars.set_ans(sol.value, ex);
+                    }
+                }
+            }
+            "store_solution_var" => {
+                if let (Some(idx), Some(name)) = (
+                    val.get("index").and_then(|v| v.as_usize()),
+                    val.get("name").and_then(|v| v.as_str()),
+                ) {
+                    if let Some(var) = VarKind::from_tag(name) {
+                        if let Some(entry) = self.history.get(self.history_index) {
+                            if let HistoryKind::Equation { solutions, .. } = &entry.kind {
+                                if let Some(sol) = solutions.get(idx) {
+                                    let ex = sol
+                                        .symbolic
+                                        .as_ref()
+                                        .and_then(ExactVal::from_symbolic_root);
+                                    if var == VarKind::Ans {
+                                        self.vars.set_ans(sol.value, ex);
+                                    } else if var.user_index().is_some() {
+                                        self.vars.set_exact(var, sol.value, ex);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "store_system_solution_var" => {
+                let set_idx = val.get("setIndex").and_then(|v| v.as_usize()).unwrap_or(0);
+                let var_idx = val.get("varIndex").and_then(|v| v.as_usize()).unwrap_or(0);
+                if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+                    if let Some(var) = VarKind::from_tag(name) {
+                        if let Some(ref res) = self.system.result {
+                            if let Some(sol) =
+                                res.sets.get(set_idx).and_then(|s| s.values.get(var_idx))
+                            {
+                                let ex = sol
+                                    .symbolic
+                                    .as_ref()
+                                    .and_then(ExactVal::from_symbolic_root);
+                                if var == VarKind::Ans {
+                                    self.vars.set_ans(sol.value, ex);
+                                } else if var.user_index().is_some() {
+                                    self.vars.set_exact(var, sol.value, ex);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -479,8 +655,8 @@ impl CalculatorEngine {
                 if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
                     if let Some(var) = VarKind::from_tag(name) {
                         if var.user_index().is_some() {
-                            let v = self.current_storable_value();
-                            self.vars.set(var, v);
+                            let (v, ex) = self.current_storable_value_with_exact();
+                            self.vars.set_exact(var, v, ex);
                         }
                     }
                 }
@@ -496,7 +672,7 @@ impl CalculatorEngine {
             }
             "mem_op" => {
                 if let Some(op) = val.get("op").and_then(|v| v.as_str()) {
-                    let delta = self.current_storable_value();
+                    let (delta, delta_ex) = self.current_storable_value_with_exact();
                     let next = match op {
                         "add" => self.vars.m.add(delta).ok(),
                         "sub" => self.vars.m.sub(delta).ok(),
@@ -504,8 +680,20 @@ impl CalculatorEngine {
                     };
                     if let Some(val_m) = next {
                         let cleaned = val_m.clean_tiny();
+                        let next_ex = match (self.vars.get_exact(VarKind::M), delta_ex) {
+                            (Some(me), Some(de)) => {
+                                let res = if op == "add" {
+                                    me.checked_add(&de)
+                                } else {
+                                    me.checked_sub(&de)
+                                };
+                                res.filter(|e| e.is_displayable())
+                            }
+                            _ => None,
+                        };
                         self.vars.m = cleaned;
                         if let Some(idx) = VarKind::M.user_index() {
+                            self.vars.var_exact[idx] = next_ex;
                             self.vars.defined[idx] = self.vars.has_nonzero_mem();
                         }
                     }
@@ -516,6 +704,7 @@ impl CalculatorEngine {
                     if let Some(var) = VarKind::from_tag(name) {
                         self.shift = false;
                         if self.system.active {
+                            self.push_system_undo_snapshot();
                             if let Some(eq_doc) =
                                 self.system.equations.get_mut(self.system.active_eq)
                             {
@@ -523,6 +712,7 @@ impl CalculatorEngine {
                                 self.system.result = None;
                             }
                         } else {
+                            self.push_undo_snapshot();
                             self.prepare_for_insertion();
                             self.doc.insert_leaf(Node::Var(var));
                         }
@@ -540,6 +730,7 @@ impl CalculatorEngine {
                     if let Some(c) = const_kind {
                         self.shift = false;
                         if self.system.active {
+                            self.push_system_undo_snapshot();
                             if let Some(eq_doc) =
                                 self.system.equations.get_mut(self.system.active_eq)
                             {
@@ -547,6 +738,7 @@ impl CalculatorEngine {
                                 self.system.result = None;
                             }
                         } else {
+                            self.push_undo_snapshot();
                             self.prepare_for_insertion();
                             self.doc.insert_leaf(Node::Const(c));
                         }
@@ -588,6 +780,132 @@ impl CalculatorEngine {
         }
 
         self.render_state_json()
+    }
+
+    fn handle_toggle_fact(&mut self) {
+        self.shift = false;
+        if self.system.active {
+            self.last_toast = Some("Sal del modo Sistemas para usar FACT".to_string());
+            return;
+        }
+        if self.view_mode == ViewMode::Edit && !self.doc.is_empty() && !self.is_slot_equation_mode(&self.doc.root) {
+            self.evaluate_current_doc();
+        }
+        if self.view_mode != ViewMode::ResultView {
+            self.last_toast = Some("FACT requiere un entero (|n| ≥ 2)".to_string());
+            return;
+        }
+        if self.format_mode == FormatMode::PrimeFactors {
+            self.format_mode = self.default_format_mode();
+            return;
+        }
+        let num_val = self
+            .history
+            .get(self.history_index)
+            .and_then(|e| e.numeric_result());
+        let Some(val) = num_val else {
+            self.last_toast = Some("FACT requiere un entero (|n| ≥ 2)".to_string());
+            return;
+        };
+        let Some(n) = factorizable_i64(val) else {
+            self.last_toast = Some("FACT requiere un entero (|n| ≥ 2)".to_string());
+            return;
+        };
+        if let Some((_, is_prime)) = factorize_i64(n) {
+            self.format_mode = FormatMode::PrimeFactors;
+            if is_prime {
+                self.last_toast = Some(format!("{} es un número primo", n));
+            }
+        } else {
+            self.last_toast = Some("Número fuera del rango de FACT".to_string());
+        }
+    }
+
+    fn handle_insert_history_result(&mut self, val: &JsonValue) {
+        let Some(index) = val.get("index").and_then(|v| v.as_usize()) else {
+            return;
+        };
+        let set_idx = val.get("setIndex").and_then(|v| v.as_usize()).unwrap_or(0);
+        let sol_idx = val.get("solIndex").and_then(|v| v.as_usize()).unwrap_or(0);
+        let Some(entry) = self.history.get(index).cloned() else {
+            return;
+        };
+
+        let (num_val, exact_opt) = match &entry.kind {
+            HistoryKind::Numeric { value, exact } => (*value, exact.clone()),
+            HistoryKind::Equation { solutions, .. } => {
+                let Some(sol) = solutions.get(sol_idx) else {
+                    return;
+                };
+                let ex = sol
+                    .symbolic
+                    .as_ref()
+                    .and_then(ExactVal::from_symbolic_root);
+                (sol.value, ex)
+            }
+            HistoryKind::System { output, .. } => {
+                let Some(sol) = output.sets.get(set_idx).and_then(|s| s.values.get(sol_idx))
+                else {
+                    return;
+                };
+                let ex = sol
+                    .symbolic
+                    .as_ref()
+                    .and_then(ExactVal::from_symbolic_root);
+                (sol.value, ex)
+            }
+        };
+
+        let (mut nodes, needs_parens) = if !self.prefer_decimals {
+            if let Some(ref ex) = exact_opt {
+                if ex.is_displayable() {
+                    let ast_nodes = exact_val_to_ast_nodes(ex);
+                    if !ast_nodes.is_empty() {
+                        (ast_nodes, exact_val_needs_parens(ex))
+                    } else {
+                        let txt = format_complex_inline(num_val, FormatMode::Decimal, self.rounding_mode, ".").copy_text;
+                        plain_number_to_ast_nodes(&txt)
+                    }
+                } else {
+                    let txt = format_complex_inline(num_val, FormatMode::Decimal, self.rounding_mode, ".").copy_text;
+                    plain_number_to_ast_nodes(&txt)
+                }
+            } else {
+                let txt = format_complex_inline(num_val, FormatMode::Decimal, self.rounding_mode, ".").copy_text;
+                plain_number_to_ast_nodes(&txt)
+            }
+        } else {
+            let txt = format_complex_inline(num_val, FormatMode::Decimal, self.rounding_mode, ".").copy_text;
+            plain_number_to_ast_nodes(&txt)
+        };
+
+        if nodes.is_empty() {
+            return;
+        }
+        self.shift = false;
+
+        if self.system.active {
+            self.push_system_undo_snapshot();
+            if let Some(eq_doc) = self.system.equations.get_mut(self.system.active_eq) {
+                if needs_parens && !eq_doc.is_empty() {
+                    nodes.insert(0, Node::LParen);
+                    nodes.push(Node::RParen);
+                }
+                eq_doc.insert_nodes_at_cursor(nodes);
+                self.system.result = None;
+            }
+        } else {
+            self.push_undo_snapshot();
+            if self.view_mode != ViewMode::Edit {
+                self.doc = Document::new();
+                self.view_mode = ViewMode::Edit;
+                self.format_mode = self.default_format_mode();
+            } else if needs_parens && !self.doc.is_empty() {
+                nodes.insert(0, Node::LParen);
+                nodes.push(Node::RParen);
+            }
+            self.doc.insert_nodes_at_cursor(nodes);
+        }
     }
 
     fn render_constants_json(&self) -> String {
@@ -657,7 +975,7 @@ impl CalculatorEngine {
             self.system.equations.get(self.system.active_eq).map(|d| &d.root)
         } else if self.view_mode == ViewMode::ResultView {
             self.history.get(self.history_index).and_then(|e| match &e.kind {
-                HistoryKind::Numeric(_) | HistoryKind::Equation { .. } => Some(&e.input),
+                HistoryKind::Numeric { .. } | HistoryKind::Equation { .. } => Some(&e.input),
                 HistoryKind::System { equations, .. } => equations.first(),
             })
         } else {
@@ -929,6 +1247,22 @@ impl CalculatorEngine {
                         w.push_bool(d);
                     }
                 });
+                if self.vars.ans_exact.is_some() || self.vars.var_exact.iter().any(|x| x.is_some())
+                {
+                    w.push_key("ex", fv);
+                    w.obj(|w, fe| {
+                        if let Some(ref ex) = self.vars.ans_exact {
+                            w.push_key("Ans", fe);
+                            ex.write_compact_json(w);
+                        }
+                        for (i, &var) in VarKind::USER_VARS.iter().enumerate() {
+                            if let Some(ref ex) = self.vars.var_exact[i] {
+                                w.push_key(var.tag(), fe);
+                                ex.write_compact_json(w);
+                            }
+                        }
+                    });
+                }
             });
 
             // Document (root slot + cursor path/offset)
@@ -947,7 +1281,9 @@ impl CalculatorEngine {
                 FormatMode::Decimal => "dec".to_string(),
                 FormatMode::Sexagesimal => "sex".to_string(),
                 FormatMode::Eng(lvl) => format!("eng:{}", lvl),
-                FormatMode::Polar => "polar".to_string(),
+                FormatMode::Polar { exact: true } => "polar_ex".to_string(),
+                FormatMode::Polar { exact: false } => "polar".to_string(),
+                FormatMode::PrimeFactors => "fact".to_string(),
             };
             w.field_str("formatMode", &fm, first);
             w.field_usize("historyIndex", self.history_index, first);
@@ -995,6 +1331,8 @@ impl CalculatorEngine {
             if let Some(ans) = read_complex_field(vars_val, "Ans") {
                 self.vars.ans = ans;
             }
+            self.vars.ans_exact = None;
+            self.vars.var_exact = [None, None, None, None, None, None, None, None, None];
             for &var in &VarKind::USER_VARS {
                 if let Some(c) = read_complex_field(vars_val, var.tag()) {
                     match var {
@@ -1015,6 +1353,16 @@ impl CalculatorEngine {
                 for (i, item) in def_arr.iter().enumerate().take(9) {
                     if let Some(b) = item.as_bool() {
                         self.vars.defined[i] = b;
+                    }
+                }
+            }
+            if let Some(ex_obj) = vars_val.get("ex") {
+                if let Some(ex_val) = ex_obj.get("Ans") {
+                    self.vars.ans_exact = ExactVal::from_compact_json(ex_val);
+                }
+                for (i, &var) in VarKind::USER_VARS.iter().enumerate() {
+                    if let Some(ex_val) = ex_obj.get(var.tag()) {
+                        self.vars.var_exact[i] = ExactVal::from_compact_json(ex_val);
                     }
                 }
             }
@@ -1050,8 +1398,12 @@ impl CalculatorEngine {
                 FormatMode::Decimal
             } else if fm == "sex" {
                 FormatMode::Sexagesimal
+            } else if fm == "polar_ex" {
+                FormatMode::Polar { exact: true }
             } else if fm == "polar" {
-                FormatMode::Polar
+                FormatMode::Polar { exact: false }
+            } else if fm == "fact" {
+                FormatMode::PrimeFactors
             } else if let Some(lvl_str) = fm.strip_prefix("eng:") {
                 let lvl = lvl_str.parse::<i32>().unwrap_or(4).clamp(1, 9);
                 FormatMode::Eng(lvl)
@@ -1094,7 +1446,7 @@ impl CalculatorEngine {
     fn is_current_result_numeric(&self) -> bool {
         self.history
             .get(self.history_index)
-            .map(|e| matches!(e.kind, HistoryKind::Numeric(_)))
+            .map(|e| matches!(e.kind, HistoryKind::Numeric { .. }))
             .unwrap_or(false)
     }
 
@@ -1126,7 +1478,9 @@ impl CalculatorEngine {
         if let Some(cm) = val.get("calcMode").and_then(|v| v.as_str()) {
             if let Some(mode) = CalcMode::from_str(cm) {
                 self.calc_mode = mode;
-                if mode == CalcMode::Comp && self.format_mode == FormatMode::Polar {
+                if mode == CalcMode::Comp
+                    && matches!(self.format_mode, FormatMode::Polar { .. })
+                {
                     self.format_mode = self.default_format_mode();
                 }
             }
@@ -1174,7 +1528,7 @@ impl CalculatorEngine {
                 self.system.use_exact = !self.prefer_decimals;
                 self.system.active = true;
             }
-            HistoryKind::Numeric(_) | HistoryKind::Equation { .. } => {
+            HistoryKind::Numeric { .. } | HistoryKind::Equation { .. } => {
                 self.system.active = false;
                 self.format_mode = self.default_format_mode();
                 if enter_edit {
@@ -1188,24 +1542,18 @@ impl CalculatorEngine {
     }
 
     fn toggle_sd(&mut self) {
-        if self.calc_mode == CalcMode::Cmplx {
-            if self.is_current_result_numeric() {
-                self.format_mode = if self.format_mode == FormatMode::Polar {
-                    self.default_format_mode()
-                } else {
-                    FormatMode::Polar
-                };
-            }
-        } else {
-            self.format_mode = if self.format_mode == FormatMode::Fraction {
-                FormatMode::Decimal
-            } else {
-                FormatMode::Fraction
-            };
-        }
+        self.format_mode = match self.format_mode {
+            FormatMode::Polar { exact } => FormatMode::Polar { exact: !exact },
+            FormatMode::Fraction => FormatMode::Decimal,
+            _ => FormatMode::Fraction,
+        };
     }
 
     fn handle_error_key(&mut self, key_code: &str) {
+        if key_code == "key_undo" {
+            self.perform_undo();
+            return;
+        }
         if key_code == "key_shift" {
             self.shift = !self.shift;
             return;
@@ -1214,6 +1562,7 @@ impl CalculatorEngine {
 
         match key_code {
             "key_ac" => {
+                self.push_undo_snapshot();
                 self.doc = Document::new();
                 self.view_mode = ViewMode::Edit;
             }
@@ -1221,14 +1570,19 @@ impl CalculatorEngine {
                 self.view_mode = ViewMode::Edit;
             }
             other => {
+                self.push_undo_snapshot();
                 self.doc = Document::new();
                 self.view_mode = ViewMode::Edit;
-                self.handle_edit_key(other);
+                self.handle_edit_key_inner(other, false);
             }
         }
     }
 
     fn handle_result_view_key(&mut self, key_code: &str) {
+        if key_code == "key_undo" {
+            self.perform_undo();
+            return;
+        }
         if key_code == "key_shift" {
             self.shift = !self.shift;
             return;
@@ -1241,6 +1595,7 @@ impl CalculatorEngine {
 
         match mapped {
             "key_ac" => {
+                self.push_undo_snapshot();
                 self.doc = Document::new();
                 self.view_mode = ViewMode::Edit;
                 self.format_mode = self.default_format_mode();
@@ -1299,6 +1654,7 @@ impl CalculatorEngine {
                 }
             }
             other => {
+                self.push_undo_snapshot();
                 // Start a fresh expression; prepend Ans for continuation operators/fraction
                 self.doc = Document::new();
                 self.view_mode = ViewMode::Edit;
@@ -1328,12 +1684,16 @@ impl CalculatorEngine {
                     self.doc.insert_leaf(Node::Var(VarKind::Ans));
                 }
 
-                self.execute_mapped_edit_key(other);
+                self.execute_mapped_edit_key_inner(other, false);
             }
         }
     }
 
     fn handle_system_key(&mut self, key_code: &str) {
+        if key_code == "key_undo" {
+            self.perform_undo();
+            return;
+        }
         if key_code == "key_shift" {
             self.shift = !self.shift;
             return;
@@ -1352,6 +1712,15 @@ impl CalculatorEngine {
                 }
             }
             "key_ac" => {
+                let is_empty = self
+                    .system
+                    .equations
+                    .get(self.system.active_eq)
+                    .map(|d| d.is_empty())
+                    .unwrap_or(true);
+                if !is_empty {
+                    self.push_system_undo_snapshot();
+                }
                 if let Some(eq_doc) = self.system.equations.get_mut(self.system.active_eq) {
                     *eq_doc = Document::new();
                 }
@@ -1369,9 +1738,24 @@ impl CalculatorEngine {
                 }
             }
             other => {
-                if let Some(eq_doc) = self.system.equations.get_mut(self.system.active_eq) {
-                    if Self::apply_key_to_doc(eq_doc, other) {
-                        self.system.result = None;
+                let mut mutated = false;
+                if matches!(other, "key_dir0" | "key_dir2") {
+                    if let Some(eq_doc) = self.system.equations.get_mut(self.system.active_eq) {
+                        Self::apply_key_to_doc(eq_doc, other);
+                    }
+                } else {
+                    let snap = (self.system.equations.clone(), self.system.active_eq);
+                    if let Some(eq_doc) = self.system.equations.get_mut(self.system.active_eq) {
+                        if Self::apply_key_to_doc(eq_doc, other) {
+                            self.system.result = None;
+                            mutated = true;
+                        }
+                    }
+                    if mutated {
+                        if self.system_undo_stack.len() >= MAX_UNDO {
+                            self.system_undo_stack.remove(0);
+                        }
+                        self.system_undo_stack.push(snap);
                     }
                 }
             }
@@ -1410,6 +1794,9 @@ impl CalculatorEngine {
         self.shift = false;
         match parse_clipboard_text(raw) {
             Ok((ParsedPaste::System(eqs), fmt)) => {
+                if self.system.active {
+                    self.push_system_undo_snapshot();
+                }
                 let count = eqs.len();
                 self.system.active = true;
                 self.system.equations = eqs.into_iter().map(Document::from_slot_at_end).collect();
@@ -1426,6 +1813,7 @@ impl CalculatorEngine {
             Ok((ParsedPaste::Single(slot), fmt)) => {
                 let has_eq = slot.has_top_level_eq();
                 if self.system.active {
+                    self.push_system_undo_snapshot();
                     if let Some(eq_doc) = self.system.equations.get_mut(self.system.active_eq) {
                         if has_eq && eq_doc.root.has_top_level_eq() {
                             *eq_doc = Document::from_slot_at_end(slot);
@@ -1434,12 +1822,15 @@ impl CalculatorEngine {
                         }
                         self.system.result = None;
                     }
-                } else if has_eq || self.view_mode != ViewMode::Edit {
-                    self.doc = Document::from_slot_at_end(slot);
-                    self.view_mode = ViewMode::Edit;
-                    self.format_mode = self.default_format_mode();
                 } else {
-                    self.doc.insert_nodes_at_cursor(slot.nodes);
+                    self.push_undo_snapshot();
+                    if has_eq || self.view_mode != ViewMode::Edit {
+                        self.doc = Document::from_slot_at_end(slot);
+                        self.view_mode = ViewMode::Edit;
+                        self.format_mode = self.default_format_mode();
+                    } else {
+                        self.doc.insert_nodes_at_cursor(slot.nodes);
+                    }
                 }
                 let kind = if has_eq { "equation" } else { "expr" };
                 let msg = if has_eq {
@@ -1466,6 +1857,14 @@ impl CalculatorEngine {
     }
 
     fn handle_edit_key(&mut self, key_code: &str) {
+        self.handle_edit_key_inner(key_code, true);
+    }
+
+    fn handle_edit_key_inner(&mut self, key_code: &str, record_undo: bool) {
+        if key_code == "key_undo" {
+            self.perform_undo();
+            return;
+        }
         if key_code == "key_shift" {
             self.shift = !self.shift;
             return;
@@ -1476,7 +1875,7 @@ impl CalculatorEngine {
             None => return,
         };
 
-        self.execute_mapped_edit_key(mapped);
+        self.execute_mapped_edit_key_inner(mapped, record_undo);
     }
 
     fn map_key_with_shift<'a>(&mut self, key_code: &'a str) -> Option<&'a str> {
@@ -1511,6 +1910,15 @@ impl CalculatorEngine {
                 "key_cos" => Some("key_cos_minus1"),
                 "key_tan" => Some("key_tan_minus1"),
                 "key_eng" => Some("key_back"),
+                "key_7" => Some("key_uservar_A"),
+                "key_8" => Some("key_uservar_B"),
+                "key_9" => Some("key_uservar_C"),
+                "key_4" => Some("key_uservar_D"),
+                "key_5" => Some("key_uservar_E"),
+                "key_6" => Some("key_uservar_F"),
+                "key_1" => Some("key_uservar_Y"),
+                "key_plus" => Some("key_M_plus"),
+                "key_minus" => Some("key_M_minus"),
                 "key_M_plus" => Some("key_M_minus"),
                 "key_ac" => Some("key_ac"),
                 "key_del" => Some("key_del"),
@@ -1630,13 +2038,38 @@ impl CalculatorEngine {
         true
     }
 
-    fn execute_mapped_edit_key(&mut self, key: &str) {
+    fn execute_mapped_edit_key_inner(&mut self, key: &str, record_undo: bool) {
+        if matches!(key, "key_dir0" | "key_dir2") {
+            Self::apply_key_to_doc(&mut self.doc, key);
+            return;
+        }
+        let before_snap = if record_undo {
+            Some(UndoSnapshot {
+                doc: self.doc.clone(),
+                view_mode: self.view_mode,
+                history_index: self.history_index,
+                format_mode: self.format_mode,
+            })
+        } else {
+            None
+        };
         if Self::apply_key_to_doc(&mut self.doc, key) {
+            if let Some(snap) = before_snap {
+                if key != "key_del" || !snap.doc.is_empty() {
+                    if self.undo_stack.len() >= MAX_UNDO {
+                        self.undo_stack.remove(0);
+                    }
+                    self.undo_stack.push(snap);
+                }
+            }
             return;
         }
 
         match key {
             "key_ac" => {
+                if record_undo && (!self.doc.is_empty() || self.view_mode != ViewMode::Edit) {
+                    self.push_undo_snapshot();
+                }
                 self.doc = Document::new();
                 self.shift = false;
             }
@@ -1697,7 +2130,8 @@ impl CalculatorEngine {
                 Ok(sol) => {
                     if let Some(first) = sol.roots.first() {
                         if !first.is_complex || self.calc_mode == CalcMode::Cmplx {
-                            self.vars.ans = first.value;
+                            let ex = first.symbolic.as_ref().and_then(ExactVal::from_symbolic_root);
+                            self.vars.set_ans(first.value, ex);
                         }
                     }
                     let entry = HistoryEntry {
@@ -1718,32 +2152,54 @@ impl CalculatorEngine {
 
         match evaluate_root(&self.doc.root, &env) {
             Ok((val, sto)) => {
+                let exact = self.verify_exact_matches(&self.doc.root, val, &env);
                 if let Some(s) = sto {
                     match s {
-                        StoKind::StoVar(v) => self.vars.set(v, val),
+                        StoKind::StoVar(v) => {
+                            self.vars.set_exact(v, val, exact.clone());
+                            self.last_toast = Some(format!("Guardado en {}", v.tag()));
+                        }
                         StoKind::MemPlus => {
                             if let Ok(sum) = self.vars.m.add(val) {
+                                let next_ex = match (self.vars.get_exact(VarKind::M), exact.clone())
+                                {
+                                    (Some(me), Some(de)) => {
+                                        me.checked_add(&de).filter(|e| e.is_displayable())
+                                    }
+                                    _ => None,
+                                };
                                 self.vars.m = sum.clean_tiny();
                                 if let Some(idx) = VarKind::M.user_index() {
+                                    self.vars.var_exact[idx] = next_ex;
                                     self.vars.defined[idx] = self.vars.has_nonzero_mem();
                                 }
+                                self.last_toast = Some("Sumado a M (M+)".to_string());
                             }
                         }
                         StoKind::MemMinus => {
                             if let Ok(diff) = self.vars.m.sub(val) {
+                                let next_ex = match (self.vars.get_exact(VarKind::M), exact.clone())
+                                {
+                                    (Some(me), Some(de)) => {
+                                        me.checked_sub(&de).filter(|e| e.is_displayable())
+                                    }
+                                    _ => None,
+                                };
                                 self.vars.m = diff.clean_tiny();
                                 if let Some(idx) = VarKind::M.user_index() {
+                                    self.vars.var_exact[idx] = next_ex;
                                     self.vars.defined[idx] = self.vars.has_nonzero_mem();
                                 }
+                                self.last_toast = Some("Restado de M (M−)".to_string());
                             }
                         }
                     }
                 }
-                self.vars.ans = val;
+                self.vars.set_ans(val, exact.clone());
 
                 let entry = HistoryEntry {
                     input: self.doc.root.clone(),
-                    kind: HistoryKind::Numeric(val),
+                    kind: HistoryKind::Numeric { value: val, exact },
                 };
                 self.push_history_entry(entry);
             }
@@ -1789,11 +2245,19 @@ impl CalculatorEngine {
         if sto.is_some() {
             return None;
         }
-        Some(format_complex(
+        let exact = if !self.prefer_decimals {
+            self.verify_exact_matches(&self.doc.root, val, &env)
+        } else {
+            None
+        };
+        Some(format_numeric_result(
             val,
+            exact.as_ref(),
             self.default_format_mode(),
+            self.angle_mode,
             self.rounding_mode,
             &self.decimal_separator,
+            true,
         ))
     }
 
@@ -1808,9 +2272,13 @@ impl CalculatorEngine {
                     w.push_key("slot", first);
                     write_slot_compact_json(w, &entry.input);
                     match &entry.kind {
-                        HistoryKind::Numeric(res) => {
+                        HistoryKind::Numeric { value: res, exact } => {
                             w.field_f64("re", res.re, first);
                             w.field_f64("im", res.im, first);
+                            if let Some(ex) = exact {
+                                w.push_key("ex", first);
+                                ex.write_compact_json(w);
+                            }
                         }
                         HistoryKind::Equation { solutions, note } => {
                             w.field_bool("eq", true, first);
@@ -1916,9 +2384,13 @@ impl CalculatorEngine {
                 if !re.is_finite() || !im.is_finite() {
                     continue;
                 }
+                let exact = item.get("ex").and_then(ExactVal::from_compact_json);
                 restored.push(HistoryEntry {
                     input: slot,
-                    kind: HistoryKind::Numeric(Complex::new(re, im)),
+                    kind: HistoryKind::Numeric {
+                        value: Complex::new(re, im),
+                        exact,
+                    },
                 });
             }
         }
@@ -1928,11 +2400,14 @@ impl CalculatorEngine {
         }
         if let Some(last) = restored.last() {
             match &last.kind {
-                HistoryKind::Numeric(c) => self.vars.ans = *c,
+                HistoryKind::Numeric { value, exact } => {
+                    self.vars.set_ans(*value, exact.clone());
+                }
                 HistoryKind::Equation { solutions, .. } => {
                     if let Some(first) = solutions.first() {
                         if !first.is_complex || self.calc_mode == CalcMode::Cmplx {
-                            self.vars.ans = first.value;
+                            let ex = first.symbolic.as_ref().and_then(ExactVal::from_symbolic_root);
+                            self.vars.set_ans(first.value, ex);
                         }
                     }
                 }
@@ -1970,20 +2445,24 @@ impl CalculatorEngine {
         ) = if self.view_mode == ViewMode::ResultView {
             if let Some(entry) = self.history.get(self.history_index) {
                 match &entry.kind {
-                    HistoryKind::Numeric(val) => {
-                        let out = format_complex_with_angle(
+                    HistoryKind::Numeric { value: val, exact } => {
+                        let out = format_numeric_result(
                             *val,
+                            exact.as_ref(),
                             self.format_mode,
                             self.angle_mode,
                             self.rounding_mode,
                             &self.decimal_separator,
+                            true,
                         );
-                        let export_out = format_complex_with_angle(
+                        let export_out = format_numeric_result(
                             *val,
+                            exact.as_ref(),
                             self.format_mode,
                             self.angle_mode,
                             self.rounding_mode,
                             ".",
+                            true,
                         );
                         let copy_latex = format_numeric_copy_latex(&entry.input, &export_out);
                         let copy_typst = format_numeric_copy_typst(&entry.input, &export_out);
@@ -2166,11 +2645,14 @@ impl CalculatorEngine {
                         w.push_char(',');
                     }
                     let val = self.vars.get(var);
-                    let disp = format_complex_inline(
+                    let disp = format_numeric_result(
                         val,
+                        self.vars.get_exact(var).as_ref(),
                         default_fmt,
+                        self.angle_mode,
                         self.rounding_mode,
                         &self.decimal_separator,
+                        false,
                     );
                     w.obj(|w, fv| {
                         w.field_str("name", var.tag(), fv);
@@ -2204,7 +2686,12 @@ impl CalculatorEngine {
                 w.field_bool("preferDecimals", self.prefer_decimals, f2);
                 w.field_bool(
                     "polarOutput",
-                    has_result && self.format_mode == FormatMode::Polar,
+                    has_result && matches!(self.format_mode, FormatMode::Polar { .. }),
+                    f2,
+                );
+                w.field_bool(
+                    "factOutput",
+                    has_result && self.format_mode == FormatMode::PrimeFactors,
                     f2,
                 );
             });
@@ -2233,15 +2720,25 @@ impl CalculatorEngine {
                                 &mut no_id,
                             );
                             match &entry.kind {
-                                HistoryKind::Numeric(val) => {
-                                    let out = format_complex(
+                                HistoryKind::Numeric { value: val, exact } => {
+                                    let out = format_numeric_result(
                                         *val,
+                                        exact.as_ref(),
                                         default_fmt,
+                                        self.angle_mode,
                                         self.rounding_mode,
                                         &self.decimal_separator,
+                                        true,
                                     );
-                                    let export_out =
-                                        format_complex(*val, default_fmt, self.rounding_mode, ".");
+                                    let export_out = format_numeric_result(
+                                        *val,
+                                        exact.as_ref(),
+                                        default_fmt,
+                                        self.angle_mode,
+                                        self.rounding_mode,
+                                        ".",
+                                        true,
+                                    );
                                     let copy_latex =
                                         format_numeric_copy_latex(&entry.input, &export_out);
                                     let copy_typst =
@@ -2442,6 +2939,9 @@ impl CalculatorEngine {
                     w.field_str("kind", &pf.kind, fp);
                     w.field_str("message", &pf.message, fp);
                 });
+            }
+            if let Some(ref msg) = self.last_toast {
+                w.field_str("actionMessage", msg, first);
             }
         });
 

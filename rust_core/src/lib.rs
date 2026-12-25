@@ -8,6 +8,7 @@ pub mod complex;
 pub mod constants;
 pub mod engine;
 pub mod eval;
+pub mod exact;
 pub mod format;
 pub mod jni_bridge;
 pub mod json;
@@ -260,8 +261,12 @@ mod tests {
         assert_eq!(st.get("isFractionOutput").and_then(|v| v.as_bool()), Some(true));
 
         let st = press(&mut eng, &["key_sqrt", "key_2", "key_equals"]);
-        assert_eq!(st.get("isFractionOutput").and_then(|v| v.as_bool()), Some(false));
-        assert!(copy_text(&st).starts_with("1.414213562"));
+        assert_eq!(copy_text(&st), "√2");
+        assert_eq!(st.get("isFractionOutput").and_then(|v| v.as_bool()), Some(true));
+
+        let st_dec = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert_eq!(st_dec.get("isFractionOutput").and_then(|v| v.as_bool()), Some(false));
+        assert!(copy_text(&st_dec).starts_with("1.414213562"));
     }
 
     #[test]
@@ -375,7 +380,9 @@ mod tests {
     fn test_implicit_multiplication_and_percent() {
         let mut eng = CalculatorEngine::new();
         let st = press(&mut eng, &["key_5", "key_shift", "key_pow10", "key_equals"]);
-        let val: f64 = copy_text(&st).parse().unwrap();
+        assert_eq!(copy_text(&st), "5π");
+        let st_dec = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        let val: f64 = copy_text(&st_dec).parse().unwrap();
         approx_eq(val, 5.0 * std::f64::consts::PI, 1e-8);
 
         let st = press(&mut eng, &["key_2", "key_lparen", "key_3", "key_plus", "key_4", "key_rparen", "key_equals"]);
@@ -445,15 +452,15 @@ mod tests {
         );
         assert_eq!(copy_text(&st), "11-2i");
 
-        // S⇔D in CMPLX mode toggles directly between a+bi and polar r∠θ
-        let st_polar = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        // Polar toggle in CMPLX mode toggles directly between a+bi and polar r∠θ
+        let st_polar = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
         assert_eq!(
             st_polar.get("indicators").and_then(|i| i.get("polarOutput")).and_then(|v| v.as_bool()),
             Some(true)
         );
         assert!(copy_text(&st_polar).contains('∠'), "got {}", copy_text(&st_polar));
 
-        let st_back = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        let st_back = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
         assert_eq!(
             st_back.get("indicators").and_then(|i| i.get("polarOutput")).and_then(|v| v.as_bool()),
             Some(false)
@@ -1600,7 +1607,9 @@ mod tests {
         // Plain decimal comma, EU thousands, scientific notation, invalid prose
         paste_json(&mut eng, "4,12345");
         let st = press(&mut eng, &["key_equals"]);
-        approx_eq(copy_text(&st).parse::<f64>().unwrap_or(0.0), 4.12345, 1e-5);
+        assert_eq!(copy_text(&st), "82469/20000");
+        let st_dec = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        approx_eq(copy_text(&st_dec).parse::<f64>().unwrap_or(0.0), 4.12345, 1e-5);
 
         paste_json(&mut eng, "1.234,56");
         let st = press(&mut eng, &["key_equals"]);
@@ -2335,9 +2344,24 @@ mod tests {
             &mut eng,
             &["key_6", "key_polar_angle", "key_6", "key_0", "key_div", "key_2", "key_polar_angle", "key_3", "key_0", "key_equals"],
         );
-        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
         assert_eq!(copy_text(&st_p), "3∠30°");
         let _ = st;
+
+        // 1+i polar exact <-> decimal via toggle_polar and toggle_sd (which also clears shift)
+        let st_rect = press(&mut eng, &["key_1", "key_plus", "key_i", "key_equals"]);
+        assert_eq!(copy_text(&st_rect), "1+i");
+        let st_pe = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
+        assert_eq!(copy_text(&st_pe), "√2∠45°");
+        press(&mut eng, &["key_shift"]);
+        let st_pd = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert_eq!(
+            st_pd.get("indicators").and_then(|i| i.get("shift")).and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert!(copy_text(&st_pd).starts_with("1.414213562") && copy_text(&st_pd).ends_with("∠45°"), "got {}", copy_text(&st_pd));
+        let st_pe2 = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert_eq!(copy_text(&st_pe2), "√2∠45°");
 
         // 5∠30 + 2∠-30 = 3.5*sqrt(3) + 1.5i -> check real/imag approximately via Re/Im
         let st = press(
@@ -2357,7 +2381,7 @@ mod tests {
         assert_eq!(copy_text(&st), "i");
         cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Deg"}"#);
         let st = press(&mut eng, &["key_5", "key_polar_angle", "key_3", "key_0", "key_deg", "key_equals"]);
-        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
         assert_eq!(copy_text(&st_p), "5∠30°");
         let _ = st;
 
@@ -2398,43 +2422,43 @@ mod tests {
         ] {
             paste_json(&mut eng, txt);
             let _ = press(&mut eng, &["key_equals"]);
-            let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+            let st_p = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
             assert_eq!(copy_text(&st_p), expected_polar, "paste input: {}", txt);
         }
         cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Rad"}"#);
         paste_json(&mut eng, "2∠0.5 rad");
         let _ = press(&mut eng, &["key_equals"]);
-        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
         assert_eq!(copy_text(&st_p), "2∠0.5 rad");
 
         paste_json(&mut eng, "2 angle 0.5 \"rad\"");
         let _ = press(&mut eng, &["key_equals"]);
-        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
         assert_eq!(copy_text(&st_p), "2∠0.5 rad");
 
         cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Gra"}"#);
         paste_json(&mut eng, "4∠50 gra");
         let _ = press(&mut eng, &["key_equals"]);
-        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
         assert_eq!(copy_text(&st_p), "4∠50 gra");
 
-        // toggle_sd in CMPLX respects preferDecimals when toggling back from Polar
+        // toggle_polar in CMPLX preserves exact vs decimal when toggling back from Polar
         cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Deg","preferDecimals":false}"#);
         let st = press(&mut eng, &["key_ac", "key_1", "key_frac", "key_2", "key_dir2", "key_plus", "key_i", "key_equals"]);
         assert_eq!(copy_text(&st), "1/2+i");
-        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
         assert!(copy_text(&st_p).contains('∠'));
-        let st_r = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        let st_r = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
         assert_eq!(copy_text(&st_r), "1/2+i");
 
         cmd(&mut eng, r#"{"cmd":"set_settings","preferDecimals":true}"#);
-        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
         assert!(copy_text(&st_p).contains('∠'));
-        let st_r = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        let st_r = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
         assert_eq!(copy_text(&st_r), "0.5+i");
 
         // Switching CMPLX -> COMP resets polarOutput
-        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        let st_p = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
         assert_eq!(
             st_p.get("indicators").and_then(|i| i.get("polarOutput")).and_then(|v| v.as_bool()),
             Some(true)
@@ -2704,5 +2728,329 @@ mod tests {
             assert_eq!(parsed.get("isError").and_then(|v| v.as_bool()), Some(false));
             Java_com_calcular_app_RustEngine_nativeDestroy(env, ptr::null_mut(), handle);
         }
+    }
+
+    #[test]
+    fn test_v33_exact_arithmetic_radicals_pi_and_trig() {
+        let mut eng = CalculatorEngine::new();
+
+        // 0.1 + 0.2 = 3/10
+        let st = press(&mut eng, &["key_0", "key_comma", "key_1", "key_plus", "key_0", "key_comma", "key_2", "key_equals"]);
+        assert_eq!(copy_text(&st), "3/10");
+
+        // √8 = 2√2
+        let st = press(&mut eng, &["key_sqrt", "key_8", "key_equals"]);
+        assert_eq!(copy_text(&st), "2√2");
+
+        // 1/√2 = √2/2
+        let st = press(&mut eng, &["key_1", "key_frac", "key_sqrt", "key_2", "key_equals"]);
+        assert_eq!(copy_text(&st), "√2/2");
+
+        // 1/(1+√2) = -1+√2
+        let st = press(&mut eng, &["key_1", "key_frac", "key_1", "key_plus", "key_sqrt", "key_2", "key_equals"]);
+        assert_eq!(copy_text(&st), "-1+√2");
+
+        // 6/(3-√3) = 3+√3
+        let st = press(&mut eng, &["key_6", "key_frac", "key_3", "key_minus", "key_sqrt", "key_3", "key_equals"]);
+        assert_eq!(copy_text(&st), "3+√3");
+
+        // √2 · √3 = √6
+        let st = press(&mut eng, &["key_sqrt", "key_2", "key_dir2", "key_x", "key_sqrt", "key_3", "key_equals"]);
+        assert_eq!(copy_text(&st), "√6");
+
+        // √(3 + 2√2) = 1+√2
+        let st = press(&mut eng, &["key_sqrt", "key_3", "key_plus", "key_2", "key_sqrt", "key_2", "key_equals"]);
+        assert_eq!(copy_text(&st), "1+√2");
+
+        // Exact π multiples
+        let st = press(&mut eng, &["key_pi", "key_frac", "key_2", "key_dir2", "key_plus", "key_pi", "key_frac", "key_3", "key_equals"]);
+        assert_eq!(copy_text(&st), "5π/6");
+        let st = press(&mut eng, &["key_3", "key_pi", "key_frac", "key_2", "key_pi", "key_equals"]);
+        assert_eq!(copy_text(&st), "3/2");
+
+        // Notable trig & inverse trig in Deg
+        let st = press(&mut eng, &["key_sin", "key_6", "key_0", "key_rparen", "key_equals"]);
+        assert_eq!(copy_text(&st), "√3/2");
+        let st = press(&mut eng, &["key_cos", "key_4", "key_5", "key_rparen", "key_equals"]);
+        assert_eq!(copy_text(&st), "√2/2");
+        let st = press(&mut eng, &["key_tan", "key_3", "key_0", "key_rparen", "key_equals"]);
+        assert_eq!(copy_text(&st), "√3/3");
+        let st = press(&mut eng, &["key_shift", "key_sin", "key_sqrt", "key_3", "key_dir2", "key_frac", "key_2", "key_dir2", "key_rparen", "key_equals"]);
+        assert_eq!(copy_text(&st), "60");
+
+        // Rad mode
+        cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Rad"}"#);
+        let st = press(&mut eng, &["key_sin", "key_pi", "key_frac", "key_3", "key_dir2", "key_rparen", "key_equals"]);
+        assert_eq!(copy_text(&st), "√3/2");
+        let st = press(&mut eng, &["key_shift", "key_sin", "key_1", "key_frac", "key_2", "key_dir2", "key_rparen", "key_equals"]);
+        assert_eq!(copy_text(&st), "π/6");
+
+        // Gra mode
+        cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Gra"}"#);
+        let st = press(&mut eng, &["key_sin", "key_5", "key_0", "key_rparen", "key_equals"]);
+        assert_eq!(copy_text(&st), "√2/2");
+        let st = press(&mut eng, &["key_shift", "key_cos", "key_0", "key_rparen", "key_equals"]);
+        assert_eq!(copy_text(&st), "100");
+    }
+
+    #[test]
+    fn test_v33_exact_cmplx_and_polar_sd_split() {
+        let mut eng = CalculatorEngine::new();
+        cmd(&mut eng, r#"{"cmd":"set_settings","calcMode":"CMPLX","angleMode":"Deg"}"#);
+
+        // √(-8) = 2√2i
+        let st = press(&mut eng, &["key_sqrt", "key_minus", "key_8", "key_equals"]);
+        assert_eq!(copy_text(&st), "2√2i");
+
+        // 1/(1+i) = 1/2-1/2i
+        let st = press(&mut eng, &["key_1", "key_frac", "key_1", "key_plus", "key_i", "key_equals"]);
+        assert_eq!(copy_text(&st), "1/2-1/2i");
+
+        // 2∠60° = 1+√3i
+        let st = press(&mut eng, &["key_2", "key_polar_angle", "key_6", "key_0", "key_equals"]);
+        assert_eq!(copy_text(&st), "1+√3i");
+
+        // e^(iπ/3) = 1/2+√3/2i
+        let st = press(&mut eng, &["key_shift", "key_ln", "key_i", "key_pi", "key_frac", "key_3", "key_equals"]);
+        assert_eq!(copy_text(&st), "1/2+√3/2i");
+
+        // (-1)^(3/2) = -i
+        let st = press(&mut eng, &["key_lparen", "key_minus", "key_1", "key_rparen", "key_pown", "key_3", "key_frac", "key_2", "key_equals"]);
+        assert_eq!(copy_text(&st), "-i");
+
+        // toggle_polar preserves exact vs decimal
+        let st = press(&mut eng, &["key_1", "key_plus", "key_i", "key_equals"]);
+        assert_eq!(copy_text(&st), "1+i");
+        let st_pe = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
+        assert_eq!(copy_text(&st_pe), "√2∠45°");
+        let st_pd = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        assert!(copy_text(&st_pd).starts_with("1.414213562") && copy_text(&st_pd).ends_with("∠45°"), "got {}", copy_text(&st_pd));
+        let st_rd = cmd(&mut eng, r#"{"cmd":"toggle_polar"}"#);
+        assert_eq!(st_rd.get("indicators").and_then(|i| i.get("polarOutput")).and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(copy_text(&st_rd), "1+i");
+    }
+
+    #[test]
+    fn test_v33_fallbacks_fix_and_sd_invariance() {
+        let mut eng = CalculatorEngine::new();
+
+        // Mixed symbolic sums, logarithms, non-denestable nested radical, cube root -> decimal
+        let st = press(&mut eng, &["key_sqrt", "key_2", "key_dir2", "key_plus", "key_pi", "key_equals"]);
+        assert_eq!(st.get("isFractionOutput").and_then(|v| v.as_bool()), Some(false));
+        approx_eq(copy_text(&st).parse::<f64>().unwrap(), 2.0_f64.sqrt() + std::f64::consts::PI, 1e-8);
+
+        let st = press(&mut eng, &["key_sqrt", "key_2", "key_dir2", "key_plus", "key_sqrt", "key_3", "key_equals"]);
+        assert_eq!(st.get("isFractionOutput").and_then(|v| v.as_bool()), Some(false));
+        approx_eq(copy_text(&st).parse::<f64>().unwrap(), 2.0_f64.sqrt() + 3.0_f64.sqrt(), 1e-8);
+
+        let st = press(&mut eng, &["key_ln", "key_2", "key_rparen", "key_equals"]);
+        assert_eq!(st.get("isFractionOutput").and_then(|v| v.as_bool()), Some(false));
+        approx_eq(copy_text(&st).parse::<f64>().unwrap(), 2.0_f64.ln(), 1e-8);
+
+        let st = press(&mut eng, &["key_sqrt", "key_1", "key_plus", "key_sqrt", "key_2", "key_equals"]);
+        assert_eq!(st.get("isFractionOutput").and_then(|v| v.as_bool()), Some(false));
+        approx_eq(copy_text(&st).parse::<f64>().unwrap(), (1.0 + 2.0_f64.sqrt()).sqrt(), 1e-8);
+
+        // Cube root of 2
+        let st = press(&mut eng, &["key_ac", "key_shift", "key_sqrt", "key_2", "key_equals"]);
+        assert_eq!(st.get("isFractionOutput").and_then(|v| v.as_bool()), Some(false));
+        approx_eq(copy_text(&st).parse::<f64>().unwrap(), 2.0_f64.cbrt(), 1e-8);
+
+        // Oversized fraction falls back to decimal
+        paste_json(&mut eng, "123456789/98765432101");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(st.get("isFractionOutput").and_then(|v| v.as_bool()), Some(false));
+
+        // Fix_2 formats integer 5 as 5.00
+        cmd(&mut eng, r#"{"cmd":"set_settings","roundingMode":"Fix_2"}"#);
+        let st = press(&mut eng, &["key_5", "key_equals"]);
+        assert_eq!(copy_text(&st), "5.00");
+        cmd(&mut eng, r#"{"cmd":"set_settings","roundingMode":"Norm_2"}"#);
+
+        // S⇔D invariance for Ans and eval_table
+        let st = press(&mut eng, &["key_1", "key_frac", "key_3", "key_equals"]);
+        assert_eq!(copy_text(&st), "1/3");
+        cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        let st_ans = press(&mut eng, &["key_3", "key_Ans", "key_equals"]);
+        assert_eq!(copy_text(&st_ans), "1");
+
+        press(&mut eng, &["key_ac", "key_1", "key_frac", "key_3", "key_dir2", "key_uservar_X"]);
+        let t_exact = cmd(&mut eng, r#"{"cmd":"eval_table","start":0,"end":3,"step":1,"plotPoints":32}"#);
+        cmd(&mut eng, r#"{"cmd":"set_settings","preferDecimals":true}"#);
+        let t_dec = cmd(&mut eng, r#"{"cmd":"eval_table","start":0,"end":3,"step":1,"plotPoints":32}"#);
+        let rows_e = t_exact.get("table").and_then(|v| v.as_array()).unwrap();
+        let rows_d = t_dec.get("table").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(rows_e.len(), rows_d.len());
+        for (re, rd) in rows_e.iter().zip(rows_d.iter()) {
+            approx_eq(
+                re.get("y").and_then(|v| v.as_f64()).unwrap(),
+                rd.get("y").and_then(|v| v.as_f64()).unwrap(),
+                1e-12,
+            );
+        }
+    }
+
+    #[test]
+    fn test_v33_fact_prime_factorization() {
+        let mut eng = CalculatorEngine::new();
+
+        // 360 = 2^3×3^2×5
+        press(&mut eng, &["key_3", "key_6", "key_0", "key_equals"]);
+        let st = cmd(&mut eng, r#"{"cmd":"toggle_fact"}"#);
+        assert_eq!(st.get("indicators").and_then(|i| i.get("factOutput")).and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(copy_text(&st), "2^3×3^2×5");
+
+        // Toggle FACT off restores normal output
+        let st_off = cmd(&mut eng, r#"{"cmd":"toggle_fact"}"#);
+        assert_eq!(st_off.get("indicators").and_then(|i| i.get("factOutput")).and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(copy_text(&st_off), "360");
+
+        // -72 = -2^3×3^2 (clear ResultView first so leading minus does not prepend Ans)
+        press(&mut eng, &["key_ac", "key_minus", "key_7", "key_2", "key_equals"]);
+        let st = cmd(&mut eng, r#"{"cmd":"toggle_fact"}"#);
+        assert_eq!(copy_text(&st), "-2^3×3^2");
+
+        // Prime 17 emits toast mentioning "primo"
+        press(&mut eng, &["key_1", "key_7", "key_equals"]);
+        let st = cmd(&mut eng, r#"{"cmd":"toggle_fact"}"#);
+        assert_eq!(copy_text(&st), "17");
+        let msg = st.get("actionMessage").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(msg.contains("primo"), "expected prime toast, got {:?}", msg);
+
+        // Semiprime 100003 * 100019
+        press(&mut eng, &["key_1", "key_0", "key_0", "key_0", "key_0", "key_3", "key_x", "key_1", "key_0", "key_0", "key_0", "key_1", "key_9", "key_equals"]);
+        let st = cmd(&mut eng, r#"{"cmd":"toggle_fact"}"#);
+        assert_eq!(copy_text(&st), "100003×100019");
+
+        // Non-integer 3.5 rejected with actionMessage
+        press(&mut eng, &["key_3", "key_comma", "key_5", "key_equals"]);
+        let st = cmd(&mut eng, r#"{"cmd":"toggle_fact"}"#);
+        assert_eq!(st.get("indicators").and_then(|i| i.get("factOutput")).and_then(|v| v.as_bool()), Some(false));
+        let msg = st.get("actionMessage").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(!msg.is_empty(), "expected rejection toast for 3.5");
+    }
+
+    #[test]
+    fn test_v33_undo_ac_del_paste_and_systems() {
+        let mut eng = CalculatorEngine::new();
+
+        // Empty undo emits "Nada que deshacer"
+        let st = press(&mut eng, &["key_undo"]);
+        assert_eq!(st.get("actionMessage").and_then(|v| v.as_str()), Some("Nada que deshacer"));
+
+        // Single AC and double AC preserve recoverable snapshot
+        press(&mut eng, &["key_1", "key_2", "key_plus", "key_3"]);
+        press(&mut eng, &["key_ac", "key_ac"]);
+        let st_u = press(&mut eng, &["key_undo"]);
+        let nodes = st_u.get("inputSlot").and_then(|s| s.get("nodes")).and_then(|n| n.as_array()).unwrap();
+        assert!(!nodes.is_empty(), "double AC should not overwrite undo snapshot");
+        let st_eval = press(&mut eng, &["key_equals"]);
+        assert_eq!(copy_text(&st_eval), "15");
+
+        // DEL undo
+        press(&mut eng, &["key_4", "key_5", "key_del"]);
+        let st_u = press(&mut eng, &["key_undo", "key_equals"]);
+        assert_eq!(copy_text(&st_u), "45");
+
+        // Paste undo
+        press(&mut eng, &["key_ac", "key_7"]);
+        paste_json(&mut eng, "99+1");
+        let st_u = press(&mut eng, &["key_undo", "key_equals"]);
+        assert_eq!(copy_text(&st_u), "7");
+
+        // Systems clear/edit undo
+        cmd(&mut eng, r#"{"cmd":"enter_system_mode"}"#);
+        press(&mut eng, &["key_uservar_X", "key_plus", "key_2"]);
+        cmd(&mut eng, r#"{"cmd":"system_clear"}"#);
+        let st_eq0 = press(&mut eng, &["key_undo"]);
+        let eq0_nodes = st_eq0
+            .get("system")
+            .and_then(|s| s.get("equations"))
+            .and_then(|e| e.as_array())
+            .and_then(|a| a.first())
+            .and_then(|e| e.get("slot"))
+            .and_then(|s| s.get("nodes"))
+            .and_then(|n| n.as_array())
+            .unwrap();
+        assert!(!eq0_nodes.is_empty(), "system undo should restore equation nodes");
+    }
+
+    #[test]
+    fn test_v33_quick_vars_memory_history_insert_and_store_solution() {
+        let mut eng = CalculatorEngine::new();
+
+        // Store exact √2 into A via STO / command, then check quick vars SHIFT+7..9, 4..6, 1
+        press(&mut eng, &["key_sqrt", "key_2", "key_equals"]);
+        let st = cmd(&mut eng, r#"{"cmd":"store_var","name":"A"}"#);
+        let vars = st.get("variables").and_then(|v| v.as_array()).unwrap();
+        let var_a = vars.iter().find(|v| v.get("name").and_then(|n| n.as_str()) == Some("A")).unwrap();
+        assert_eq!(var_a.get("displayText").and_then(|d| d.as_str()), Some("√2"));
+
+        // SHIFT+7 -> A, SHIFT+8 -> B, SHIFT+9 -> C, SHIFT+4 -> D, SHIFT+5 -> E, SHIFT+6 -> F, SHIFT+1 -> y
+        for (key, expected_name) in [
+            ("key_7", "A"), ("key_8", "B"), ("key_9", "C"),
+            ("key_4", "D"), ("key_5", "E"), ("key_6", "F"), ("key_1", "y"),
+        ] {
+            press(&mut eng, &["key_ac", "key_shift", key]);
+            let st_node = eng.handle_key("key_shift");
+            let v = parse_json(&st_node).unwrap();
+            let nodes = v.get("inputSlot").and_then(|s| s.get("nodes")).and_then(|n| n.as_array()).unwrap();
+            assert!(!nodes.is_empty(), "SHIFT+{} should insert {}", key, expected_name);
+            let txt = nodes[0].get("text").and_then(|t| t.as_str()).unwrap_or("");
+            assert_eq!(txt, expected_name, "SHIFT+{} mismatch", key);
+        }
+
+        // SHIFT++ (M+) and SHIFT+- (M-) emit actionMessage and update M
+        press(&mut eng, &["key_ac", "key_5"]);
+        let st_mp = press(&mut eng, &["key_shift", "key_plus"]);
+        assert_eq!(st_mp.get("actionMessage").and_then(|v| v.as_str()), Some("Sumado a M (M+)"));
+        press(&mut eng, &["key_2"]);
+        let st_mm = press(&mut eng, &["key_shift", "key_minus"]);
+        assert_eq!(st_mm.get("actionMessage").and_then(|v| v.as_str()), Some("Restado de M (M−)"));
+        let st_m = press(&mut eng, &["key_uservar_M", "key_equals"]);
+        assert_eq!(copy_text(&st_m), "3");
+
+        // Equation solution store preserves exact root √2
+        paste_json(&mut eng, "x^2 - 2 = 0");
+        let st_eq = press(&mut eng, &["key_equals"]);
+        let eq_idx = st_eq.get("history").and_then(|h| h.as_array()).unwrap().len() - 1;
+        let st_sv = cmd(&mut eng, r#"{"cmd":"store_solution_var","index":0,"name":"B"}"#);
+        let vars = st_sv.get("variables").and_then(|v| v.as_array()).unwrap();
+        let var_b = vars.iter().find(|v| v.get("name").and_then(|n| n.as_str()) == Some("B")).unwrap();
+        let disp_b = var_b.get("displayText").and_then(|d| d.as_str()).unwrap_or("");
+        assert!(disp_b.contains("√2"), "expected exact √2 in B, got {:?}", disp_b);
+
+        // insert_history_result appends non-destructively (10 + inserted exact eq root)
+        press(&mut eng, &["key_1", "key_0", "key_plus"]);
+        cmd(&mut eng, &format!(r#"{{"cmd":"insert_history_result","index":{},"setIndex":0,"solIndex":0}}"#, eq_idx));
+        let st_eval = press(&mut eng, &["key_equals"]);
+        let exact_txt = copy_text(&st_eval);
+        assert!(exact_txt == "10+√2" || exact_txt == "10-√2", "expected exact 10±√2, got {:?}", exact_txt);
+        let st_dec = cmd(&mut eng, r#"{"cmd":"toggle_sd"}"#);
+        let val: f64 = copy_text(&st_dec).parse().unwrap();
+        assert!((val - (10.0 + 2.0_f64.sqrt())).abs() < 1e-8 || (val - (10.0 - 2.0_f64.sqrt())).abs() < 1e-8, "got {}", val);
+
+        // Numeric history entry insert (non-destructive)
+        let st_3 = press(&mut eng, &["key_1", "key_plus", "key_2", "key_equals"]);
+        let num_idx = st_3.get("history").and_then(|h| h.as_array()).unwrap().len() - 1;
+        press(&mut eng, &["key_5", "key_plus"]);
+        cmd(&mut eng, &format!(r#"{{"cmd":"insert_history_result","index":{},"setIndex":0,"solIndex":0}}"#, num_idx));
+        let st_num = press(&mut eng, &["key_equals"]);
+        assert_eq!(copy_text(&st_num), "8");
+
+        // System solution store & insert_history_result
+        paste_json(&mut eng, "cases(x + y = 5, x - y = 1)");
+        let st_sys = cmd(&mut eng, r#"{"cmd":"system_solve"}"#);
+        assert_eq!(sys_status(&st_sys), "unique");
+        let sys_idx = st_sys.get("history").and_then(|h| h.as_array()).unwrap().len() - 1;
+        let st_sys_sv = cmd(&mut eng, r#"{"cmd":"store_system_solution_var","setIndex":0,"varIndex":0,"name":"C"}"#);
+        let vars = st_sys_sv.get("variables").and_then(|v| v.as_array()).unwrap();
+        let var_c = vars.iter().find(|v| v.get("name").and_then(|n| n.as_str()) == Some("C")).unwrap();
+        assert_eq!(var_c.get("displayText").and_then(|d| d.as_str()), Some("3"));
+        cmd(&mut eng, r#"{"cmd":"exit_system_mode"}"#);
+        press(&mut eng, &["key_ac", "key_4", "key_x"]);
+        cmd(&mut eng, &format!(r#"{{"cmd":"insert_history_result","index":{},"setIndex":0,"solIndex":1}}"#, sys_idx));
+        let st_sys_ins = press(&mut eng, &["key_equals"]);
+        assert_eq!(copy_text(&st_sys_ins), "8");
     }
 }

@@ -125,7 +125,7 @@ const SYSTEM_UNKNOWNS: [VarKind; 4] = [VarKind::X, VarKind::Y, VarKind::Z, VarKi
 
 fn collect_expr_unknowns(expr: &Expr, present: &mut [bool; 4]) {
     match expr {
-        Expr::Num(_) => {}
+        Expr::Num(_) | Expr::Lit { .. } | Expr::Const(_) => {}
         Expr::Var(v) => {
             for (i, &u) in SYSTEM_UNKNOWNS.iter().enumerate() {
                 if *v == u {
@@ -181,7 +181,7 @@ fn expr_has_any_unknown_in_binder_body(body: &Expr, unknowns: &[VarKind]) -> boo
 
 fn expr_has_any_unknown(expr: &Expr, unknowns: &[VarKind]) -> bool {
     match expr {
-        Expr::Num(_) => false,
+        Expr::Num(_) | Expr::Lit { .. } | Expr::Const(_) => false,
         Expr::Var(v) => unknowns.contains(v),
         Expr::Neg(a) | Expr::Factorial(a) | Expr::Func(_, a) | Expr::Abs(a) => {
             expr_has_any_unknown(a, unknowns)
@@ -215,7 +215,7 @@ fn expr_has_any_unknown(expr: &Expr, unknowns: &[VarKind]) -> bool {
 /// meaning substituting `VarKind::X`-based expressions into `body` would cause capture.
 fn expr_has_binder_free_unknown(expr: &Expr, unknowns: &[VarKind]) -> bool {
     match expr {
-        Expr::Num(_) | Expr::Var(_) => false,
+        Expr::Num(_) | Expr::Lit { .. } | Expr::Const(_) | Expr::Var(_) => false,
         Expr::Neg(a) | Expr::Factorial(a) | Expr::Func(_, a) | Expr::Abs(a) => {
             expr_has_binder_free_unknown(a, unknowns)
         }
@@ -405,6 +405,8 @@ fn extract_affine_rat(
             Ok(None)
         }
         Expr::Num(_)
+        | Expr::Lit { .. }
+        | Expr::Const(_)
         | Expr::Mod(_, _)
         | Expr::Ncr(_, _)
         | Expr::Npr(_, _)
@@ -572,6 +574,8 @@ fn extract_affine_f64(
             Ok(None)
         }
         Expr::Num(_)
+        | Expr::Lit { .. }
+        | Expr::Const(_)
         | Expr::Mod(_, _)
         | Expr::Ncr(_, _)
         | Expr::Npr(_, _)
@@ -757,6 +761,8 @@ fn solve_rect_system_f64(mut a: Vec<Vec<f64>>, unknowns: &[VarKind]) -> SystemSo
 fn substitute_expr(expr: &Expr, map: &dyn Fn(VarKind) -> Option<Expr>) -> Expr {
     match expr {
         Expr::Num(c) => Expr::Num(*c),
+        Expr::Lit { val, exact } => Expr::Lit { val: *val, exact: *exact },
+        Expr::Const(c) => Expr::Const(*c),
         Expr::Var(v) => map(*v).unwrap_or(Expr::Var(*v)),
         Expr::Neg(a) => Expr::Neg(Box::new(substitute_expr(a, map))),
         Expr::Abs(a) => Expr::Abs(Box::new(substitute_expr(a, map))),
@@ -1100,6 +1106,8 @@ fn extract_biv_quad(
             }
         }
         Expr::Num(_)
+        | Expr::Lit { .. }
+        | Expr::Const(_)
         | Expr::Var(_)
         | Expr::Mod(_, _)
         | Expr::Ncr(_, _)

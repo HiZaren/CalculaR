@@ -526,4 +526,17 @@ class EngineStateTest {
         assertTrue(truncated.isError)
         assertTrue(truncated.errorMessage.isNotEmpty())
     }
+
+    @Test
+    fun factOutputAndActionMessageParsing() {
+        val defaultState = EngineState.fromJson("""{"indicators":{}}""")
+        assertFalse(defaultState.indicators.factOutput)
+        assertEquals("", defaultState.actionMessage)
+
+        val populated = EngineState.fromJson(
+            """{"indicators":{"factOutput":true},"actionMessage":"17 es un número primo"}"""
+        )
+        assertTrue(populated.indicators.factOutput)
+        assertEquals("17 es un número primo", populated.actionMessage)
+    }
 }

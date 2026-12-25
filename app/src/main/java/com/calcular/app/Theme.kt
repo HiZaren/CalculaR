@@ -11,7 +11,14 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ScaleXSpan
 import android.util.TypedValue
+import android.view.HapticFeedbackConstants
 import android.view.View
 
 enum class AppTheme(val key: String, val labelEs: String) {
@@ -26,6 +33,17 @@ enum class AppTheme(val key: String, val labelEs: String) {
     }
 }
 
+enum class HapticStrength(val key: String, val labelEs: String) {
+    LIGHT("light", "Suave"),
+    MEDIUM("medium", "Media"),
+    STRONG("strong", "Fuerte");
+
+    companion object {
+        fun fromKey(key: String?): HapticStrength =
+            entries.firstOrNull { it.key == key } ?: MEDIUM
+    }
+}
+
 /**
  * Multi-theme Material You palette, haptics controller, typography, and lightweight drawing helpers.
  * Pure Android SDK — zero AndroidX or Compose dependencies.
@@ -35,6 +53,12 @@ object Theme {
     var currentTheme: AppTheme = AppTheme.DARK_PURPLE
     var IS_LIGHT: Boolean = false
     var hapticsEnabled: Boolean = true
+    var hapticStrength: HapticStrength = HapticStrength.MEDIUM
+    var thousandsGroupingEnabled: Boolean = true
+    var keepScreenOn: Boolean = false
+
+    private var cachedVibrator: Vibrator? = null
+    private var vibratorResolved: Boolean = false
 
     // Core Surfaces
     var BG: Int = 0xFF0C0A13.toInt()
@@ -88,9 +112,9 @@ object Theme {
     var SHIFT_BG: Int = 0xFF2C2318.toInt()
     var SHIFT_BORDER: Int = 0x88F5C469.toInt()
     var SHIFT_FLASH_OVERLAY: Int = 0x4DF5C469
-    var CMPLX_CYAN: Int = 0xFF7EE3FF.toInt()
-    var CMPLX_BG: Int = 0xFF162834.toInt()
-    var CMPLX_BORDER: Int = 0x777EE3FF
+    var CMPLX_CYAN: Int = 0xFF7AA2F7.toInt()
+    var CMPLX_BG: Int = 0xFF15203B.toInt()
+    var CMPLX_BORDER: Int = 0x777AA2F7
 
     // Text & Math
     var TEXT_PRIMARY: Int = 0xFFF5F1FF.toInt()
@@ -135,10 +159,150 @@ object Theme {
         }
     }
 
-    fun performHaptic(view: View, feedbackConstant: Int) {
-        if (hapticsEnabled) {
-            view.performHapticFeedback(feedbackConstant)
+    private fun resolveVibrator(context: Context): Vibrator? {
+        if (!vibratorResolved) {
+            vibratorResolved = true
+            cachedVibrator = try {
+                val appCtx = context.applicationContext ?: context
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val vm = appCtx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                    vm?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    appCtx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+            } catch (_: Throwable) {
+                null
+            }
         }
+        return cachedVibrator
+    }
+
+    fun performHaptic(view: View, feedbackConstant: Int) {
+        if (!hapticsEnabled) return
+        val tier = when (feedbackConstant) {
+            HapticFeedbackConstants.CLOCK_TICK -> 0
+            HapticFeedbackConstants.LONG_PRESS -> 2
+            else -> 1
+        }
+        val vib = resolveVibrator(view.context)
+        if (vib != null && vib.hasVibrator()) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val effect = if (vib.hasAmplitudeControl()) {
+                        val (ms, amp) = when (hapticStrength) {
+                            HapticStrength.LIGHT -> when (tier) {
+                                0 -> 8L to 45
+                                2 -> 18L to 110
+                                else -> 10L to 70
+                            }
+                            HapticStrength.MEDIUM -> when (tier) {
+                                0 -> 10L to 85
+                                2 -> 24L to 185
+                                else -> 14L to 130
+                            }
+                            HapticStrength.STRONG -> when (tier) {
+                                0 -> 14L to 145
+                                2 -> 32L to 255
+                                else -> 20L to 210
+                            }
+                        }
+                        VibrationEffect.createOneShot(ms, amp)
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hapticStrength == HapticStrength.MEDIUM) {
+                        val predefined = when (tier) {
+                            0 -> VibrationEffect.EFFECT_TICK
+                            2 -> VibrationEffect.EFFECT_HEAVY_CLICK
+                            else -> VibrationEffect.EFFECT_CLICK
+                        }
+                        VibrationEffect.createPredefined(predefined)
+                    } else {
+                        val ms = when (hapticStrength) {
+                            HapticStrength.LIGHT -> when (tier) { 0 -> 6L; 2 -> 16L; else -> 9L }
+                            HapticStrength.MEDIUM -> when (tier) { 0 -> 10L; 2 -> 24L; else -> 14L }
+                            HapticStrength.STRONG -> when (tier) { 0 -> 16L; 2 -> 34L; else -> 22L }
+                        }
+                        VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE)
+                    }
+                    vib.vibrate(effect)
+                } else {
+                    val ms = when (hapticStrength) {
+                        HapticStrength.LIGHT -> when (tier) { 0 -> 6L; 2 -> 16L; else -> 9L }
+                        HapticStrength.MEDIUM -> when (tier) { 0 -> 10L; 2 -> 24L; else -> 14L }
+                        HapticStrength.STRONG -> when (tier) { 0 -> 16L; 2 -> 34L; else -> 22L }
+                    }
+                    @Suppress("DEPRECATION")
+                    vib.vibrate(ms)
+                }
+                return
+            } catch (_: Throwable) {
+                // Fall back to view haptic feedback below
+            }
+        }
+        try {
+            @Suppress("DEPRECATION")
+            view.performHapticFeedback(feedbackConstant, HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Inserts a thin visual space (`\u2009`) every 3 digits from the right in integer runs
+     * of length >= 4. Leaves decimals (after `.`/`,`), exponents (after `^`/`e`/`E`),
+     * and identifier suffixes untouched.
+     */
+    fun formatGroupedNumberString(raw: String, enabled: Boolean = thousandsGroupingEnabled): String {
+        if (!enabled || raw.length < 4) return raw
+        val n = raw.length
+        val sb = StringBuilder(n + n / 3)
+        var i = 0
+        while (i < n) {
+            val ch = raw[i]
+            if (ch in '0'..'9') {
+                val prev = if (i > 0) raw[i - 1] else '\u0000'
+                val skip = prev == '.' || prev == ',' || prev == '^' || prev == '_' ||
+                    prev in 'a'..'z' || prev in 'A'..'Z'
+                var j = i
+                while (j < n && raw[j] in '0'..'9') j++
+                val len = j - i
+                if (!skip && len >= 4) {
+                    for (k in 0 until len) {
+                        if (k > 0 && (len - k) % 3 == 0) {
+                            sb.append('\u2009')
+                        }
+                        sb.append(raw[i + k])
+                    }
+                } else {
+                    sb.append(raw, i, j)
+                }
+                i = j
+            } else {
+                sb.append(ch)
+                i++
+            }
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Renders grouped thousands using a narrow scaled space (`ScaleXSpan(0.38f)`) so the
+     * gap stays crisp and compact even in monospace JetBrains Mono.
+     */
+    fun formatGroupedCharSequence(raw: String, enabled: Boolean = thousandsGroupingEnabled): CharSequence {
+        if (!enabled) return raw
+        val grouped = formatGroupedNumberString(raw, true)
+        if (grouped === raw || !grouped.contains('\u2009')) return grouped
+        val ssb = SpannableStringBuilder()
+        for (idx in grouped.indices) {
+            val ch = grouped[idx]
+            if (ch == '\u2009') {
+                val start = ssb.length
+                ssb.append(' ')
+                ssb.setSpan(ScaleXSpan(0.38f), start, start + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            } else {
+                ssb.append(ch)
+            }
+        }
+        return ssb
     }
 
     fun withAlpha(color: Int, alpha: Int): Int =
@@ -203,9 +367,9 @@ object Theme {
         SHIFT_BG = 0xFF2C2318.toInt()
         SHIFT_BORDER = 0x88F5C469.toInt()
         SHIFT_FLASH_OVERLAY = 0x4DF5C469
-        CMPLX_CYAN = 0xFF7EE3FF.toInt()
-        CMPLX_BG = 0xFF162834.toInt()
-        CMPLX_BORDER = 0x777EE3FF
+        CMPLX_CYAN = 0xFF7AA2F7.toInt()
+        CMPLX_BG = 0xFF15203B.toInt()
+        CMPLX_BORDER = 0x777AA2F7
 
         TEXT_PRIMARY = 0xFFF5F1FF.toInt()
         TEXT_RESULT = 0xFFF5F2FF.toInt()
@@ -286,9 +450,9 @@ object Theme {
         SHIFT_BG = 0xFF211A0E.toInt()
         SHIFT_BORDER = 0x88F7CA72.toInt()
         SHIFT_FLASH_OVERLAY = 0x4DF7CA72
-        CMPLX_CYAN = 0xFF7EE8FF.toInt()
-        CMPLX_BG = 0xFF0D202B.toInt()
-        CMPLX_BORDER = 0x777EE8FF
+        CMPLX_CYAN = 0xFF82B1FF.toInt()
+        CMPLX_BG = 0xFF0C1429.toInt()
+        CMPLX_BORDER = 0x7782B1FF
 
         TEXT_PRIMARY = 0xFFF8F5FF.toInt()
         TEXT_RESULT = 0xFFFFFFFF.toInt()
@@ -495,9 +659,9 @@ object Theme {
             SHIFT_BG = 0xFF2C2318.toInt()
             SHIFT_BORDER = 0x88F5C469.toInt()
             SHIFT_FLASH_OVERLAY = 0x4DF5C469
-            CMPLX_CYAN = 0xFF7EE3FF.toInt()
-            CMPLX_BG = 0xFF162834.toInt()
-            CMPLX_BORDER = 0x777EE3FF
+            CMPLX_CYAN = 0xFF7AA2F7.toInt()
+            CMPLX_BG = 0xFF15203B.toInt()
+            CMPLX_BORDER = 0x777AA2F7
 
             TEXT_PRIMARY = n1_50
             TEXT_RESULT = n1_10
@@ -753,15 +917,6 @@ class VectorIconButton(
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Theme.EQUALS_END
-    }
-    private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textAlign = Paint.Align.CENTER
-        typeface = AppFonts.sansBold
-    }
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = Theme.PILL_IDLE_BG
@@ -772,14 +927,6 @@ class VectorIconButton(
     }
     private val rectF = RectF()
     private val path = Path()
-
-    var badgeCount: Int = 0
-        set(value) {
-            if (field != value) {
-                field = value
-                invalidate()
-            }
-        }
 
     var drawPillBackground: Boolean = true
         set(value) {
@@ -796,7 +943,6 @@ class VectorIconButton(
         iconTint = tint
         bgPaint.color = Theme.PILL_IDLE_BG
         pressPaint.color = Theme.KEY_PRESS_OVERLAY
-        badgeBgPaint.color = Theme.EQUALS_END
         invalidate()
     }
 
@@ -892,20 +1038,6 @@ class VectorIconButton(
                 canvas.drawLine(cx - d, cy - d, cx + d, cy + d, strokePaint)
                 canvas.drawLine(cx + d, cy - d, cx - d, cy + d, strokePaint)
             }
-        }
-
-        if (iconKind == IconKind.HISTORY && badgeCount > 0) {
-            val label = if (badgeCount > 99) "99" else badgeCount.toString()
-            badgeTextPaint.textSize = Theme.sp(context, 8.5f)
-            val badgeH = Theme.dp(context, 14f)
-            val badgeW = maxOf(badgeH, badgeTextPaint.measureText(label) + Theme.dp(context, 6f))
-            val right = w - Theme.dp(context, 1.5f)
-            val top = Theme.dp(context, 1.5f)
-            rectF.set(right - badgeW, top, right, top + badgeH)
-            canvas.drawRoundRect(rectF, badgeH * 0.5f, badgeH * 0.5f, badgeBgPaint)
-            val fm = badgeTextPaint.fontMetrics
-            val textY = rectF.centerY() - (fm.ascent + fm.descent) * 0.5f
-            canvas.drawText(label, rectF.centerX(), textY, badgeTextPaint)
         }
     }
 }

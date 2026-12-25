@@ -18,7 +18,7 @@ const MAX_EVALS_1D_HEAVY: usize = 2_000;
 /// evaluation budget in numerical root-finders.
 pub(super) fn expr_has_heavy_op(expr: &Expr) -> bool {
     match expr {
-        Expr::Num(_) | Expr::Var(_) => false,
+        Expr::Num(_) | Expr::Lit { .. } | Expr::Const(_) | Expr::Var(_) => false,
         Expr::Neg(a) | Expr::Factorial(a) | Expr::Func(_, a) | Expr::Abs(a) => expr_has_heavy_op(a),
         Expr::Add(a, b)
         | Expr::Sub(a, b)

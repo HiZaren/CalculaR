@@ -43,4 +43,33 @@ class ThemeTest {
         assertEquals(0x00123456, Theme.withAlpha(base, -10))
         assertEquals(0xFF123456.toInt(), Theme.withAlpha(base, 300))
     }
+
+    @Test
+    fun hapticStrengthFromKeyRoundTripsAndFallsBackToMedium() {
+        for (s in HapticStrength.entries) {
+            assertEquals(s, HapticStrength.fromKey(s.key))
+        }
+        assertEquals(HapticStrength.MEDIUM, HapticStrength.fromKey(null))
+        assertEquals(HapticStrength.MEDIUM, HapticStrength.fromKey(""))
+        assertEquals(HapticStrength.MEDIUM, HapticStrength.fromKey("invalid"))
+    }
+
+    @Test
+    fun formatGroupedNumberStringGroupsFromFourDigitsWithoutTouchingFractions() {
+        assertEquals("999", Theme.formatGroupedNumberString("999", enabled = true))
+        assertEquals("1\u2009234", Theme.formatGroupedNumberString("1234", enabled = true))
+        assertEquals("12\u2009345", Theme.formatGroupedNumberString("12345", enabled = true))
+        assertEquals("1\u2009234\u2009567", Theme.formatGroupedNumberString("1234567", enabled = true))
+        assertEquals("1\u2009234.5678", Theme.formatGroupedNumberString("1234.5678", enabled = true))
+        assertEquals("1\u2009234,5678", Theme.formatGroupedNumberString("1234,5678", enabled = true))
+        assertEquals("-12\u2009345", Theme.formatGroupedNumberString("-12345", enabled = true))
+        assertEquals("1234567", Theme.formatGroupedNumberString("1234567", enabled = false))
+    }
+
+    @Test
+    fun defaultDarkCmplxColorsUseSapphireBlue() {
+        assertEquals(0xFF7AA2F7.toInt(), Theme.CMPLX_CYAN)
+        assertEquals(0xFF15203B.toInt(), Theme.CMPLX_BG)
+        assertEquals(0x777AA2F7, Theme.CMPLX_BORDER)
+    }
 }

@@ -227,6 +227,35 @@ class RustEngine {
     fun togglePolar(): EngineState =
         dispatchStateCmd("""{"cmd":"toggle_polar"}""")
 
+    fun toggleFact(): EngineState =
+        dispatchStateCmd("""{"cmd":"toggle_fact"}""")
+
+    fun insertHistoryResult(index: Int, setIndex: Int = 0, solIndex: Int = 0): EngineState {
+        val obj = JSONObject()
+            .put("cmd", "insert_history_result")
+            .put("index", index)
+            .put("setIndex", setIndex)
+            .put("solIndex", solIndex)
+        return dispatchStateCmd(obj.toString())
+    }
+
+    fun storeSolutionVar(index: Int, name: String): EngineState {
+        val obj = JSONObject()
+            .put("cmd", "store_solution_var")
+            .put("index", index)
+            .put("name", name)
+        return dispatchStateCmd(obj.toString())
+    }
+
+    fun storeSystemSolutionVar(setIndex: Int, varIndex: Int, name: String): EngineState {
+        val obj = JSONObject()
+            .put("cmd", "store_system_solution_var")
+            .put("setIndex", setIndex)
+            .put("varIndex", varIndex)
+            .put("name", name)
+        return dispatchStateCmd(obj.toString())
+    }
+
     fun useSolutionAsAns(index: Int): EngineState {
         val obj = JSONObject()
             .put("cmd", "use_solution_as_ans")

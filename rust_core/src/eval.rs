@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ast::{ConstKind, FuncKind, Node, OpKind, Slot, StoKind, VarKind};
 use crate::complex::{AngleMode, Complex, MathError};
+use crate::exact::ExactVal;
+use crate::solver::Rat;
 
 const MAX_SUM_PROD_ITERS: i64 = 100_000;
 const MAX_TOTAL_EVAL_STEPS: usize = 200_000;
@@ -27,6 +29,8 @@ pub struct UserVars {
     pub y: Complex,
     pub m: Complex,
     pub defined: [bool; 9],
+    pub ans_exact: Option<ExactVal>,
+    pub var_exact: [Option<ExactVal>; 9],
 }
 
 impl Default for UserVars {
@@ -43,6 +47,8 @@ impl Default for UserVars {
             y: Complex::ZERO,
             m: Complex::ZERO,
             defined: [false; 9],
+            ans_exact: None,
+            var_exact: [None, None, None, None, None, None, None, None, None],
         }
     }
 }
@@ -65,9 +71,38 @@ impl UserVars {
         }
     }
 
+    pub fn get_exact(&self, var: VarKind) -> Option<ExactVal> {
+        match var {
+            VarKind::Ans => self.ans_exact.clone(),
+            VarKind::ImagI => Some(ExactVal::imag_i()),
+            other => other
+                .user_index()
+                .and_then(|i| self.var_exact[i].clone())
+                .or_else(|| {
+                    if !self.is_defined(other) {
+                        let v = self.get(other);
+                        if v.re == 0.0 && v.im == 0.0 {
+                            return Some(ExactVal::zero());
+                        }
+                    }
+                    None
+                }),
+        }
+    }
+
+    pub fn set_ans(&mut self, val: Complex, exact: Option<ExactVal>) {
+        self.ans = val;
+        self.ans_exact = exact;
+    }
+
     pub fn set(&mut self, var: VarKind, val: Complex) {
+        self.set_exact(var, val, None);
+    }
+
+    pub fn set_exact(&mut self, var: VarKind, val: Complex, exact: Option<ExactVal>) {
         if let Some(idx) = var.user_index() {
             self.defined[idx] = true;
+            self.var_exact[idx] = exact;
         }
         match var {
             VarKind::A => self.a = val,
@@ -86,6 +121,7 @@ impl UserVars {
     pub fn clear(&mut self, var: VarKind) {
         if let Some(idx) = var.user_index() {
             self.defined[idx] = false;
+            self.var_exact[idx] = None;
         }
         match var {
             VarKind::A => self.a = Complex::ZERO,
@@ -149,6 +185,8 @@ impl<'a> EvalEnv<'a> {
 #[derive(Clone, Debug)]
 pub enum Expr {
     Num(Complex),
+    Lit { val: f64, exact: Option<Rat> },
+    Const(ConstKind),
     Var(VarKind),
     Neg(Box<Expr>),
     Add(Box<Expr>, Box<Expr>),
@@ -173,7 +211,7 @@ pub enum Expr {
 
 #[derive(Clone, Debug)]
 enum Token {
-    Number(f64),
+    Number(f64, Option<Rat>),
     Op(OpKind),
     LParen,
     RParen,
@@ -189,7 +227,7 @@ impl Token {
     fn can_start_implicit_rhs(&self) -> bool {
         matches!(
             self,
-            Token::Number(_)
+            Token::Number(_, _)
                 | Token::LParen
                 | Token::Func(_)
                 | Token::Const(_)
@@ -251,7 +289,38 @@ pub fn compile_nodes(nodes: &[Node], depth: usize) -> Result<Expr, MathError> {
     Ok(expr)
 }
 
-fn parse_number_run(nodes: &[Node], start: usize) -> Result<(f64, usize), MathError> {
+fn parse_exact_decimal_rat(s: &str) -> Option<Rat> {
+    let mut num: i128 = 0;
+    let mut den: i128 = 1;
+    let mut seen_dot = false;
+    let mut sig_digits = 0usize;
+    let mut leading_zero = true;
+
+    for ch in s.chars() {
+        if ch == '.' {
+            if seen_dot {
+                return None;
+            }
+            seen_dot = true;
+            continue;
+        }
+        let d = ch.to_digit(10)? as i128;
+        if d != 0 || !leading_zero {
+            leading_zero = false;
+            sig_digits += 1;
+            if sig_digits > 15 {
+                return None;
+            }
+        }
+        num = num.checked_mul(10)?.checked_add(d)?;
+        if seen_dot {
+            den = den.checked_mul(10)?;
+        }
+    }
+    Rat::new(num, den)
+}
+
+fn parse_number_run(nodes: &[Node], start: usize) -> Result<(f64, Option<Rat>, usize), MathError> {
     let mut s = String::new();
     let mut has_dot = false;
     let mut has_digit = false;
@@ -281,7 +350,8 @@ fn parse_number_run(nodes: &[Node], start: usize) -> Result<(f64, usize), MathEr
     if !val.is_finite() {
         return Err(MathError::Calc);
     }
-    Ok((val, i))
+    let exact = parse_exact_decimal_rat(&s);
+    Ok((val, exact, i))
 }
 
 fn is_num_node(n: &Node) -> bool {
@@ -295,37 +365,46 @@ fn tokenize(nodes: &[Node], depth: usize) -> Result<Vec<Token>, MathError> {
     while i < nodes.len() {
         match &nodes[i] {
             Node::Digit(_) | Node::DecimalPoint => {
-                let (d_val, next_i) = parse_number_run(nodes, i)?;
+                let (d_val, d_exact, next_i) = parse_number_run(nodes, i)?;
                 i = next_i;
 
                 // Check for sexagesimal literal: d°, d°m°, or d°m°s°
                 if matches!(nodes.get(i), Some(Node::Degree)) {
                     i += 1; // consume first '°'
                     let mut total = d_val;
+                    let mut total_exact = d_exact;
 
                     if matches!(nodes.get(i), Some(Node::Degree)) {
                         return Err(MathError::Syntax);
                     }
                     if nodes.get(i).map(is_num_node).unwrap_or(false) {
-                        let (m_val, next_m) = parse_number_run(nodes, i)?;
+                        let (m_val, m_exact, next_m) = parse_number_run(nodes, i)?;
                         i = next_m;
                         if !matches!(nodes.get(i), Some(Node::Degree)) {
                             return Err(MathError::Syntax);
                         }
                         i += 1; // consume second '°'
                         total += m_val / 60.0;
+                        total_exact = total_exact
+                            .and_then(|t| m_exact.and_then(|m| m.checked_div(Rat::from_i128(60)).and_then(|f| t.checked_add(f))));
 
                         if matches!(nodes.get(i), Some(Node::Degree)) {
                             return Err(MathError::Syntax);
                         }
                         if nodes.get(i).map(is_num_node).unwrap_or(false) {
-                            let (s_val, next_s) = parse_number_run(nodes, i)?;
+                            let (s_val, s_exact, next_s) = parse_number_run(nodes, i)?;
                             i = next_s;
                             if !matches!(nodes.get(i), Some(Node::Degree)) {
                                 return Err(MathError::Syntax);
                             }
                             i += 1; // consume third '°'
                             total += s_val / 3600.0;
+                            total_exact = total_exact.and_then(|t| {
+                                s_exact.and_then(|s| {
+                                    s.checked_div(Rat::from_i128(3600))
+                                        .and_then(|f| t.checked_add(f))
+                                })
+                            });
 
                             if matches!(nodes.get(i), Some(Node::Degree))
                                 || nodes.get(i).map(is_num_node).unwrap_or(false)
@@ -334,9 +413,9 @@ fn tokenize(nodes: &[Node], depth: usize) -> Result<Vec<Token>, MathError> {
                             }
                         }
                     }
-                    out.push(Token::Number(total));
+                    out.push(Token::Number(total, total_exact));
                 } else {
-                    out.push(Token::Number(d_val));
+                    out.push(Token::Number(d_val, d_exact));
                 }
             }
             Node::Degree => return Err(MathError::Syntax),
@@ -574,7 +653,13 @@ impl Parser {
                         _ => unreachable!(),
                     };
                     self.pos += 1;
-                    let ten_pow = Expr::Pow(Box::new(Expr::Num(Complex::real(10.0))), Box::new(exp));
+                    let ten_pow = Expr::Pow(
+                        Box::new(Expr::Lit {
+                            val: 10.0,
+                            exact: Some(Rat::from_i128(10)),
+                        }),
+                        Box::new(exp),
+                    );
                     expr = Expr::Mul(Box::new(expr), Box::new(ten_pow));
                 }
                 _ => break,
@@ -586,13 +671,13 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr, MathError> {
         let tok = self.tokens.get(self.pos).cloned().ok_or(MathError::Syntax)?;
         match tok {
-            Token::Number(n) => {
+            Token::Number(n, exact) => {
                 self.pos += 1;
-                Ok(Expr::Num(Complex::real(n)))
+                Ok(Expr::Lit { val: n, exact })
             }
             Token::Const(c) => {
                 self.pos += 1;
-                Ok(Expr::Num(Complex::real(c.value())))
+                Ok(Expr::Const(c))
             }
             Token::Var(v) => {
                 self.pos += 1;
@@ -606,7 +691,10 @@ impl Parser {
                 // Standalone ×10^exp at start of expression or after operator => 10^exp
                 self.pos += 1;
                 Ok(Expr::Pow(
-                    Box::new(Expr::Num(Complex::real(10.0))),
+                    Box::new(Expr::Lit {
+                        val: 10.0,
+                        exact: Some(Rat::from_i128(10)),
+                    }),
                     Box::new(exp),
                 ))
             }
@@ -674,6 +762,8 @@ fn eval_expr_inner(
 ) -> Result<Complex, MathError> {
     match expr {
         Expr::Num(c) => Ok(*c),
+        Expr::Lit { val, .. } => Ok(Complex::real(*val)),
+        Expr::Const(c) => Ok(Complex::real(c.value())),
         Expr::Var(v) => {
             for &(bv, val) in bindings {
                 if bv == *v {

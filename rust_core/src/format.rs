@@ -59,16 +59,19 @@ pub enum FormatMode {
     Decimal,
     Sexagesimal,
     Eng(i32), // 1..=9 (4 = neutral)
-    Polar,
+    Polar { exact: bool },
+    PrimeFactors,
 }
 
 #[derive(Clone, Debug)]
 pub enum OutputNode {
     Text(String),
     Op(String),
+    Const { text: String, italic: bool },
     Var(String),
     Frac { num: Vec<OutputNode>, den: Vec<OutputNode> },
     Sqrt { body: Vec<OutputNode> },
+    Pow { base: Vec<OutputNode>, exp: Vec<OutputNode> },
     Pow10 { exp: Vec<OutputNode> },
     Newline,
 }
@@ -171,7 +174,11 @@ pub fn output_nodes_to_latex(nodes: &[OutputNode]) -> String {
                 "∠" => out.push_str(" \\angle "),
                 other => out.push_str(other),
             },
-            OutputNode::Var(v) => out.push_str(v),
+            OutputNode::Const { text, .. } => {
+                let piece = latex_symbol_part(text);
+                push_latex_piece(&mut out, piece);
+            }
+            OutputNode::Var(v) => push_latex_piece(&mut out, v),
             OutputNode::Frac { num, den } => {
                 out.push_str("\\frac{");
                 out.push_str(&output_nodes_to_latex(num));
@@ -183,6 +190,15 @@ pub fn output_nodes_to_latex(nodes: &[OutputNode]) -> String {
                 out.push_str("\\sqrt{");
                 out.push_str(&output_nodes_to_latex(body));
                 out.push('}');
+            }
+            OutputNode::Pow { base, exp } => {
+                let b = output_nodes_to_latex(base);
+                let e = output_nodes_to_latex(exp);
+                if is_simple_latex_base(&b) {
+                    out.push_str(&format!("{}^{{{}}}", b, e));
+                } else {
+                    out.push_str(&format!("{{{}}}^{{{}}}", b, e));
+                }
             }
             OutputNode::Pow10 { exp } => {
                 out.push_str("\\times 10^{");
@@ -243,7 +259,11 @@ pub fn output_nodes_to_typst(nodes: &[OutputNode]) -> String {
                 "∠" => out.push_str(" angle "),
                 other => out.push_str(other),
             },
-            OutputNode::Var(v) => out.push_str(v),
+            OutputNode::Const { text, .. } => {
+                let piece = typst_symbol_part(text);
+                push_typst_piece(&mut out, piece, true);
+            }
+            OutputNode::Var(v) => push_typst_piece(&mut out, v, v.len() > 1),
             OutputNode::Frac { num, den } => {
                 out.push_str("frac(");
                 out.push_str(&output_nodes_to_typst(num));
@@ -255,6 +275,19 @@ pub fn output_nodes_to_typst(nodes: &[OutputNode]) -> String {
                 out.push_str("sqrt(");
                 out.push_str(&output_nodes_to_typst(body));
                 out.push(')');
+            }
+            OutputNode::Pow { base, exp } => {
+                let b = output_nodes_to_typst(base);
+                let e = output_nodes_to_typst(exp);
+                if is_simple_typst_base(&b) {
+                    out.push_str(&b);
+                } else {
+                    out.push('(');
+                    out.push_str(&b);
+                    out.push(')');
+                }
+                out.push('^');
+                out.push_str(&format_typst_script(&e, true));
             }
             OutputNode::Pow10 { exp } => {
                 let e = output_nodes_to_typst(exp);
@@ -1447,6 +1480,14 @@ fn write_output_node(w: &mut JsonWriter, node: &OutputNode) {
                 w.field_str("text", t, first);
             });
         }
+        OutputNode::Const { text, italic } => {
+            w.obj(|w, first| {
+                w.field_str("kind", "const", first);
+                w.field_str("text", text, first);
+                w.field_str("sub", "", first);
+                w.field_bool("italic", *italic, first);
+            });
+        }
         OutputNode::Var(t) => {
             w.obj(|w, first| {
                 w.field_str("kind", "var", first);
@@ -1469,6 +1510,15 @@ fn write_output_node(w: &mut JsonWriter, node: &OutputNode) {
                 write_output_nodes_slot(w, body);
             });
         }
+        OutputNode::Pow { base, exp } => {
+            w.obj(|w, first| {
+                w.field_str("kind", "pow", first);
+                w.push_key("base", first);
+                write_output_nodes_slot(w, base);
+                w.push_key("exp", first);
+                write_output_nodes_slot(w, exp);
+            });
+        }
         OutputNode::Pow10 { exp } => {
             w.obj(|w, first| {
                 w.field_str("kind", "pow10", first);
@@ -1481,6 +1531,53 @@ fn write_output_node(w: &mut JsonWriter, node: &OutputNode) {
                 w.field_str("kind", "newline", first);
             });
         }
+    }
+}
+
+pub fn format_numeric_result(
+    val: Complex,
+    exact: Option<&crate::exact::ExactVal>,
+    mode: FormatMode,
+    angle_mode: AngleMode,
+    rounding: RoundingMode,
+    decimal_sep: &str,
+    allow_newline: bool,
+) -> FormattedOutput {
+    match mode {
+        FormatMode::Fraction => {
+            if let Some(ex) = exact {
+                if let Some(out) = crate::exact::format_exact_val(ex, allow_newline) {
+                    if out.is_fraction
+                        || matches!(rounding, RoundingMode::Norm1 | RoundingMode::Norm2)
+                    {
+                        return out;
+                    }
+                }
+            }
+            format_complex_opts(val, FormatMode::Fraction, angle_mode, rounding, decimal_sep, allow_newline)
+        }
+        FormatMode::Decimal => {
+            format_complex_opts(val, FormatMode::Decimal, angle_mode, rounding, decimal_sep, allow_newline)
+        }
+        FormatMode::Polar { exact: use_exact } => {
+            if use_exact {
+                if let Some(ex) = exact {
+                    if let Some(out) = crate::exact::format_polar_exact(ex, angle_mode) {
+                        return out;
+                    }
+                }
+            }
+            format_polar(val, angle_mode, rounding, decimal_sep)
+        }
+        FormatMode::PrimeFactors => {
+            if let Some(n) = crate::exact::factorizable_i64(val) {
+                if let Some((out, _)) = crate::exact::format_prime_factors(n) {
+                    return out;
+                }
+            }
+            format_complex_opts(val, FormatMode::Decimal, angle_mode, rounding, decimal_sep, allow_newline)
+        }
+        other => format_complex_opts(val, other, angle_mode, rounding, decimal_sep, allow_newline),
     }
 }
 
@@ -1555,7 +1652,7 @@ fn format_complex_opts(
     decimal_sep: &str,
     allow_newline: bool,
 ) -> FormattedOutput {
-    if mode == FormatMode::Polar {
+    if matches!(mode, FormatMode::Polar { .. }) {
         return format_polar(val, angle_mode, rounding, decimal_sep);
     }
 
@@ -1671,7 +1768,9 @@ fn format_real(
         }
         FormatMode::Sexagesimal => format_sexagesimal(num, decimal_sep),
         FormatMode::Eng(level) => format_eng(num, level, rounding, decimal_sep),
-        FormatMode::Decimal | FormatMode::Polar => format_decimal(num, rounding, decimal_sep),
+        FormatMode::Decimal | FormatMode::Polar { .. } | FormatMode::PrimeFactors => {
+            format_decimal(num, rounding, decimal_sep)
+        }
     }
 }
 

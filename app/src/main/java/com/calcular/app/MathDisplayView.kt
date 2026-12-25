@@ -836,6 +836,7 @@ class MathResultView(context: Context) : View(context) {
     var onCopyResult: ((String) -> Unit)? = null
     var onLongPressCopy: ((plain: String, latex: String, typst: String) -> Unit)? = null
     var onToggleSd: (() -> Unit)? = null
+    var onTogglePolar: (() -> Unit)? = null
 
     private val engine = MathLayoutEngine(context)
     private val density = context.resources.displayMetrics.density
@@ -854,6 +855,8 @@ class MathResultView(context: Context) : View(context) {
     private var isFractionOutput: Boolean = false
     private var isCmplxMode: Boolean = false
     private var isPolarOutput: Boolean = false
+    private var isFactOutput: Boolean = false
+    private var isShiftActive: Boolean = false
 
     private var layoutResult: MathLayoutResult? = null
     private var scrollXOffset = 0f
@@ -861,6 +864,8 @@ class MathResultView(context: Context) : View(context) {
     private val sdChipRect = RectF()
     private var sdChipVisible = false
     private var sdChipPressed = false
+    private var sdSwipedUp = false
+    private var sdDidShift = false
     private var rowPressed = false
 
     private var downX = 0f
@@ -869,6 +874,16 @@ class MathResultView(context: Context) : View(context) {
     private var panning = false
     private var downInSd = false
     private var didLongPress = false
+
+    private val sdLongPressRunnable = Runnable {
+        if (downInSd && isCmplxMode && !sdSwipedUp && showingFinalResult && outputCopyText.isNotEmpty()) {
+            sdDidShift = true
+            sdChipPressed = false
+            Theme.performHaptic(this, HapticFeedbackConstants.LONG_PRESS)
+            invalidate()
+            onToggleSd?.invoke()
+        }
+    }
 
     private val longPressCopyRunnable = Runnable {
         if (rowPressed && !downInSd && !panning && showingFinalResult && outputCopyText.isNotEmpty() && onLongPressCopy != null) {
@@ -894,6 +909,11 @@ class MathResultView(context: Context) : View(context) {
         textAlign = Paint.Align.CENTER
         textSize = Theme.sp(context, 10.5f)
     }
+    private val chipHintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = AppFonts.sansBold
+        textAlign = Paint.Align.CENTER
+        textSize = Theme.sp(context, 7.6f)
+    }
     private val pressOverlayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = Theme.withAlpha(Theme.ACCENT_PURPLE, 0x18)
@@ -911,11 +931,13 @@ class MathResultView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         removeCallbacks(longPressCopyRunnable)
+        removeCallbacks(sdLongPressRunnable)
         super.onDetachedFromWindow()
     }
 
     fun updateState(state: EngineState) {
         isCmplxMode = state.indicators.cmplx
+        isShiftActive = state.indicators.shift
         if (state.isError || state.hasEquationOutput) {
             showingFinalResult = false
             showingPreview = false
@@ -925,6 +947,7 @@ class MathResultView(context: Context) : View(context) {
             outputCopyTypst = ""
             isFractionOutput = false
             isPolarOutput = false
+            isFactOutput = false
         } else if (state.cursor.visible && state.hasPreview && state.previewSlot.nodes.isNotEmpty()) {
             showingFinalResult = false
             showingPreview = true
@@ -934,6 +957,7 @@ class MathResultView(context: Context) : View(context) {
             outputCopyTypst = ""
             isFractionOutput = false
             isPolarOutput = false
+            isFactOutput = false
         } else if (state.hasResult && state.outputSlot.nodes.isNotEmpty()) {
             showingFinalResult = true
             showingPreview = false
@@ -943,6 +967,7 @@ class MathResultView(context: Context) : View(context) {
             outputCopyTypst = state.outputCopyTypst.ifEmpty { state.outputCopyText }
             isFractionOutput = state.isFractionOutput
             isPolarOutput = state.indicators.polarOutput
+            isFactOutput = state.indicators.factOutput
         } else {
             showingFinalResult = false
             showingPreview = false
@@ -952,6 +977,7 @@ class MathResultView(context: Context) : View(context) {
             outputCopyTypst = ""
             isFractionOutput = false
             isPolarOutput = false
+            isFactOutput = false
         }
         scrollXOffset = 0f
         recomputeLayout()
@@ -965,7 +991,7 @@ class MathResultView(context: Context) : View(context) {
 
     private fun leftControlsWidth(): Float {
         return if (showingFinalResult && outputCopyText.isNotEmpty()) {
-            dp(62f)
+            if (isCmplxMode) dp(66f) else dp(62f)
         } else {
             dp(14f)
         }
@@ -1014,36 +1040,58 @@ class MathResultView(context: Context) : View(context) {
         var clipLeft = dp(12f)
         if (showControls) {
             val chipLeft = dp(12f)
-            val chipW = dp(42f)
-            val chipH = dp(23f)
+            val chipW = if (isCmplxMode) dp(46f) else dp(42f)
+            val chipH = if (isCmplxMode) dp(32f) else dp(23f)
             val chipTop = (h - chipH) * 0.5f
             sdChipRect.set(chipLeft, chipTop, chipLeft + chipW, chipTop + chipH)
             sdChipVisible = true
 
             if (isCmplxMode) {
+                val shiftPreview = sdSwipedUp || sdDidShift || isShiftActive
                 chipBgPaint.color = when {
+                    shiftPreview -> Theme.SHIFT_BG
                     sdChipPressed -> Theme.withAlpha(Theme.CMPLX_CYAN, 0x55)
                     isPolarOutput -> Theme.CMPLX_BG
                     else -> Theme.PILL_IDLE_BG
                 }
-                chipStrokePaint.color = if (isPolarOutput) Theme.CMPLX_BORDER else Theme.PILL_IDLE_BORDER
-                chipTextPaint.color = if (isPolarOutput) Theme.CMPLX_CYAN else Theme.TEXT_SECONDARY
+                chipStrokePaint.color = when {
+                    shiftPreview -> Theme.SHIFT_GOLD
+                    isPolarOutput -> Theme.CMPLX_BORDER
+                    else -> Theme.PILL_IDLE_BORDER
+                }
+                val corner = dp(11f)
+                canvas.drawRoundRect(sdChipRect, corner, corner, chipBgPaint)
+                canvas.drawRoundRect(sdChipRect, corner, corner, chipStrokePaint)
+
+                chipHintPaint.color = if (shiftPreview || isFractionOutput) Theme.SHIFT_GOLD else Theme.withAlpha(Theme.SHIFT_GOLD, 200)
+                val hfm = chipHintPaint.fontMetrics
+                val hintY = sdChipRect.top + dp(9.5f) - (hfm.ascent + hfm.descent) * 0.5f
+                canvas.drawText("S⇔D", sdChipRect.centerX(), hintY, chipHintPaint)
+
+                chipTextPaint.color = when {
+                    shiftPreview -> Theme.TEXT_MUTED
+                    isPolarOutput -> Theme.CMPLX_CYAN
+                    else -> Theme.TEXT_SECONDARY
+                }
+                val fm = chipTextPaint.fontMetrics
+                val textY = sdChipRect.bottom - dp(8.5f) - (fm.ascent + fm.descent) * 0.5f
+                canvas.drawText("r∠θ", sdChipRect.centerX(), textY, chipTextPaint)
             } else {
+                val highlighted = isFractionOutput || isFactOutput
                 chipBgPaint.color = when {
                     sdChipPressed -> Theme.withAlpha(Theme.ACCENT_PURPLE, 0x55)
-                    isFractionOutput -> Theme.ACCENT_PURPLE_SOFT
+                    highlighted -> Theme.ACCENT_PURPLE_SOFT
                     else -> Theme.PILL_IDLE_BG
                 }
-                chipStrokePaint.color = if (isFractionOutput) Theme.ACCENT_PURPLE_BORDER else Theme.PILL_IDLE_BORDER
-                chipTextPaint.color = if (isFractionOutput) Theme.ACCENT_PURPLE else Theme.TEXT_SECONDARY
-            }
-            canvas.drawRoundRect(sdChipRect, chipH * 0.5f, chipH * 0.5f, chipBgPaint)
-            canvas.drawRoundRect(sdChipRect, chipH * 0.5f, chipH * 0.5f, chipStrokePaint)
+                chipStrokePaint.color = if (highlighted) Theme.ACCENT_PURPLE_BORDER else Theme.PILL_IDLE_BORDER
+                canvas.drawRoundRect(sdChipRect, chipH * 0.5f, chipH * 0.5f, chipBgPaint)
+                canvas.drawRoundRect(sdChipRect, chipH * 0.5f, chipH * 0.5f, chipStrokePaint)
 
-            val chipLabel = if (isCmplxMode) "r∠θ" else "S⇔D"
-            val fm = chipTextPaint.fontMetrics
-            val textY = sdChipRect.centerY() - (fm.ascent + fm.descent) * 0.5f
-            canvas.drawText(chipLabel, sdChipRect.centerX(), textY, chipTextPaint)
+                chipTextPaint.color = if (highlighted) Theme.ACCENT_PURPLE else Theme.TEXT_SECONDARY
+                val fm = chipTextPaint.fontMetrics
+                val textY = sdChipRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+                canvas.drawText("S⇔D", sdChipRect.centerX(), textY, chipTextPaint)
+            }
 
             clipLeft = sdChipRect.right + dp(8f)
         }
@@ -1076,13 +1124,18 @@ class MathResultView(context: Context) : View(context) {
                 downScrollX = scrollXOffset
                 panning = false
                 didLongPress = false
+                sdSwipedUp = false
+                sdDidShift = false
                 removeCallbacks(longPressCopyRunnable)
+                removeCallbacks(sdLongPressRunnable)
                 downInSd = sdChipVisible &&
                     event.x >= sdChipRect.left - dp(6f) && event.x <= sdChipRect.right + dp(6f) &&
                     event.y >= sdChipRect.top - dp(8f) && event.y <= sdChipRect.bottom + dp(8f)
                 sdChipPressed = downInSd
                 rowPressed = !downInSd
-                if (rowPressed && onLongPressCopy != null) {
+                if (downInSd && isCmplxMode) {
+                    postDelayed(sdLongPressRunnable, 360L)
+                } else if (rowPressed && onLongPressCopy != null) {
                     postDelayed(longPressCopyRunnable, 420L)
                 }
                 invalidate()
@@ -1090,8 +1143,21 @@ class MathResultView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (didLongPress) return true
+                if (didLongPress || sdDidShift) return true
                 val dx = event.x - downX
+                if (downInSd && isCmplxMode) {
+                    val dyUp = downY - event.y
+                    if (!sdSwipedUp && dyUp >= dp(14f)) {
+                        sdSwipedUp = true
+                        removeCallbacks(sdLongPressRunnable)
+                        Theme.performHaptic(this, HapticFeedbackConstants.CLOCK_TICK)
+                        invalidate()
+                    } else if (sdSwipedUp && dyUp < dp(6f)) {
+                        sdSwipedUp = false
+                        invalidate()
+                    }
+                    return true
+                }
                 if (!downInSd && abs(dx) > touchSlop) {
                     removeCallbacks(longPressCopyRunnable)
                     val res = layoutResult
@@ -1108,20 +1174,36 @@ class MathResultView(context: Context) : View(context) {
 
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(longPressCopyRunnable)
+                removeCallbacks(sdLongPressRunnable)
                 val wasSd = downInSd
+                val wasSwipedSd = sdSwipedUp
+                val wasDidShift = sdDidShift
                 val wasPan = panning
                 val wasLong = didLongPress
                 sdChipPressed = false
+                sdSwipedUp = false
+                sdDidShift = false
                 rowPressed = false
                 downInSd = false
                 panning = false
                 didLongPress = false
                 invalidate()
                 if (!wasPan && !wasLong) {
-                    Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                     if (wasSd) {
-                        onToggleSd?.invoke()
+                        if (isCmplxMode) {
+                            if ((wasSwipedSd || isShiftActive) && !wasDidShift) {
+                                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                                onToggleSd?.invoke()
+                            } else if (!wasDidShift) {
+                                Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                                onTogglePolar?.invoke()
+                            }
+                        } else {
+                            Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                            onToggleSd?.invoke()
+                        }
                     } else {
+                        Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
                         onCopyResult?.invoke(outputCopyText)
                     }
                 }
@@ -1130,7 +1212,10 @@ class MathResultView(context: Context) : View(context) {
 
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPressCopyRunnable)
+                removeCallbacks(sdLongPressRunnable)
                 sdChipPressed = false
+                sdSwipedUp = false
+                sdDidShift = false
                 rowPressed = false
                 downInSd = false
                 panning = false
@@ -1154,6 +1239,7 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
     var onCopyText: ((String) -> Unit)? = null
     var onLongPressCopy: ((plain: String, latex: String, typst: String) -> Unit)? = null
     var onUseAsAns: ((Int) -> Unit)? = null
+    var onStoreSolutionToVar: ((index: Int, label: String) -> Unit)? = null
     var onToggleSd: (() -> Unit)? = null
 
     private val density = context.resources.displayMetrics.density
@@ -1459,6 +1545,11 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
             setOnClickListener {
                 Theme.performHaptic(it, HapticFeedbackConstants.KEYBOARD_TAP)
                 onUseAsAns?.invoke(index)
+            }
+            setOnLongClickListener {
+                Theme.performHaptic(it, HapticFeedbackConstants.LONG_PRESS)
+                onStoreSolutionToVar?.invoke(index, sol.label)
+                true
             }
         }
 
