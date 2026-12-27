@@ -504,7 +504,7 @@ impl SymbolicRoot {
         SymbolicRoot::Rational { p: r.num, q: r.den }
     }
 
-    pub fn format_exact(&self) -> Option<FormattedOutput> {
+    pub fn format_exact(&self, allow_denom_radicals: bool) -> Option<FormattedOutput> {
         const MAX_DISPLAY_INT: i128 = 999_999_999_999; // 12 digits cap for clean UI display
 
         match *self {
@@ -552,6 +552,29 @@ impl SymbolicRoot {
                 }
 
                 let abs_k = k.unsigned_abs();
+                if p == 0 && q > 1 && allow_denom_radicals && q.unsigned_abs().is_multiple_of(r.unsigned_abs()) {
+                    let d_prime = q / r;
+                    let (den_nodes, den_copy) = build_sqrt_term(d_prime as u128, r);
+                    let mut nodes = Vec::new();
+                    let sign = if k < 0 {
+                        nodes.push(OutputNode::Op("−".to_string()));
+                        "-"
+                    } else {
+                        ""
+                    };
+                    let ks = abs_k.to_string();
+                    let copy = if d_prime == 1 {
+                        format!("{}{}/{}", sign, ks, den_copy)
+                    } else {
+                        format!("{}{}/({})", sign, ks, den_copy)
+                    };
+                    nodes.push(OutputNode::Frac {
+                        num: vec![OutputNode::Text(ks)],
+                        den: den_nodes,
+                    });
+                    return Some(FormattedOutput::from_nodes(nodes, copy, true));
+                }
+
                 let (rad_nodes, rad_copy) = build_sqrt_term(abs_k, r);
 
                 if p == 0 {
@@ -630,6 +653,30 @@ impl SymbolicRoot {
                 }
 
                 let abs_k = k.unsigned_abs();
+                if p == 0 && q > 1 && r > 1 && allow_denom_radicals && q.unsigned_abs().is_multiple_of(r.unsigned_abs()) {
+                    let d_prime = q / r;
+                    let (den_nodes, den_copy) = build_sqrt_term(d_prime as u128, r);
+                    let mut nodes = Vec::new();
+                    let sign = if k < 0 {
+                        nodes.push(OutputNode::Op("−".to_string()));
+                        "-"
+                    } else {
+                        ""
+                    };
+                    let ks = abs_k.to_string();
+                    let copy = if d_prime == 1 {
+                        format!("{}{}/{}i", sign, ks, den_copy)
+                    } else {
+                        format!("{}{}/({})i", sign, ks, den_copy)
+                    };
+                    nodes.push(OutputNode::Frac {
+                        num: vec![OutputNode::Text(ks)],
+                        den: den_nodes,
+                    });
+                    nodes.push(OutputNode::Var("i".to_string()));
+                    return Some(FormattedOutput::from_nodes(nodes, copy, true));
+                }
+
                 let (imag_nodes, imag_copy) = build_imag_term(abs_k, r);
 
                 if p == 0 {

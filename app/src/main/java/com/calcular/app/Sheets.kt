@@ -1600,6 +1600,7 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
     var onAngleModeChanged: ((String) -> Unit)? = null
     var onCalcModeChanged: ((String) -> Unit)? = null
     var onRoundingModeChanged: ((String) -> Unit)? = null
+    var onAllowDenomRadicalsChanged: ((Boolean) -> Unit)? = null
     var onReplayTutorial: (() -> Unit)? = null
     var onOpenUrl: ((String) -> Unit)? = null
 
@@ -1608,9 +1609,9 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
     private val scrollView: MaxHeightScrollView
 
     private val sectionLabels = ArrayList<TextView>(8)
-    private val toggleCardViews = ArrayList<LinearLayout>(3)
-    private val toggleTitleViews = ArrayList<TextView>(3)
-    private val toggleSubViews = ArrayList<TextView>(3)
+    private val toggleCardViews = ArrayList<LinearLayout>(4)
+    private val toggleTitleViews = ArrayList<TextView>(4)
+    private val toggleSubViews = ArrayList<TextView>(4)
 
     private val themePills = LinkedHashMap<AppTheme, TextView>(4)
     private val hapticsRow: View
@@ -1622,6 +1623,7 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
     private val dotPill: TextView
     private val commaPill: TextView
     private val preferDecimalsSwitch: PurpleToggleSwitch
+    private val allowDenomRadicalsSwitch: PurpleToggleSwitch
 
     private val degPill: TextView
     private val radPill: TextView
@@ -1775,6 +1777,19 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             rowParams()
         )
 
+        // 4b. Allow radicals in denominator toggle
+        allowDenomRadicalsSwitch = PurpleToggleSwitch(context).apply {
+            onCheckedChange = { checked -> onAllowDenomRadicalsChanged?.invoke(checked) }
+        }
+        body.addView(
+            makeToggleRow(
+                "Raíces en el denominador",
+                "Simplifica manteniendo raíces en el denominador (ej. 400/√3)",
+                allowDenomRadicalsSwitch
+            ),
+            rowParams()
+        )
+
         // 5. Quick Angle Mode pills
         body.addView(makeSectionLabel("Unidad de ángulo"))
         val angleRow = makePillRow()
@@ -1884,6 +1899,7 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
         hapticsSwitch.invalidate()
         thousandsSwitch.invalidate()
         preferDecimalsSwitch.invalidate()
+        allowDenomRadicalsSwitch.invalidate()
 
         roundingDescText.setTextColor(Theme.TEXT_SECONDARY)
         roundingDescText.background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(10f), dpInt(1f), Theme.CARD_BORDER)
@@ -1950,6 +1966,7 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
         stylePill(dotPill, ind.decimalSeparator == ".")
         stylePill(commaPill, ind.decimalSeparator == ",")
         preferDecimalsSwitch.setChecked(ind.preferDecimals, animate = false)
+        allowDenomRadicalsSwitch.setChecked(ind.allowDenomRadicals, animate = false)
 
         stylePill(degPill, ind.angleMode == "Deg")
         stylePill(radPill, ind.angleMode == "Rad")

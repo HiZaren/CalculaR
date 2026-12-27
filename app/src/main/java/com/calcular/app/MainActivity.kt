@@ -38,6 +38,7 @@ class MainActivity : Activity() {
         private const val PREFS_NAME = "calcular_v2_prefs"
         private const val KEY_DECIMAL_SEP = "decimal_separator"
         private const val KEY_PREFER_DEC = "prefer_decimals"
+        private const val KEY_ALLOW_DENOM_RADICALS = "allow_denom_radicals"
         private const val KEY_ANGLE_MODE = "angle_mode"
         private const val KEY_CALC_MODE = "calc_mode"
         private const val KEY_ROUNDING_MODE = "rounding_mode"
@@ -741,6 +742,9 @@ class MainActivity : Activity() {
             onPreferDecimalsChanged = { pref ->
                 dispatchStateAction { engine.setSettings(preferDecimals = pref) }
             }
+            onAllowDenomRadicalsChanged = { allow ->
+                dispatchStateAction { engine.setSettings(allowDenomRadicals = allow) }
+            }
             onAngleModeChanged = { angle ->
                 dispatchStateAction { engine.setSettings(angleMode = angle) }
             }
@@ -1429,6 +1433,7 @@ class MainActivity : Activity() {
         val defaultSep = if (DecimalFormatSymbols.getInstance(Locale.getDefault()).decimalSeparator == ',') "," else "."
         val savedSep = prefs.getString(KEY_DECIMAL_SEP, null) ?: defaultSep
         val savedPreferDec = prefs.getBoolean(KEY_PREFER_DEC, false)
+        val savedAllowDenomRad = prefs.getBoolean(KEY_ALLOW_DENOM_RADICALS, false)
         val savedAngle = prefs.getString(KEY_ANGLE_MODE, "Deg") ?: "Deg"
         val savedCalcMode = prefs.getString(KEY_CALC_MODE, "COMP") ?: "COMP"
         val savedRounding = prefs.getString(KEY_ROUNDING_MODE, "Norm_2") ?: "Norm_2"
@@ -1436,6 +1441,7 @@ class MainActivity : Activity() {
         var state = engine.setSettings(
             decimalSeparator = savedSep,
             preferDecimals = savedPreferDec,
+            allowDenomRadicals = savedAllowDenomRad,
             calcMode = savedCalcMode,
             angleMode = savedAngle,
             roundingMode = savedRounding,
@@ -1567,6 +1573,7 @@ class MainActivity : Activity() {
         if (prev == null ||
             prev.decimalSeparator != ind.decimalSeparator ||
             prev.preferDecimals != ind.preferDecimals ||
+            prev.allowDenomRadicals != ind.allowDenomRadicals ||
             prev.angleMode != ind.angleMode ||
             prev.cmplx != ind.cmplx ||
             prev.roundingMode != ind.roundingMode
@@ -1574,6 +1581,7 @@ class MainActivity : Activity() {
             lastPersistedIndicators = ind
             editor.putString(KEY_DECIMAL_SEP, ind.decimalSeparator)
             editor.putBoolean(KEY_PREFER_DEC, ind.preferDecimals)
+            editor.putBoolean(KEY_ALLOW_DENOM_RADICALS, ind.allowDenomRadicals)
             editor.putString(KEY_ANGLE_MODE, ind.angleMode)
             editor.putString(KEY_CALC_MODE, if (ind.cmplx) "CMPLX" else "COMP")
             editor.putString(KEY_ROUNDING_MODE, ind.roundingMode)

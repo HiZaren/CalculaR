@@ -182,6 +182,7 @@ class RustEngine {
     fun setSettings(
         decimalSeparator: String? = null,
         preferDecimals: Boolean? = null,
+        allowDenomRadicals: Boolean? = null,
         calcMode: String? = null,
         angleMode: String? = null,
         roundingMode: String? = null,
@@ -190,6 +191,7 @@ class RustEngine {
         val obj = JSONObject().put("cmd", "set_settings")
         if (decimalSeparator != null) obj.put("decimalSeparator", decimalSeparator)
         if (preferDecimals != null) obj.put("preferDecimals", preferDecimals)
+        if (allowDenomRadicals != null) obj.put("allowDenomRadicals", allowDenomRadicals)
         if (calcMode != null) obj.put("calcMode", calcMode)
         if (angleMode != null) obj.put("angleMode", angleMode)
         if (roundingMode != null) obj.put("roundingMode", roundingMode)

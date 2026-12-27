@@ -1272,6 +1272,7 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
     private var lastNote: String = ""
     private var lastIsExact: Boolean = true
     private var lastPreferDecimals: Boolean = false
+    private var lastAllowDenomRadicals: Boolean = false
     private var lastOutputLatex: String = ""
     private var lastOutputTypst: String = ""
 
@@ -1348,6 +1349,7 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
             state.solutionNote != lastNote ||
             showExact != lastIsExact ||
             state.indicators.preferDecimals != lastPreferDecimals ||
+            state.indicators.allowDenomRadicals != lastAllowDenomRadicals ||
             state.outputCopyLatex != lastOutputLatex ||
             state.outputCopyTypst != lastOutputTypst
         if (!changed) return
@@ -1358,6 +1360,7 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
         lastNote = state.solutionNote
         lastIsExact = showExact
         lastPreferDecimals = state.indicators.preferDecimals
+        lastAllowDenomRadicals = state.indicators.allowDenomRadicals
         lastOutputLatex = state.outputCopyLatex
         lastOutputTypst = state.outputCopyTypst
 

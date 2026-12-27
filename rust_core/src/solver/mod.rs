@@ -46,9 +46,14 @@ pub struct SolvedRoot {
 }
 
 impl SolvedRoot {
-    pub fn format_exact(&self, rounding: RoundingMode, decimal_sep: &str) -> FormattedOutput {
+    pub fn format_exact(
+        &self,
+        rounding: RoundingMode,
+        decimal_sep: &str,
+        allow_denom_radicals: bool,
+    ) -> FormattedOutput {
         if let Some(ref sym) = self.symbolic {
-            if let Some(out) = sym.format_exact() {
+            if let Some(out) = sym.format_exact(allow_denom_radicals) {
                 return out;
             }
         }
@@ -59,10 +64,16 @@ impl SolvedRoot {
         format_complex_inline(self.value, FormatMode::Decimal, rounding, decimal_sep)
     }
 
-    pub fn write_json(&self, w: &mut JsonWriter, rounding: RoundingMode, decimal_sep: &str) {
-        let exact = self.format_exact(rounding, decimal_sep);
+    pub fn write_json(
+        &self,
+        w: &mut JsonWriter,
+        rounding: RoundingMode,
+        decimal_sep: &str,
+        allow_denom_radicals: bool,
+    ) {
+        let exact = self.format_exact(rounding, decimal_sep, allow_denom_radicals);
         let decimal = self.format_decimal(rounding, decimal_sep);
-        let exact_export = self.format_exact(rounding, ".");
+        let exact_export = self.format_exact(rounding, ".", allow_denom_radicals);
         let decimal_export = self.format_decimal(rounding, ".");
         let exact_latex = exact_export.latex_text();
         let exact_typst = exact_export.typst_text();
@@ -149,6 +160,7 @@ pub fn format_equation_summary(
     use_exact: bool,
     rounding: RoundingMode,
     decimal_sep: &str,
+    allow_denom_radicals: bool,
 ) -> FormattedOutput {
     if roots.is_empty() {
         let msg = if note.is_empty() { "Sin solución" } else { note };
@@ -171,7 +183,7 @@ pub fn format_equation_summary(
         nodes.push(OutputNode::Var(r.label.clone()));
         nodes.push(OutputNode::Op("=".to_string()));
         let fmt = if use_exact {
-            r.format_exact(rounding, decimal_sep)
+            r.format_exact(rounding, decimal_sep, allow_denom_radicals)
         } else {
             r.format_decimal(rounding, decimal_sep)
         };

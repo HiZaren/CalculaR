@@ -31,7 +31,8 @@ import kotlin.math.pow
 
 /**
  * Interactive 2D Function Graph & Value Table Bottom Sheet (`f(x)` explorer).
- * Evaluates expressions (or `LHS - RHS` for equations) asynchronously via `RustEngine.evalTable`.
+ * Evaluates expressions as `f(x)` curves, and solves equations in `x` to plot vertical
+ * solution lines `x = r` (with a 3-column `x | LHS | RHS` value table) asynchronously via `RustEngine.evalTable`.
  */
 class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
 
@@ -50,6 +51,9 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
 
     // Graph tab views
     private val graphSection: LinearLayout
+    private val legendRow: LinearLayout
+    private val legendLhsDot: View
+    private val legendLhsTv: TextView
     private val plotView: FunctionPlotView
     private val rangeInfoTv: TextView
     private val traceBtn: TextView
@@ -70,6 +74,7 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
     private val tableHeaderRow: LinearLayout
     private val tableColX: TextView
     private val tableColY: TextView
+    private val tableColY2: TextView
     private val tableScroll: MaxHeightScrollView
     private val tableContainer: LinearLayout
 
@@ -98,7 +103,7 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f)
         }
         eqHintBadge = TextView(context).apply {
-            text = "LHS − RHS"
+            text = "Ecuación"
             typeface = AppFonts.sansBold
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             setPadding(dpInt(7f), dpInt(3f), dpInt(7f), dpInt(3f))
@@ -149,6 +154,27 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
         graphSection = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
+
+        legendRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = GONE
+        }
+        legendLhsDot = View(context)
+        legendLhsTv = TextView(context).apply {
+            typeface = AppFonts.monoMedium
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val dotSize = dpInt(8f)
+        legendRow.addView(legendLhsDot, LinearLayout.LayoutParams(dotSize, dotSize).apply {
+            rightMargin = dpInt(6f)
+        })
+        legendRow.addView(legendLhsTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        graphSection.addView(legendRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dpInt(6f)
+        })
 
         plotView = FunctionPlotView(context).apply {
             onViewportEdited = {
@@ -291,9 +317,21 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
             typeface = AppFonts.monoBold
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             gravity = Gravity.END
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        tableColY2 = TextView(context).apply {
+            text = "y₂"
+            typeface = AppFonts.monoBold
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            gravity = Gravity.END
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = GONE
         }
         tableHeaderRow.addView(tableColX, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.42f))
         tableHeaderRow.addView(tableColY, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.58f))
+        tableHeaderRow.addView(tableColY2, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.36f))
         tableSection.addView(tableHeaderRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dpInt(4f)
         })
@@ -343,6 +381,8 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
         closeBtn.applyTheme(Theme.TEXT_SECONDARY)
 
         styleTabPills()
+        legendLhsDot.background = Theme.roundedDrawable(Theme.ACCENT_PURPLE, dp(4f))
+        legendLhsTv.setTextColor(Theme.ACCENT_PURPLE)
         plotView.applyTheme()
 
         rangeInfoTv.setTextColor(Theme.TEXT_MUTED)
@@ -364,8 +404,9 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
         applyTableBtn.background = Theme.gradientRoundedDrawable(Theme.EQUALS_START, Theme.EQUALS_END, dp(9f))
 
         tableHeaderRow.background = Theme.roundedDrawable(Theme.PILL_IDLE_BG, dp(9f), dpInt(1f), Theme.PILL_IDLE_BORDER)
-        tableColX.setTextColor(Theme.ACCENT_PURPLE)
+        tableColX.setTextColor(Theme.TEXT_SECONDARY)
         tableColY.setTextColor(Theme.ACCENT_PURPLE)
+        tableColY2.setTextColor(Theme.CMPLX_CYAN)
 
         lastResult?.let { renderResult(it, autoFitY = false) }
     }
@@ -417,8 +458,30 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
     }
 
     private fun renderResult(result: TableEvalResult, autoFitY: Boolean) {
-        eqHintBadge.visibility = if (result.ok && result.isEquation) VISIBLE else GONE
-        tableColY.text = if (result.isEquation) "LHS − RHS" else "f(x)"
+        val showEq = result.ok && result.isEquation
+        eqHintBadge.visibility = if (showEq) VISIBLE else GONE
+        legendRow.visibility = if (showEq) VISIBLE else GONE
+        if (showEq) {
+            val lhs = result.lhsLabel.ifEmpty { "LHS" }
+            val rhs = result.rhsLabel.ifEmpty { "RHS" }
+            legendLhsTv.text = "Rectas solución: $lhs = $rhs"
+            tableColY.text = lhs
+            tableColY.setTextColor(Theme.ACCENT_PURPLE)
+            tableColY2.text = rhs
+            tableColY2.setTextColor(Theme.CMPLX_CYAN)
+            tableColY2.visibility = VISIBLE
+            (tableColX.layoutParams as? LinearLayout.LayoutParams)?.weight = 0.28f
+            (tableColY.layoutParams as? LinearLayout.LayoutParams)?.weight = 0.36f
+            (tableColY2.layoutParams as? LinearLayout.LayoutParams)?.weight = 0.36f
+            tableHeaderRow.requestLayout()
+        } else {
+            tableColY.text = "f(x)"
+            tableColY.setTextColor(Theme.TEXT_SECONDARY)
+            tableColY2.visibility = GONE
+            (tableColX.layoutParams as? LinearLayout.LayoutParams)?.weight = 0.42f
+            (tableColY.layoutParams as? LinearLayout.LayoutParams)?.weight = 0.58f
+            tableHeaderRow.requestLayout()
+        }
 
         if (!result.ok) {
             val msg = result.error.ifEmpty { "Escribe una expresión en x (ej. x² − 2) para graficar o tabular." }
@@ -432,25 +495,49 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
             return
         }
 
-        statusBanner.visibility = GONE
-        plotView.setData(result.curve, result.roots, autoFitY = autoFitY && !plotView.hasUserAdjustedY)
+        plotView.setData(
+            points = result.curve,
+            newRoots = result.roots,
+            autoFitY = autoFitY && !plotView.hasUserAdjustedY,
+            newSolutionLines = result.solutionLines,
+            isEquation = result.isEquation
+        )
         updateRangeInfo()
 
-        if (result.roots.isNotEmpty()) {
-            val formatted = result.roots.take(6).joinToString("  ·  ") { r ->
-                val clean = if (abs(r) < 1e-11) 0.0 else r
-                formatCompact(clean).replace(".", decimalSeparator)
+        if (result.isEquation) {
+            if (result.solutionLines.isEmpty()) {
+                statusBanner.text = result.solutionNote.ifEmpty { "Sin soluciones reales" }
+                statusBanner.setTextColor(Theme.TEXT_SECONDARY)
+                statusBanner.background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(10f), dpInt(1f), Theme.CARD_BORDER)
+                statusBanner.visibility = VISIBLE
+                rootsLabelTv.visibility = GONE
+            } else {
+                statusBanner.visibility = GONE
+                val shown = result.solutionLines.take(6).joinToString("  ·  ") { sol ->
+                    sol.label.ifEmpty { formatCompact(sol.x).replace(".", decimalSeparator) }
+                }
+                val extra = if (result.solutionLines.size > 6) " (+${result.solutionLines.size - 6})" else ""
+                rootsLabelTv.text = "Soluciones: x = $shown$extra"
+                rootsLabelTv.visibility = VISIBLE
             }
-            rootsLabelTv.text = "Raíces visibles: x ≈ $formatted"
-            rootsLabelTv.visibility = VISIBLE
         } else {
-            rootsLabelTv.visibility = GONE
+            statusBanner.visibility = GONE
+            if (result.roots.isNotEmpty()) {
+                val formatted = result.roots.take(6).joinToString("  ·  ") { r ->
+                    val clean = if (abs(r) < 1e-11) 0.0 else r
+                    formatCompact(clean).replace(".", decimalSeparator)
+                }
+                rootsLabelTv.text = "Raíces visibles: x ≈ $formatted"
+                rootsLabelTv.visibility = VISIBLE
+            } else {
+                rootsLabelTv.visibility = GONE
+            }
         }
 
-        renderTableRows(result.table)
+        renderTableRows(result.table, result.isEquation)
     }
 
-    private fun renderTableRows(rows: List<TableRow>) {
+    private fun renderTableRows(rows: List<TableRow>, isEquation: Boolean) {
         tableContainer.removeAllViews()
         if (rows.isEmpty()) {
             val empty = TextView(context).apply {
@@ -468,15 +555,18 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
         val altBg = Theme.blend(Theme.SHEET_BG, Theme.CARD_ELEVATED, 0.55f)
         for (i in rows.indices) {
             val r = rows[i]
+            val isEqMatch = isEquation && r.valid && r.valid2 && abs(r.y - r.y2) < 1e-9
             val rowView = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dpInt(12f), dpInt(7.5f), dpInt(12f), dpInt(7.5f))
                 background = Theme.roundedDrawable(
-                    fillColor = if (i % 2 == 0) Theme.CARD_ELEVATED else altBg,
-                    radiusPx = dp(8f)
+                    fillColor = if (isEqMatch) Theme.ACCENT_PURPLE_SOFT else if (i % 2 == 0) Theme.CARD_ELEVATED else altBg,
+                    radiusPx = dp(8f),
+                    strokeWidthPx = if (isEqMatch) dpInt(1f) else 0,
+                    strokeColor = if (isEqMatch) Theme.ACCENT_PURPLE_BORDER else Color.TRANSPARENT
                 )
-                if (r.valid && r.yStr.isNotEmpty()) {
+                if (!isEquation && r.valid && r.yStr.isNotEmpty()) {
                     isClickable = true
                     isFocusable = true
                     setOnClickListener {
@@ -498,14 +588,52 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
             val yTv = TextView(context).apply {
                 text = if (r.valid) Theme.formatGroupedCharSequence(rawY) else rawY
                 typeface = if (r.valid) AppFonts.monoMedium else AppFonts.sansRegular
-                setTextColor(if (r.valid) Theme.TEXT_RESULT else Theme.TEXT_MUTED)
+                setTextColor(
+                    when {
+                        !r.valid -> Theme.TEXT_MUTED
+                        isEquation -> Theme.ACCENT_PURPLE
+                        else -> Theme.TEXT_RESULT
+                    }
+                )
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 gravity = Gravity.END
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
+                if (isEquation && r.valid && r.yStr.isNotEmpty()) {
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                        onCopyText?.invoke(r.yStr)
+                    }
+                }
             }
-            rowView.addView(xTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.42f))
-            rowView.addView(yTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.58f))
+            if (isEquation) {
+                val rawY2 = if (r.valid2) r.y2Str else (r.y2Str.ifEmpty { "Indef." })
+                val y2Tv = TextView(context).apply {
+                    text = if (r.valid2) Theme.formatGroupedCharSequence(rawY2) else rawY2
+                    typeface = if (r.valid2) AppFonts.monoMedium else AppFonts.sansRegular
+                    setTextColor(if (r.valid2) Theme.CMPLX_CYAN else Theme.TEXT_MUTED)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    gravity = Gravity.END
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    if (r.valid2 && r.y2Str.isNotEmpty()) {
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
+                            onCopyText?.invoke(r.y2Str)
+                        }
+                    }
+                }
+                rowView.addView(xTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.28f))
+                rowView.addView(yTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.36f))
+                rowView.addView(y2Tv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.36f))
+            } else {
+                rowView.addView(xTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.42f))
+                rowView.addView(yTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.58f))
+            }
             tableContainer.addView(rowView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 if (i < rows.lastIndex) bottomMargin = dpInt(3f)
             })
@@ -679,6 +807,8 @@ private class FunctionPlotView(context: Context) : View(context) {
 
     private var curvePoints: List<PlotPoint> = emptyList()
     private var roots: List<Double> = emptyList()
+    private var solutionLines: List<SolutionLine> = emptyList()
+    private var isEquationMode: Boolean = false
     private var yIntercept: Pair<Double, Double>? = null
     private var extrema: List<Triple<Double, Double, Boolean>> = emptyList()
 
@@ -686,6 +816,7 @@ private class FunctionPlotView(context: Context) : View(context) {
         private set
     private var traceX: Double? = null
     private var traceY: Double? = null
+    private var traceSolutionLabel: String? = null
     private var traceSnapLabel: String? = null
     private var lastSnapKey: String? = null
 
@@ -714,6 +845,20 @@ private class FunctionPlotView(context: Context) : View(context) {
         strokeWidth = dp(2.3f)
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
+    }
+    private val solutionLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(2.4f)
+    }
+    private val solutionTagBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val solutionTagStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1f)
+    }
+    private val solutionTagTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = AppFonts.monoMedium
+        textSize = dp(10f)
+        textAlign = Paint.Align.CENTER
     }
     private val rootFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val rootRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -780,6 +925,10 @@ private class FunctionPlotView(context: Context) : View(context) {
         axisPaint.color = Theme.withAlpha(Theme.TEXT_SECONDARY, 175)
         tickTextPaint.color = Theme.TEXT_MUTED
         curvePaint.color = Theme.ACCENT_PURPLE
+        solutionLinePaint.color = Theme.ACCENT_PURPLE
+        solutionTagBgPaint.color = Theme.withAlpha(Theme.CARD_ELEVATED, 235)
+        solutionTagStrokePaint.color = Theme.ACCENT_PURPLE_BORDER
+        solutionTagTextPaint.color = Theme.ACCENT_PURPLE
         rootFillPaint.color = Theme.SHIFT_GOLD
         rootRingPaint.color = Theme.INPUT_BG
         yIntPaint.color = Theme.CMPLX_CYAN
@@ -804,6 +953,7 @@ private class FunctionPlotView(context: Context) : View(context) {
     fun clearTrace() {
         traceX = null
         traceY = null
+        traceSolutionLabel = null
         traceSnapLabel = null
         lastSnapKey = null
     }
@@ -837,13 +987,42 @@ private class FunctionPlotView(context: Context) : View(context) {
         yMax = focusY + clampedY * (1.0 - normY)
     }
 
-    fun setData(points: List<PlotPoint>, newRoots: List<Double>, autoFitY: Boolean) {
+    fun setData(
+        points: List<PlotPoint>,
+        newRoots: List<Double>,
+        autoFitY: Boolean,
+        newSolutionLines: List<SolutionLine> = emptyList(),
+        isEquation: Boolean = false
+    ) {
         curvePoints = points
         roots = newRoots
-        if (autoFitY) {
-            autoFitYRange(points)
+        solutionLines = newSolutionLines
+        isEquationMode = isEquation
+        if (isEquation) {
+            yIntercept = null
+            extrema = emptyList()
+            if (autoFitY) {
+                yMin = -5.0
+                yMax = 5.0
+                if (newSolutionLines.isNotEmpty()) {
+                    val minS = newSolutionLines.minOf { it.x }
+                    val maxS = newSolutionLines.maxOf { it.x }
+                    if (minS < xMin + 0.5 || maxS > xMax - 0.5) {
+                        val loBase = min(minS, 0.0)
+                        val hiBase = max(maxS, 0.0)
+                        val span = max(hiBase - loBase, 2.0)
+                        val pad = max(span * 0.25, 1.5)
+                        xMin = loBase - pad
+                        xMax = hiBase + pad
+                    }
+                }
+            }
+        } else {
+            if (autoFitY) {
+                autoFitYRange(points)
+            }
+            recomputeFeatures(points)
         }
-        recomputeFeatures(points)
         val tx = traceX
         if (tx != null) {
             refreshTraceAtWorldX(tx, allowHaptic = false)
@@ -895,13 +1074,13 @@ private class FunctionPlotView(context: Context) : View(context) {
         extrema = found
     }
 
-    private fun interpolateCurveY(wx: Double): Double? {
-        if (curvePoints.isEmpty()) return null
+    private fun interpolateY(points: List<PlotPoint>, wx: Double): Double? {
+        if (points.isEmpty()) return null
         val ySpan = (yMax - yMin).coerceAtLeast(1e-9)
         val jumpLim = ySpan * 3.5
-        for (i in 1 until curvePoints.size) {
-            val a = curvePoints[i - 1]
-            val b = curvePoints[i]
+        for (i in 1 until points.size) {
+            val a = points[i - 1]
+            val b = points[i]
             if (!a.valid || !b.valid || !a.y.isFinite() || !b.y.isFinite()) continue
             if (wx in a.x..b.x || wx in b.x..a.x) {
                 if (abs(b.y - a.y) > jumpLim) return null
@@ -911,7 +1090,7 @@ private class FunctionPlotView(context: Context) : View(context) {
         }
         var best: PlotPoint? = null
         var bestDist = Double.MAX_VALUE
-        for (pt in curvePoints) {
+        for (pt in points) {
             if (!pt.valid || !pt.y.isFinite()) continue
             val d = abs(pt.x - wx)
             if (d < bestDist) {
@@ -934,21 +1113,51 @@ private class FunctionPlotView(context: Context) : View(context) {
 
     private fun refreshTraceAtWorldX(wx: Double, allowHaptic: Boolean) {
         val w = width.toFloat().coerceAtLeast(1f)
-        val h = height.toFloat().coerceAtLeast(1f)
         val xSpan = (xMax - xMin).coerceAtLeast(1e-9)
-        val ySpan = (yMax - yMin).coerceAtLeast(1e-9)
         fun toSx(x: Double): Float = ((x - xMin) / xSpan * w).toFloat()
-        fun toSy(y: Double): Float = (h - (y - yMin) / ySpan * h).toFloat()
 
-        val rawY = interpolateCurveY(wx)
-        val snapRadius = dp(14f)
         val curSx = toSx(wx)
+        if (isEquationMode) {
+            var bestDist = dp(18f)
+            var snapIdx = -1
+            for (i in solutionLines.indices) {
+                val sol = solutionLines[i]
+                if (!sol.x.isFinite() || sol.x < xMin || sol.x > xMax) continue
+                val d = abs(toSx(sol.x) - curSx)
+                if (d < bestDist) {
+                    bestDist = d
+                    snapIdx = i
+                }
+            }
+            if (snapIdx >= 0) {
+                val sol = solutionLines[snapIdx]
+                val snapKey = "s:$snapIdx"
+                traceX = sol.x
+                traceY = 0.0
+                traceSolutionLabel = sol.label
+                traceSnapLabel = "Solución"
+                if (allowHaptic && snapKey != lastSnapKey) {
+                    Theme.performHaptic(this, HapticFeedbackConstants.CLOCK_TICK)
+                }
+                lastSnapKey = snapKey
+            } else {
+                traceX = wx
+                traceY = 0.0
+                traceSolutionLabel = null
+                traceSnapLabel = null
+                lastSnapKey = null
+            }
+            return
+        }
+
+        val snapRadius = dp(14f)
         var bestDist = snapRadius
         var snapX: Double? = null
         var snapY: Double? = null
         var snapLabel: String? = null
         var snapKey: String? = null
 
+        val rawY = interpolateY(curvePoints, wx)
         for (i in roots.indices) {
             val r = roots[i]
             if (!r.isFinite() || r < xMin || r > xMax) continue
@@ -986,6 +1195,7 @@ private class FunctionPlotView(context: Context) : View(context) {
             }
         }
 
+        traceSolutionLabel = null
         if (snapX != null && snapY != null) {
             traceX = snapX
             traceY = snapY
@@ -1042,6 +1252,48 @@ private class FunctionPlotView(context: Context) : View(context) {
         if (hi < 0.0 && -hi < (hi - lo) * 0.35) hi = 0.1 * (hi - lo)
         yMin = lo
         yMax = hi
+    }
+
+    private fun drawCurve(
+        canvas: Canvas,
+        points: List<PlotPoint>,
+        paint: Paint,
+        w: Float,
+        h: Float,
+        xSpan: Double,
+        ySpan: Double
+    ) {
+        if (points.isEmpty()) return
+        fun toScreenX(x: Double): Float = ((x - xMin) / xSpan * w).toFloat()
+        fun toScreenY(y: Double): Float = (h - (y - yMin) / ySpan * h).toFloat()
+
+        curvePath.reset()
+        var hasOpenSegment = false
+        var prevPoint: PlotPoint? = null
+        val jumpThreshold = ySpan * 1.65
+
+        for (pt in points) {
+            if (!pt.valid || !pt.x.isFinite() || !pt.y.isFinite()) {
+                hasOpenSegment = false
+                prevPoint = null
+                continue
+            }
+            val sx = toScreenX(pt.x)
+            val sy = toScreenY(pt.y).coerceIn(-h * 2f, h * 3f)
+            val prev = prevPoint
+            val isDiscontinuity = prev != null && (
+                abs(pt.y - prev.y) > jumpThreshold &&
+                    ((pt.y > yMax && prev.y < yMin) || (pt.y < yMin && prev.y > yMax) || abs(pt.y - prev.y) > ySpan * 3.5)
+                )
+            if (!hasOpenSegment || isDiscontinuity) {
+                curvePath.moveTo(sx, sy)
+                hasOpenSegment = true
+            } else {
+                curvePath.lineTo(sx, sy)
+            }
+            prevPoint = pt
+        }
+        canvas.drawPath(curvePath, paint)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -1200,107 +1452,143 @@ private class FunctionPlotView(context: Context) : View(context) {
             guard++
         }
 
-        // Smooth curve segments breaking cleanly across invalid points and asymptotes
-        if (curvePoints.isNotEmpty()) {
-            curvePath.reset()
-            var hasOpenSegment = false
-            var prevPoint: PlotPoint? = null
-            val jumpThreshold = ySpan * 1.65
-
-            for (pt in curvePoints) {
-                if (!pt.valid || !pt.x.isFinite() || !pt.y.isFinite()) {
-                    hasOpenSegment = false
-                    prevPoint = null
-                    continue
-                }
-                val sx = toScreenX(pt.x)
-                val sy = toScreenY(pt.y).coerceIn(-h * 2f, h * 3f)
-                val prev = prevPoint
-                val isDiscontinuity = prev != null && (
-                    abs(pt.y - prev.y) > jumpThreshold &&
-                        ((pt.y > yMax && prev.y < yMin) || (pt.y < yMin && prev.y > yMax) || abs(pt.y - prev.y) > ySpan * 3.5)
-                    )
-                if (!hasOpenSegment || isDiscontinuity) {
-                    curvePath.moveTo(sx, sy)
-                    hasOpenSegment = true
-                } else {
-                    curvePath.lineTo(sx, sy)
-                }
-                prevPoint = pt
-            }
-            canvas.drawPath(curvePath, curvePaint)
-        }
-
-        // Subtle local extrema markers (diamonds)
-        if (extrema.isNotEmpty()) {
-            val d = dp(3.8f)
-            for ((ex, ey, _) in extrema) {
-                if (ex !in xMin..xMax || ey !in yMin..yMax) continue
-                val sx = toScreenX(ex)
-                val sy = toScreenY(ey)
-                diamondPath.reset()
-                diamondPath.moveTo(sx, sy - d)
-                diamondPath.lineTo(sx + d, sy)
-                diamondPath.lineTo(sx, sy + d)
-                diamondPath.lineTo(sx - d, sy)
-                diamondPath.close()
-                canvas.drawPath(diamondPath, rootRingPaint)
-                canvas.drawPath(diamondPath, extremaPaint)
-            }
-        }
-
-        // Subtle Y-intercept marker (sapphire dot)
-        yIntercept?.let { (ix, iy) ->
-            if (ix in xMin..xMax && iy in yMin..yMax) {
-                val sx = toScreenX(ix)
-                val sy = toScreenY(iy)
-                canvas.drawCircle(sx, sy, dp(4.7f), rootRingPaint)
-                canvas.drawCircle(sx, sy, dp(3.5f), yIntPaint)
-            }
-        }
-
-        // Highlighted root dots on y = 0
-        if (roots.isNotEmpty() && axisY in -dp(8f)..(h + dp(8f))) {
-            val dotR = dp(4.3f)
-            for (r in roots) {
-                if (!r.isFinite() || r < xMin || r > xMax) continue
-                val sx = toScreenX(r)
-                canvas.drawCircle(sx, axisY, dotR + dp(1.2f), rootRingPaint)
-                canvas.drawCircle(sx, axisY, dotR, rootFillPaint)
-            }
-        }
-
-        // Trace crosshairs, dot, and top readout pill
         val tx = traceX
         val ty = traceY
-        if (tx != null && ty != null && tx.isFinite() && ty.isFinite()) {
-            val sx = toScreenX(tx)
-            val sy = toScreenY(ty)
-            if (sx in -2f..(w + 2f)) {
-                canvas.drawLine(sx, 0f, sx, h, traceLinePaint)
+
+        if (isEquationMode) {
+            // Desmos/GeoGebra-style vertical solution lines x = r
+            if (solutionLines.isNotEmpty()) {
+                val dotR = dp(4.5f)
+                val pillH = dp(20f)
+                val baseTop = if (tx != null && tx.isFinite()) dp(34f) else dp(10f)
+                val rowRight = floatArrayOf(-1e6f, -1e6f)
+                val fm = solutionTagTextPaint.fontMetrics
+
+                for (sol in solutionLines) {
+                    if (!sol.x.isFinite() || sol.x < xMin || sol.x > xMax) continue
+                    val sx = toScreenX(sol.x)
+                    canvas.drawLine(sx, 0f, sx, h, solutionLinePaint)
+                    if (axisY in -dp(8f)..(h + dp(8f))) {
+                        canvas.drawCircle(sx, axisY, dotR + dp(1.2f), rootRingPaint)
+                        canvas.drawCircle(sx, axisY, dotR, rootFillPaint)
+                    }
+
+                    val tag = "x = ${sol.label.ifEmpty { formatTick(sol.x) }}"
+                    val tw = solutionTagTextPaint.measureText(tag)
+                    val pillW = min(w - dp(12f), tw + dp(12f))
+                    val pillLeft = (sx - pillW * 0.5f).coerceIn(dp(6f), max(dp(6f), w - dp(6f) - pillW))
+                    val rowIdx = if (pillLeft >= rowRight[0] + dp(4f)) 0 else if (pillLeft >= rowRight[1] + dp(4f)) 1 else 0
+                    rowRight[rowIdx] = pillLeft + pillW
+                    val pillTop = baseTop + rowIdx * (pillH + dp(4f))
+                    pillRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+                    canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, solutionTagBgPaint)
+                    canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, solutionTagStrokePaint)
+                    val textY = pillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+                    canvas.drawText(tag, pillRect.centerX(), textY, solutionTagTextPaint)
+                }
             }
-            if (sy in -2f..(h + 2f)) {
-                canvas.drawLine(0f, sy, w, sy, traceLinePaint)
+
+            if (tx != null && tx.isFinite()) {
+                val sx = toScreenX(tx)
+                if (sx in -2f..(w + 2f)) {
+                    canvas.drawLine(sx, 0f, sx, h, traceLinePaint)
+                }
+                if (traceSnapLabel != null && axisY in -dp(8f)..(h + dp(8f))) {
+                    canvas.drawCircle(sx, axisY, dp(6.2f), rootRingPaint)
+                    canvas.drawCircle(sx, axisY, dp(4.6f), rootFillPaint)
+                }
+                val label = if (traceSnapLabel != null) {
+                    val xTxt = traceSolutionLabel?.takeIf { it.isNotEmpty() }
+                        ?: Theme.formatGroupedNumberString(formatTraceNum(tx))
+                    "x = $xTxt · $traceSnapLabel"
+                } else {
+                    "x = ${Theme.formatGroupedNumberString(formatTraceNum(tx))}"
+                }
+                val tw = tracePillTextPaint.measureText(label)
+                val pillW = min(w - dp(16f), tw + dp(18f))
+                val pillH = dp(22f)
+                val pillLeft = (w - pillW) * 0.5f
+                val pillTop = dp(8f)
+                pillRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+                canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, tracePillBgPaint)
+                canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, tracePillStrokePaint)
+                val fm = tracePillTextPaint.fontMetrics
+                val textY = pillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+                canvas.drawText(label, pillRect.centerX(), textY, tracePillTextPaint)
             }
-            if (sx in -dp(8f)..(w + dp(8f)) && sy in -dp(8f)..(h + dp(8f))) {
-                canvas.drawCircle(sx, sy, dp(6.2f), rootRingPaint)
-                canvas.drawCircle(sx, sy, dp(4.6f), traceDotPaint)
+        } else {
+            // Smooth curve segments breaking cleanly across invalid points and asymptotes
+            drawCurve(canvas, curvePoints, curvePaint, w, h, xSpan, ySpan)
+
+            // Subtle local extrema markers (diamonds)
+            if (extrema.isNotEmpty()) {
+                val d = dp(3.8f)
+                for ((ex, ey, _) in extrema) {
+                    if (ex !in xMin..xMax || ey !in yMin..yMax) continue
+                    val sx = toScreenX(ex)
+                    val sy = toScreenY(ey)
+                    diamondPath.reset()
+                    diamondPath.moveTo(sx, sy - d)
+                    diamondPath.lineTo(sx + d, sy)
+                    diamondPath.lineTo(sx, sy + d)
+                    diamondPath.lineTo(sx - d, sy)
+                    diamondPath.close()
+                    canvas.drawPath(diamondPath, rootRingPaint)
+                    canvas.drawPath(diamondPath, extremaPaint)
+                }
             }
-            val gxStr = Theme.formatGroupedNumberString(formatTraceNum(tx))
-            val gyStr = Theme.formatGroupedNumberString(formatTraceNum(ty))
-            val snapSuffix = traceSnapLabel?.let { " · $it" } ?: ""
-            val label = "x = $gxStr · y = $gyStr$snapSuffix"
-            val tw = tracePillTextPaint.measureText(label)
-            val pillW = min(w - dp(16f), tw + dp(18f))
-            val pillH = dp(22f)
-            val pillLeft = (w - pillW) * 0.5f
-            val pillTop = dp(8f)
-            pillRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
-            canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, tracePillBgPaint)
-            canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, tracePillStrokePaint)
-            val fm = tracePillTextPaint.fontMetrics
-            val textY = pillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
-            canvas.drawText(label, pillRect.centerX(), textY, tracePillTextPaint)
+
+            // Subtle Y-intercept marker (sapphire dot)
+            yIntercept?.let { (ix, iy) ->
+                if (ix in xMin..xMax && iy in yMin..yMax) {
+                    val sx = toScreenX(ix)
+                    val sy = toScreenY(iy)
+                    canvas.drawCircle(sx, sy, dp(4.7f), rootRingPaint)
+                    canvas.drawCircle(sx, sy, dp(3.5f), yIntPaint)
+                }
+            }
+
+            // Highlighted root dots on y = 0
+            if (roots.isNotEmpty() && axisY in -dp(8f)..(h + dp(8f))) {
+                val dotR = dp(4.3f)
+                for (r in roots) {
+                    if (!r.isFinite() || r < xMin || r > xMax) continue
+                    val sx = toScreenX(r)
+                    canvas.drawCircle(sx, axisY, dotR + dp(1.2f), rootRingPaint)
+                    canvas.drawCircle(sx, axisY, dotR, rootFillPaint)
+                }
+            }
+
+            // Trace crosshairs, dot, and top readout pill
+            if (tx != null && ty != null && tx.isFinite() && ty.isFinite()) {
+                val sx = toScreenX(tx)
+                val sy = toScreenY(ty)
+                if (sx in -2f..(w + 2f)) {
+                    canvas.drawLine(sx, 0f, sx, h, traceLinePaint)
+                }
+                if (sy in -2f..(h + 2f)) {
+                    canvas.drawLine(0f, sy, w, sy, traceLinePaint)
+                }
+                if (sx in -dp(8f)..(w + dp(8f)) && sy in -dp(8f)..(h + dp(8f))) {
+                    canvas.drawCircle(sx, sy, dp(6.2f), rootRingPaint)
+                    canvas.drawCircle(sx, sy, dp(4.6f), traceDotPaint)
+                }
+                val gxStr = Theme.formatGroupedNumberString(formatTraceNum(tx))
+                val gyStr = Theme.formatGroupedNumberString(formatTraceNum(ty))
+                val snapSuffix = traceSnapLabel?.let { " · $it" } ?: ""
+                val label = "x = $gxStr · y = $gyStr$snapSuffix"
+                val tw = tracePillTextPaint.measureText(label)
+                val pillW = min(w - dp(16f), tw + dp(18f))
+                val pillH = dp(22f)
+                val pillLeft = (w - pillW) * 0.5f
+                val pillTop = dp(8f)
+                pillRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+                canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, tracePillBgPaint)
+                canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, tracePillStrokePaint)
+                val fm = tracePillTextPaint.fontMetrics
+                val textY = pillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+                canvas.drawText(label, pillRect.centerX(), textY, tracePillTextPaint)
+            }
         }
 
         canvas.restore()

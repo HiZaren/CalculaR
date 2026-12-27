@@ -754,6 +754,92 @@ pub fn eval_expr_vars(
     eval_expr_inner(expr, env, bindings, &mut budget)
 }
 
+fn eval_exact_rat_exp(
+    expr: &Expr,
+    env: &EvalEnv<'_>,
+    bindings: &[(VarKind, Complex)],
+    depth: usize,
+) -> Option<Rat> {
+    if depth > 24 {
+        return None;
+    }
+    match expr {
+        Expr::Lit { exact: Some(r), .. } => Some(*r),
+        Expr::Num(c) => {
+            if c.im == 0.0
+                && c.re.is_finite()
+                && (c.re - c.re.round()).abs() == 0.0
+                && c.re.abs() <= 1e15
+            {
+                Some(Rat::from_i128(c.re.round() as i128))
+            } else {
+                None
+            }
+        }
+        Expr::Const(ConstKind::Percent) => Rat::new(1, 100),
+        Expr::Var(v) => {
+            // Bound variables (e.g., graph/solver sweep on x) must never be snapped to exact env values.
+            if bindings.iter().any(|&(bv, _)| bv == *v) {
+                return None;
+            }
+            env.vars.get_exact(*v)?.is_pure_real_rat()
+        }
+        Expr::Neg(a) => eval_exact_rat_exp(a, env, bindings, depth + 1)?.checked_neg(),
+        Expr::Abs(a) => {
+            let r = eval_exact_rat_exp(a, env, bindings, depth + 1)?;
+            Rat::new(r.num.checked_abs()?, r.den)
+        }
+        Expr::Add(a, b) => {
+            let ra = eval_exact_rat_exp(a, env, bindings, depth + 1)?;
+            let rb = eval_exact_rat_exp(b, env, bindings, depth + 1)?;
+            ra.checked_add(rb)
+        }
+        Expr::Sub(a, b) => {
+            let ra = eval_exact_rat_exp(a, env, bindings, depth + 1)?;
+            let rb = eval_exact_rat_exp(b, env, bindings, depth + 1)?;
+            ra.checked_sub(rb)
+        }
+        Expr::Mul(a, b) => {
+            let ra = eval_exact_rat_exp(a, env, bindings, depth + 1)?;
+            let rb = eval_exact_rat_exp(b, env, bindings, depth + 1)?;
+            ra.checked_mul(rb)
+        }
+        Expr::Div(a, b) => {
+            let ra = eval_exact_rat_exp(a, env, bindings, depth + 1)?;
+            let rb = eval_exact_rat_exp(b, env, bindings, depth + 1)?;
+            if rb.is_zero() {
+                None
+            } else {
+                ra.checked_div(rb)
+            }
+        }
+        Expr::Pow(a, b) => {
+            let ra = eval_exact_rat_exp(a, env, bindings, depth + 1)?;
+            let rb = eval_exact_rat_exp(b, env, bindings, depth + 1)?;
+            if rb.den != 1 || rb.num.unsigned_abs() > 12 {
+                return None;
+            }
+            if rb.num == 0 {
+                return Some(Rat::ONE);
+            }
+            let base = if rb.num < 0 {
+                if ra.is_zero() {
+                    return None;
+                }
+                Rat::new(ra.den, ra.num)?
+            } else {
+                ra
+            };
+            let mut acc = Rat::ONE;
+            for _ in 0..rb.num.unsigned_abs() {
+                acc = acc.checked_mul(base)?;
+            }
+            Some(acc)
+        }
+        _ => None,
+    }
+}
+
 fn eval_expr_inner(
     expr: &Expr,
     env: &EvalEnv<'_>,
@@ -801,8 +887,34 @@ fn eval_expr_inner(
             }
             Ok(res)
         }
-        Expr::Pow(b, e) => eval_expr_inner(b, env, bindings, budget)?
-            .pow(eval_expr_inner(e, env, bindings, budget)?),
+        Expr::Pow(b, e) => {
+            let bv = eval_expr_inner(b, env, bindings, budget)?;
+            let ev = eval_expr_inner(e, env, bindings, budget)?;
+            let bv_c = bv.clean_tiny();
+            let ev_c = ev.clean_tiny();
+            if bv_c.im == 0.0 && bv_c.re < 0.0 && ev_c.im == 0.0 {
+                if let Some(rat) = eval_exact_rat_exp(e, env, bindings, 0) {
+                    if rat.den > 1 && !rat.den.unsigned_abs().is_multiple_of(2) {
+                        let base_abs = -bv_c.re;
+                        let mag = if rat.den == 3 && rat.num.unsigned_abs() <= 30 {
+                            base_abs.cbrt().powi(rat.num as i32)
+                        } else {
+                            base_abs.powf((rat.num as f64) / (rat.den as f64))
+                        };
+                        if !mag.is_finite() {
+                            return Err(MathError::Calc);
+                        }
+                        let signed = if rat.num.unsigned_abs().is_multiple_of(2) {
+                            mag
+                        } else {
+                            -mag
+                        };
+                        return Ok(Complex::real(signed).clean_tiny());
+                    }
+                }
+            }
+            bv.pow(ev)
+        }
         Expr::NthRoot(n, x) => Complex::nth_root_complex(
             eval_expr_inner(n, env, bindings, budget)?,
             eval_expr_inner(x, env, bindings, budget)?,

@@ -142,6 +142,7 @@ data class Indicators(
     val roundingMode: String = "Norm_2",
     val decimalSeparator: String = ".",
     val preferDecimals: Boolean = false,
+    val allowDenomRadicals: Boolean = false,
     val polarOutput: Boolean = false,
     val factOutput: Boolean = false
 ) {
@@ -158,6 +159,7 @@ data class Indicators(
                 roundingMode = obj.optString("roundingMode", "Norm_2"),
                 decimalSeparator = obj.optString("decimalSeparator", "."),
                 preferDecimals = obj.optBoolean("preferDecimals", false),
+                allowDenomRadicals = obj.optBoolean("allowDenomRadicals", false),
                 polarOutput = obj.optBoolean("polarOutput", false),
                 factOutput = obj.optBoolean("factOutput", false)
             )
@@ -370,7 +372,10 @@ data class TableRow(
     val y: Double,
     val valid: Boolean,
     val xStr: String,
-    val yStr: String
+    val yStr: String,
+    val y2: Double = 0.0,
+    val valid2: Boolean = false,
+    val y2Str: String = ""
 ) {
     companion object {
         fun fromJsonArray(arr: JSONArray?): List<TableRow> {
@@ -381,13 +386,18 @@ data class TableRow(
                 val x = o.optDouble("x", Double.NaN)
                 val y = o.optDouble("y", Double.NaN)
                 val valid = o.optBoolean("valid", false)
+                val y2 = o.optDouble("y2", 0.0)
+                val valid2 = o.optBoolean("valid2", false) && y2.isFinite()
                 list.add(
                     TableRow(
                         x = x,
                         y = y,
                         valid = valid,
                         xStr = o.optString("xStr", ""),
-                        yStr = o.optString("yStr", if (valid) "" else "Indef.")
+                        yStr = o.optString("yStr", if (valid) "" else "Indef."),
+                        y2 = if (y2.isFinite()) y2 else 0.0,
+                        valid2 = valid2,
+                        y2Str = o.optString("y2Str", "")
                     )
                 )
             }
@@ -417,13 +427,37 @@ data class PlotPoint(
     }
 }
 
+data class SolutionLine(
+    val x: Double,
+    val label: String
+) {
+    companion object {
+        fun fromJsonArray(arr: JSONArray?): List<SolutionLine> {
+            if (arr == null || arr.length() == 0) return emptyList()
+            val list = ArrayList<SolutionLine>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val x = o.optDouble("x", Double.NaN)
+                if (x.isFinite()) {
+                    list.add(SolutionLine(x = x, label = o.optString("label", "")))
+                }
+            }
+            return list
+        }
+    }
+}
+
 data class TableEvalResult(
     val ok: Boolean = false,
     val error: String = "",
     val isEquation: Boolean = false,
     val table: List<TableRow> = emptyList(),
     val curve: List<PlotPoint> = emptyList(),
-    val roots: List<Double> = emptyList()
+    val roots: List<Double> = emptyList(),
+    val solutionLines: List<SolutionLine> = emptyList(),
+    val solutionNote: String = "",
+    val lhsLabel: String = "",
+    val rhsLabel: String = ""
 ) {
     companion object {
         fun fromJson(raw: String): TableEvalResult {
@@ -449,7 +483,11 @@ data class TableEvalResult(
                     isEquation = obj.optBoolean("isEquation", false),
                     table = TableRow.fromJsonArray(obj.optJSONArray("table")),
                     curve = PlotPoint.fromJsonArray(obj.optJSONArray("curve")),
-                    roots = rootsList
+                    roots = rootsList,
+                    solutionLines = SolutionLine.fromJsonArray(obj.optJSONArray("solutionLines")),
+                    solutionNote = obj.optString("solutionNote", ""),
+                    lhsLabel = obj.optString("lhsLabel", ""),
+                    rhsLabel = obj.optString("rhsLabel", "")
                 )
             } catch (_: Exception) {
                 TableEvalResult(ok = false, error = "Error al interpretar la tabla")

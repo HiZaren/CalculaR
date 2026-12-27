@@ -195,7 +195,6 @@ fn detect_format(raw: &str) -> PasteFormat {
         || s.contains("\\right")
         || s.contains("^{\\circ}")
         || s.contains("\\\\")
-        || s.contains('\\')
     {
         return PasteFormat::Latex;
     }
@@ -216,6 +215,10 @@ fn detect_format(raw: &str) -> PasteFormat {
         || wrapped_dollar
     {
         return PasteFormat::Typst;
+    }
+
+    if s.contains('\\') {
+        return PasteFormat::Latex;
     }
 
     PasteFormat::Plain
@@ -279,7 +282,7 @@ fn preprocess(raw: &str) -> String {
             '−' | '–' | '—' | '﹣' => expanded.push('-'),
             '×' | '·' | '⋅' | '∙' => expanded.push('*'),
             '÷' => expanded.push('/'),
-            '√' => expanded.push_str(" sqrt"),
+            '√' => expanded.push_str(" sqrt "),
             'π' => expanded.push_str(" pi "),
             'Σ' | '∑' => expanded.push_str(" sum "),
             'Π' | '∏' => expanded.push_str(" product "),
@@ -287,8 +290,9 @@ fn preprocess(raw: &str) -> String {
             '[' | '{' => expanded.push(ch),
             ']' | '}' => expanded.push(ch),
             '\u{00A0}' | '\u{2009}' | '\u{200A}' | '\u{202F}' => expanded.push(' '),
-            '’' | '′' => expanded.push('\''),
-            '”' | '″' => expanded.push_str("''"),
+            '′' | '″' => expanded.push('°'),
+            '’' => expanded.push('\''),
+            '”' => expanded.push_str("''"),
             _ => expanded.push(ch),
         }
         i += 1;
@@ -509,7 +513,14 @@ fn extract_multiline_system(s: &str) -> Option<Vec<String>> {
     // Try newline split first
     let lines: Vec<String> = s
         .lines()
-        .map(|l| strip_outer_math_delims(l).replace('&', " ").trim().to_string())
+        .map(|l| {
+            strip_outer_math_delims(l)
+                .replace('&', " ")
+                .trim()
+                .trim_end_matches('\\')
+                .trim()
+                .to_string()
+        })
         .filter(|l| !l.is_empty())
         .collect();
     if lines.len() >= 2 {
@@ -925,8 +936,21 @@ impl ExprParser {
         self.skip_ws();
         match self.peek() {
             Some(c) if c.is_ascii_digit() => {
-                self.pos += 1;
-                Ok(vec![Node::Digit(c)])
+                if self.format == PasteFormat::Latex {
+                    self.pos += 1;
+                    Ok(vec![Node::Digit(c)])
+                } else {
+                    let mut digits = Vec::new();
+                    while let Some(d) = self.peek() {
+                        if d.is_ascii_digit() {
+                            digits.push(Node::Digit(d));
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    Ok(digits)
+                }
             }
             Some('{') => self.parse_braced_group(depth),
             Some('\\') => self.parse_latex_command(depth),
@@ -1390,6 +1414,58 @@ impl ExprParser {
         }
     }
 
+    fn parse_sqrt_arg(&mut self, depth: usize) -> Result<Vec<Node>, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some('(') => {
+                self.pos += 1;
+                let prev_arg = self.in_arg_list;
+                self.in_arg_list = false;
+                let inner = self.parse_expr(depth)?;
+                self.in_arg_list = prev_arg;
+                self.skip_ws();
+                if self.peek() != Some(')') {
+                    return Err("Paréntesis de la raíz sin cerrar".to_string());
+                }
+                self.pos += 1;
+                Ok(inner)
+            }
+            Some('{') => self.parse_braced_group(depth),
+            Some('-') => {
+                self.pos += 1;
+                let mut inner = vec![Node::Op(OpKind::Minus)];
+                inner.extend(self.parse_atom(depth)?);
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some('^') {
+                        self.pos += 1;
+                        let exp_nodes = self.parse_script_arg(depth + 1)?;
+                        attach_power(&mut inner, strip_outer_parens(exp_nodes));
+                    } else {
+                        break;
+                    }
+                }
+                Ok(inner)
+            }
+            Some(_) => {
+                // Parse a single atom (+ optional power) without consuming `/` so `400√3/3` parses as `(400√3)/3`.
+                let mut inner = self.parse_atom(depth)?;
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some('^') {
+                        self.pos += 1;
+                        let exp_nodes = self.parse_script_arg(depth + 1)?;
+                        attach_power(&mut inner, strip_outer_parens(exp_nodes));
+                    } else {
+                        break;
+                    }
+                }
+                Ok(inner)
+            }
+            None => Err("Falta el argumento de la raíz".to_string()),
+        }
+    }
+
     fn parse_integral(&mut self, depth: usize) -> Result<Vec<Node>, String> {
         let mut lower = Vec::new();
         let mut upper = Vec::new();
@@ -1640,7 +1716,7 @@ impl ExprParser {
                 }]);
             }
             "sqrt" => {
-                let arg = self.parse_func_arg(depth + 1)?;
+                let arg = self.parse_sqrt_arg(depth + 1)?;
                 return Ok(vec![Node::Sqrt {
                     body: Slot::from_nodes(strip_outer_parens(arg)),
                 }]);

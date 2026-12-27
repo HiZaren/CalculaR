@@ -21,7 +21,8 @@ use crate::format::{
     format_complex, format_complex_inline, format_equation_copy_latex,
     format_equation_copy_typst, format_numeric_copy_latex, format_numeric_copy_typst,
     format_numeric_result, format_system_copy_latex, format_system_copy_plain,
-    format_system_copy_typst, FormatMode, FormattedOutput, OutputNode, RoundingMode,
+    format_system_copy_typst, nodes_to_plain_label, FormatMode, FormattedOutput, OutputNode,
+    RoundingMode,
 };
 use crate::json::{parse_json, JsonValue, JsonWriter};
 use crate::paste::{parse_clipboard_text, ParsedPaste};
@@ -149,6 +150,7 @@ pub struct CalculatorEngine {
     pub rounding_mode: RoundingMode,
     pub decimal_separator: String,
     pub prefer_decimals: bool,
+    pub allow_denom_radicals: bool,
 
     // Integrated Systems Mode & Paste / Toast feedback
     pub system: SystemModeState,
@@ -187,6 +189,7 @@ impl CalculatorEngine {
             rounding_mode: RoundingMode::Norm2,
             decimal_separator: ".".to_string(),
             prefer_decimals: false,
+            allow_denom_radicals: false,
             system: SystemModeState::default(),
             last_paste: None,
             last_toast: None,
@@ -859,7 +862,7 @@ impl CalculatorEngine {
         let (mut nodes, needs_parens) = if !self.prefer_decimals {
             if let Some(ref ex) = exact_opt {
                 if ex.is_displayable() {
-                    let ast_nodes = exact_val_to_ast_nodes(ex);
+                    let ast_nodes = exact_val_to_ast_nodes(ex, self.allow_denom_radicals);
                     if !ast_nodes.is_empty() {
                         (ast_nodes, exact_val_needs_parens(ex))
                     } else {
@@ -941,6 +944,37 @@ impl CalculatorEngine {
     }
 
     fn eval_table_json(&self, val: &JsonValue) -> String {
+        fn nodes_contain_var(nodes: &[Node], target: VarKind) -> bool {
+            nodes.iter().any(|n| match n {
+                Node::Var(v) => *v == target,
+                Node::Frac { num, den } => {
+                    nodes_contain_var(&num.nodes, target) || nodes_contain_var(&den.nodes, target)
+                }
+                Node::Sqrt { body } | Node::Abs { body } => nodes_contain_var(&body.nodes, target),
+                Node::NthRoot { index, body } => {
+                    nodes_contain_var(&index.nodes, target) || nodes_contain_var(&body.nodes, target)
+                }
+                Node::Pow { base, exp } => {
+                    nodes_contain_var(&base.nodes, target) || nodes_contain_var(&exp.nodes, target)
+                }
+                Node::Pow10 { exp } => nodes_contain_var(&exp.nodes, target),
+                Node::LogN { base, arg } => {
+                    nodes_contain_var(&base.nodes, target) || nodes_contain_var(&arg.nodes, target)
+                }
+                Node::Deriv { expr, at } => {
+                    nodes_contain_var(&expr.nodes, target) || nodes_contain_var(&at.nodes, target)
+                }
+                Node::Integ { expr, lower, upper }
+                | Node::Sum { expr, lower, upper }
+                | Node::Prod { expr, lower, upper } => {
+                    nodes_contain_var(&expr.nodes, target)
+                        || nodes_contain_var(&lower.nodes, target)
+                        || nodes_contain_var(&upper.nodes, target)
+                }
+                _ => false,
+            })
+        }
+
         let start = val.get("start").and_then(|v| v.as_f64()).unwrap_or(-5.0);
         let end = val.get("end").and_then(|v| v.as_f64()).unwrap_or(5.0);
         let step = val.get("step").and_then(|v| v.as_f64()).unwrap_or(1.0);
@@ -951,16 +985,21 @@ impl CalculatorEngine {
             .clamp(16, MAX_PLOT_POINTS);
 
         let err_json = |msg: &str| -> String {
-            let mut w = JsonWriter::with_capacity(128);
+            let mut w = JsonWriter::with_capacity(192);
             w.obj(|w, first| {
                 w.field_bool("ok", false, first);
                 w.field_str("error", msg, first);
                 w.field_bool("isEquation", false, first);
+                w.field_str("lhsLabel", "", first);
+                w.field_str("rhsLabel", "", first);
+                w.field_str("solutionNote", "", first);
                 w.push_key("table", first);
                 w.arr(|_| {});
                 w.push_key("curve", first);
                 w.arr(|_| {});
                 w.push_key("roots", first);
+                w.arr(|_| {});
+                w.push_key("solutionLines", first);
                 w.arr(|_| {});
             });
             w.into_string()
@@ -1001,22 +1040,48 @@ impl CalculatorEngine {
             .filter_map(|(i, n)| if matches!(n, Node::Eq) { Some(i) } else { None })
             .collect();
 
-        let (expr, is_equation) = if eq_positions.is_empty() {
+        let (lhs_expr, rhs_expr, is_equation, lhs_label, rhs_label) = if eq_positions.is_empty() {
             match compile_nodes(nodes, 0) {
-                Ok(e) => (e, false),
+                Ok(e) => (e, None, false, String::new(), String::new()),
                 Err(e) => return err_json(e.message_es()),
             }
         } else if eq_positions.len() == 1 {
             let eq_pos = eq_positions[0];
-            let lhs = match compile_nodes(&nodes[..eq_pos], 0) {
-                Ok(e) => e,
-                Err(e) => return err_json(e.message_es()),
-            };
-            let rhs = match compile_nodes(&nodes[eq_pos + 1..], 0) {
-                Ok(e) => e,
-                Err(e) => return err_json(e.message_es()),
-            };
-            (Expr::Sub(Box::new(lhs), Box::new(rhs)), true)
+            let lhs_nodes = &nodes[..eq_pos];
+            let rhs_nodes = &nodes[eq_pos + 1..];
+            if matches!(lhs_nodes, [Node::Var(VarKind::Y)])
+                && !rhs_nodes.is_empty()
+                && !nodes_contain_var(rhs_nodes, VarKind::Y)
+            {
+                match compile_nodes(rhs_nodes, 0) {
+                    Ok(e) => (e, None, false, String::new(), String::new()),
+                    Err(e) => return err_json(e.message_es()),
+                }
+            } else if matches!(rhs_nodes, [Node::Var(VarKind::Y)])
+                && !lhs_nodes.is_empty()
+                && !nodes_contain_var(lhs_nodes, VarKind::Y)
+            {
+                match compile_nodes(lhs_nodes, 0) {
+                    Ok(e) => (e, None, false, String::new(), String::new()),
+                    Err(e) => return err_json(e.message_es()),
+                }
+            } else {
+                let lhs = match compile_nodes(lhs_nodes, 0) {
+                    Ok(e) => e,
+                    Err(e) => return err_json(e.message_es()),
+                };
+                let rhs = match compile_nodes(rhs_nodes, 0) {
+                    Ok(e) => e,
+                    Err(e) => return err_json(e.message_es()),
+                };
+                (
+                    lhs,
+                    Some(rhs),
+                    true,
+                    nodes_to_plain_label(lhs_nodes),
+                    nodes_to_plain_label(rhs_nodes),
+                )
+            }
         } else {
             return err_json("La expresión tiene más de un signo =");
         };
@@ -1028,8 +1093,8 @@ impl CalculatorEngine {
             cancel: self.cancel_flag.as_deref(),
         };
 
-        let eval_real_at = |x: f64| -> Result<Option<f64>, MathError> {
-            match eval_expr(&expr, &env, Some(Complex::real(x))) {
+        let eval_expr_real = |expr: &Expr, x: f64| -> Result<Option<f64>, MathError> {
+            match eval_expr(expr, &env, Some(Complex::real(x))) {
                 Ok(c) => {
                     let clean = c.clean_tiny();
                     if clean.is_finite() && clean.im == 0.0 {
@@ -1044,7 +1109,17 @@ impl CalculatorEngine {
         };
 
         // 1. Evaluate table rows (capped at MAX_TABLE_ROWS)
-        let mut table_rows: Vec<(f64, f64, bool, String, String)> = Vec::new();
+        struct TableRowData {
+            x: f64,
+            y: f64,
+            valid: bool,
+            x_str: String,
+            y_str: String,
+            y2: f64,
+            valid2: bool,
+            y2_str: String,
+        }
+        let mut table_rows: Vec<TableRowData> = Vec::new();
         for i in 0..MAX_TABLE_ROWS {
             if env.is_cancelled() {
                 return err_json(MathError::Timeout.message_es());
@@ -1067,7 +1142,7 @@ impl CalculatorEngine {
             )
             .copy_text;
 
-            match eval_real_at(x) {
+            let (y1, valid1, y1_str) = match eval_expr_real(&lhs_expr, x) {
                 Ok(Some(y)) => {
                     let y_str = format_complex(
                         Complex::real(y),
@@ -1076,128 +1151,318 @@ impl CalculatorEngine {
                         &self.decimal_separator,
                     )
                     .copy_text;
-                    table_rows.push((x, y, true, x_str, y_str));
+                    (y, true, y_str)
                 }
-                Ok(None) => {
-                    table_rows.push((x, 0.0, false, x_str, "Indef.".to_string()));
-                }
+                Ok(None) => (0.0, false, "Indef.".to_string()),
                 Err(e) => return err_json(e.message_es()),
-            }
-        }
-
-        // 2. Evaluate curve points
-        let mut curve: Vec<(f64, f64, bool)> = Vec::with_capacity(plot_points);
-        let dx = (end - start) / ((plot_points - 1) as f64);
-        for i in 0..plot_points {
-            if env.is_cancelled() {
-                return err_json(MathError::Timeout.message_es());
-            }
-            let x = if i + 1 == plot_points {
-                end
-            } else {
-                start + (i as f64) * dx
             };
-            match eval_real_at(x) {
-                Ok(Some(y)) => curve.push((x, y, true)),
-                Ok(None) => curve.push((x, 0.0, false)),
-                Err(e) => return err_json(e.message_es()),
-            }
+
+            let (y2, valid2, y2_str) = if let Some(ref r_expr) = rhs_expr {
+                match eval_expr_real(r_expr, x) {
+                    Ok(Some(y)) => {
+                        let y_str = format_complex(
+                            Complex::real(y),
+                            FormatMode::Decimal,
+                            self.rounding_mode,
+                            &self.decimal_separator,
+                        )
+                        .copy_text;
+                        (y, true, y_str)
+                    }
+                    Ok(None) => (0.0, false, "Indef.".to_string()),
+                    Err(e) => return err_json(e.message_es()),
+                }
+            } else {
+                (0.0, false, String::new())
+            };
+
+            table_rows.push(TableRowData {
+                x,
+                y: y1,
+                valid: valid1,
+                x_str,
+                y_str: y1_str,
+                y2,
+                valid2,
+                y2_str,
+            });
         }
 
-        // 3. Detect sign-change root hints on the visible range (rejecting poles)
+        // 2 & 3. Solve equations into vertical solution lines, or sample single-function curve & roots
+        let mut curve: Vec<(f64, f64, bool)> = Vec::new();
         let mut roots: Vec<f64> = Vec::new();
+        let mut solution_lines: Vec<(f64, String)> = Vec::new();
+        let mut solution_note = String::new();
         let dedup_tol = (end - start) * 1e-3;
-        let push_root = |roots: &mut Vec<f64>, r: f64| {
-            if roots.len() >= MAX_TABLE_ROOTS || !r.is_finite() {
-                return;
-            }
-            let snapped = if r.abs() < 1e-12 * (end - start).max(1.0) {
-                0.0
-            } else {
-                r
-            };
-            if !roots.iter().any(|&old| (old - snapped).abs() <= dedup_tol) {
-                roots.push(snapped);
-            }
-        };
+        let zero_snap = 1e-12 * (end - start).max(1.0);
+        let dx = (end - start) / ((plot_points - 1) as f64);
 
-        for win in curve.windows(2) {
-            if env.is_cancelled() || roots.len() >= MAX_TABLE_ROOTS {
-                break;
-            }
-            let (x0, y0, v0) = win[0];
-            let (x1, y1, v1) = win[1];
-            if !v0 {
-                continue;
-            }
-            if y0.abs() <= 1e-9 {
-                push_root(&mut roots, x0);
-                continue;
-            }
-            if v1 && y0 * y1 < 0.0 {
-                let mut a = x0;
-                let mut fa = y0;
-                let mut b = x1;
-                let mut fb = y1;
-                let mut converged = false;
-                for _ in 0..22 {
-                    let mid = 0.5 * (a + b);
-                    match eval_real_at(mid) {
-                        Ok(Some(fm)) => {
-                            if fm == 0.0 || (b - a).abs() <= 1e-10 * (end - start).max(1.0) {
-                                a = mid;
-                                b = mid;
-                                fa = fm;
-                                fb = fm;
-                                converged = true;
-                                break;
-                            }
-                            if fa * fm <= 0.0 {
-                                b = mid;
-                                fb = fm;
-                            } else {
-                                a = mid;
-                                fa = fm;
-                            }
+        if let Some(ref r_expr) = rhs_expr {
+            let mut is_identity = false;
+            let mut had_complex = false;
+
+            match solve_equation(&Slot::from_nodes(nodes.to_vec()), &env) {
+                Err(MathError::Timeout) => return err_json(MathError::Timeout.message_es()),
+                Ok(sol) => {
+                    is_identity = sol.note.contains("Infinitas");
+                    solution_note = sol.note;
+                    for r in &sol.roots {
+                        if r.is_complex || r.value.im.abs() > 1e-11 {
+                            had_complex = true;
+                            continue;
                         }
-                        _ => {
-                            converged = false;
-                            break;
+                        if !r.value.re.is_finite() {
+                            continue;
+                        }
+                        let rx = if r.value.re.abs() < 1e-12 {
+                            0.0
+                        } else {
+                            r.value.re
+                        };
+                        let label = if !self.prefer_decimals {
+                            r.format_exact(
+                                self.rounding_mode,
+                                &self.decimal_separator,
+                                self.allow_denom_radicals,
+                            )
+                            .copy_text
+                        } else {
+                            r.format_decimal(self.rounding_mode, &self.decimal_separator)
+                                .copy_text
+                        };
+                        let tol = 1e-6 * rx.abs().max(1.0);
+                        if !solution_lines.iter().any(|(old, _)| (old - rx).abs() <= tol) {
+                            solution_lines.push((rx, label));
                         }
                     }
                 }
-                let mid = 0.5 * (a + b);
-                let best_f = fa.abs().min(fb.abs());
-                // Reject vertical asymptotes (like 1/x or tan(x)) where |f| explodes instead of shrinking
-                let pole_guard = y0.abs().max(y1.abs()).clamp(1e-3, 1.0);
-                if (converged || best_f < 1e-4 * pole_guard) && best_f < 1e-3 {
-                    push_root(&mut roots, mid);
+                Err(_) => {}
+            }
+
+            // Visible-range supplement for periodic/transcendental equations when panned
+            if !is_identity {
+                let diff_at = |x: f64| -> Result<Option<f64>, MathError> {
+                    let Some(yl) = eval_expr_real(&lhs_expr, x)? else {
+                        return Ok(None);
+                    };
+                    let Some(yr) = eval_expr_real(r_expr, x)? else {
+                        return Ok(None);
+                    };
+                    let d = yl - yr;
+                    if d.is_finite() { Ok(Some(d)) } else { Ok(None) }
+                };
+
+                let push_visible_sol = |rx: f64, lines: &mut Vec<(f64, String)>| {
+                    if lines.len() >= MAX_TABLE_ROOTS || !rx.is_finite() {
+                        return;
+                    }
+                    let sx = if rx.abs() < zero_snap { 0.0 } else { rx };
+                    let tol = dedup_tol.max(1e-5);
+                    if !lines.iter().any(|(old, _)| (old - sx).abs() <= tol) {
+                        let label = format_complex(
+                            Complex::real(sx),
+                            FormatMode::Decimal,
+                            self.rounding_mode,
+                            &self.decimal_separator,
+                        )
+                        .copy_text;
+                        lines.push((sx, label));
+                    }
+                };
+
+                let mut prev: Option<(f64, Option<f64>)> = None;
+                for i in 0..plot_points {
+                    if env.is_cancelled() || solution_lines.len() >= MAX_TABLE_ROOTS {
+                        break;
+                    }
+                    let x = if i + 1 == plot_points {
+                        end
+                    } else {
+                        start + (i as f64) * dx
+                    };
+                    let cur_d = match diff_at(x) {
+                        Ok(d) => d,
+                        Err(e) => return err_json(e.message_es()),
+                    };
+                    if let Some((x0, Some(d0))) = prev {
+                        if d0.abs() <= 1e-9 {
+                            push_visible_sol(x0, &mut solution_lines);
+                        } else if let Some(d1) = cur_d {
+                            if d0 * d1 < 0.0 {
+                                let mut a = x0;
+                                let mut fa = d0;
+                                let mut b = x;
+                                let mut fb = d1;
+                                let mut converged = false;
+                                for _ in 0..22 {
+                                    let mid = 0.5 * (a + b);
+                                    match diff_at(mid) {
+                                        Ok(Some(fm)) => {
+                                            if fm == 0.0
+                                                || (b - a).abs() <= 1e-10 * (end - start).max(1.0)
+                                            {
+                                                a = mid;
+                                                b = mid;
+                                                fa = fm;
+                                                fb = fm;
+                                                converged = true;
+                                                break;
+                                            }
+                                            if fa * fm <= 0.0 {
+                                                b = mid;
+                                                fb = fm;
+                                            } else {
+                                                a = mid;
+                                                fa = fm;
+                                            }
+                                        }
+                                        _ => {
+                                            converged = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let mid = 0.5 * (a + b);
+                                let best_f = fa.abs().min(fb.abs());
+                                let pole_guard = d0.abs().max(d1.abs()).clamp(1e-3, 1.0);
+                                if (converged || best_f < 1e-4 * pole_guard) && best_f < 1e-3 {
+                                    push_visible_sol(mid, &mut solution_lines);
+                                }
+                            }
+                        }
+                    }
+                    prev = Some((x, cur_d));
+                }
+                if let Some((xl, Some(dl))) = prev {
+                    if dl.abs() <= 1e-9 {
+                        push_visible_sol(xl, &mut solution_lines);
+                    }
+                }
+            }
+
+            solution_lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+            roots.extend(solution_lines.iter().map(|(x, _)| *x));
+            if solution_lines.is_empty() && solution_note.is_empty() {
+                solution_note = if had_complex {
+                    "Solo soluciones complejas (sin rectas reales)".to_string()
+                } else {
+                    "Sin soluciones reales".to_string()
+                };
+            }
+        } else {
+            curve.reserve(plot_points);
+            for i in 0..plot_points {
+                if env.is_cancelled() {
+                    return err_json(MathError::Timeout.message_es());
+                }
+                let x = if i + 1 == plot_points {
+                    end
+                } else {
+                    start + (i as f64) * dx
+                };
+                match eval_expr_real(&lhs_expr, x) {
+                    Ok(Some(y)) => curve.push((x, y, true)),
+                    Ok(None) => curve.push((x, 0.0, false)),
+                    Err(e) => return err_json(e.message_es()),
+                }
+            }
+
+            let push_root = |roots: &mut Vec<f64>, r: f64| {
+                if roots.len() >= MAX_TABLE_ROOTS || !r.is_finite() {
+                    return;
+                }
+                let snapped = if r.abs() < zero_snap { 0.0 } else { r };
+                if !roots.iter().any(|&old| (old - snapped).abs() <= dedup_tol) {
+                    roots.push(snapped);
+                }
+            };
+
+            for win in curve.windows(2) {
+                if env.is_cancelled() || roots.len() >= MAX_TABLE_ROOTS {
+                    break;
+                }
+                let (x0, y0, v0) = win[0];
+                let (x1, y1, v1) = win[1];
+                if !v0 {
+                    continue;
+                }
+                if y0.abs() <= 1e-9 {
+                    push_root(&mut roots, x0);
+                    continue;
+                }
+                if v1 && y0 * y1 < 0.0 {
+                    let mut a = x0;
+                    let mut fa = y0;
+                    let mut b = x1;
+                    let mut fb = y1;
+                    let mut converged = false;
+                    for _ in 0..22 {
+                        let mid = 0.5 * (a + b);
+                        match eval_expr_real(&lhs_expr, mid) {
+                            Ok(Some(fm)) => {
+                                if fm == 0.0 || (b - a).abs() <= 1e-10 * (end - start).max(1.0) {
+                                    a = mid;
+                                    b = mid;
+                                    fa = fm;
+                                    fb = fm;
+                                    converged = true;
+                                    break;
+                                }
+                                if fa * fm <= 0.0 {
+                                    b = mid;
+                                    fb = fm;
+                                } else {
+                                    a = mid;
+                                    fa = fm;
+                                }
+                            }
+                            _ => {
+                                converged = false;
+                                break;
+                            }
+                        }
+                    }
+                    let mid = 0.5 * (a + b);
+                    let best_f = fa.abs().min(fb.abs());
+                    // Reject vertical asymptotes (like 1/x or tan(x)) where |f| explodes instead of shrinking
+                    let pole_guard = y0.abs().max(y1.abs()).clamp(1e-3, 1.0);
+                    if (converged || best_f < 1e-4 * pole_guard) && best_f < 1e-3 {
+                        push_root(&mut roots, mid);
+                    }
+                }
+            }
+            if let Some(&(xl, yl, vl)) = curve.last() {
+                if vl && yl.abs() <= 1e-9 {
+                    push_root(&mut roots, xl);
                 }
             }
         }
-        if let Some(&(xl, yl, vl)) = curve.last() {
-            if vl && yl.abs() <= 1e-9 {
-                push_root(&mut roots, xl);
-            }
-        }
 
-        let mut w = JsonWriter::with_capacity(2048 + table_rows.len() * 64 + curve.len() * 32);
+        let mut w = JsonWriter::with_capacity(
+            2048 + table_rows.len() * 96 + curve.len() * 32 + solution_lines.len() * 48,
+        );
         w.obj(|w, first| {
             w.field_bool("ok", true, first);
             w.field_str("error", "", first);
             w.field_bool("isEquation", is_equation, first);
+            w.field_str("lhsLabel", &lhs_label, first);
+            w.field_str("rhsLabel", &rhs_label, first);
+            w.field_str("solutionNote", &solution_note, first);
             w.push_key("table", first);
             w.arr(|w| {
-                for (i, (x, y, valid, x_str, y_str)) in table_rows.iter().enumerate() {
+                for (i, row) in table_rows.iter().enumerate() {
                     if i > 0 {
                         w.push_char(',');
                     }
                     w.obj(|w, fr| {
-                        w.field_f64("x", *x, fr);
-                        w.field_f64("y", if *valid { *y } else { 0.0 }, fr);
-                        w.field_bool("valid", *valid, fr);
-                        w.field_str("xStr", x_str, fr);
-                        w.field_str("yStr", y_str, fr);
+                        w.field_f64("x", row.x, fr);
+                        w.field_f64("y", if row.valid { row.y } else { 0.0 }, fr);
+                        w.field_bool("valid", row.valid, fr);
+                        w.field_str("xStr", &row.x_str, fr);
+                        w.field_str("yStr", &row.y_str, fr);
+                        w.field_f64("y2", if row.valid2 { row.y2 } else { 0.0 }, fr);
+                        w.field_bool("valid2", row.valid2, fr);
+                        w.field_str("y2Str", &row.y2_str, fr);
                     });
                 }
             });
@@ -1221,6 +1486,18 @@ impl CalculatorEngine {
                         w.push_char(',');
                     }
                     w.push_f64(r);
+                }
+            });
+            w.push_key("solutionLines", first);
+            w.arr(|w| {
+                for (i, (sx, label)) in solution_lines.iter().enumerate() {
+                    if i > 0 {
+                        w.push_char(',');
+                    }
+                    w.obj(|w, fl| {
+                        w.field_f64("x", *sx, fl);
+                        w.field_str("label", label, fl);
+                    });
                 }
             });
         });
@@ -1473,6 +1750,12 @@ impl CalculatorEngine {
                 if matches!(self.format_mode, FormatMode::Fraction | FormatMode::Decimal) {
                     self.format_mode = self.default_format_mode();
                 }
+            }
+        }
+        if let Some(allow) = val.get("allowDenomRadicals").and_then(|v| v.as_bool()) {
+            if self.allow_denom_radicals != allow {
+                self.allow_denom_radicals = allow;
+                fmt_changed = true;
             }
         }
         if let Some(cm) = val.get("calcMode").and_then(|v| v.as_str()) {
@@ -2258,6 +2541,7 @@ impl CalculatorEngine {
             self.rounding_mode,
             &self.decimal_separator,
             true,
+            self.allow_denom_radicals,
         ))
     }
 
@@ -2454,6 +2738,7 @@ impl CalculatorEngine {
                             self.rounding_mode,
                             &self.decimal_separator,
                             true,
+                            self.allow_denom_radicals,
                         );
                         let export_out = format_numeric_result(
                             *val,
@@ -2463,6 +2748,7 @@ impl CalculatorEngine {
                             self.rounding_mode,
                             ".",
                             true,
+                            self.allow_denom_radicals,
                         );
                         let copy_latex = format_numeric_copy_latex(&entry.input, &export_out);
                         let copy_typst = format_numeric_copy_typst(&entry.input, &export_out);
@@ -2486,6 +2772,7 @@ impl CalculatorEngine {
                             use_exact,
                             self.rounding_mode,
                             &self.decimal_separator,
+                            self.allow_denom_radicals,
                         );
                         let copy_latex = format_equation_copy_latex(
                             &entry.input,
@@ -2493,6 +2780,7 @@ impl CalculatorEngine {
                             note,
                             use_exact,
                             self.rounding_mode,
+                            self.allow_denom_radicals,
                         );
                         let copy_typst = format_equation_copy_typst(
                             &entry.input,
@@ -2500,6 +2788,7 @@ impl CalculatorEngine {
                             note,
                             use_exact,
                             self.rounding_mode,
+                            self.allow_denom_radicals,
                         );
                         active_solutions = solutions.clone();
                         active_solution_note = note.clone();
@@ -2522,18 +2811,21 @@ impl CalculatorEngine {
                             use_exact,
                             self.rounding_mode,
                             &self.decimal_separator,
+                            self.allow_denom_radicals,
                         );
                         let copy_latex = format_system_copy_latex(
                             equations,
                             output,
                             use_exact,
                             self.rounding_mode,
+                            self.allow_denom_radicals,
                         );
                         let copy_typst = format_system_copy_typst(
                             equations,
                             output,
                             use_exact,
                             self.rounding_mode,
+                            self.allow_denom_radicals,
                         );
                         let out = FormattedOutput::from_nodes(
                             vec![OutputNode::Text(plain.clone())],
@@ -2632,7 +2924,12 @@ impl CalculatorEngine {
                     if i > 0 {
                         w.push_char(',');
                     }
-                    sol.write_json(w, self.rounding_mode, &self.decimal_separator);
+                    sol.write_json(
+                        w,
+                        self.rounding_mode,
+                        &self.decimal_separator,
+                        self.allow_denom_radicals,
+                    );
                 }
             });
             w.field_str("solutionNote", &active_solution_note, first);
@@ -2653,6 +2950,7 @@ impl CalculatorEngine {
                         self.rounding_mode,
                         &self.decimal_separator,
                         false,
+                        self.allow_denom_radicals,
                     );
                     w.obj(|w, fv| {
                         w.field_str("name", var.tag(), fv);
@@ -2684,6 +2982,7 @@ impl CalculatorEngine {
                 w.field_str("roundingMode", self.rounding_mode.as_str(), f2);
                 w.field_str("decimalSeparator", &self.decimal_separator, f2);
                 w.field_bool("preferDecimals", self.prefer_decimals, f2);
+                w.field_bool("allowDenomRadicals", self.allow_denom_radicals, f2);
                 w.field_bool(
                     "polarOutput",
                     has_result && matches!(self.format_mode, FormatMode::Polar { .. }),
@@ -2729,6 +3028,7 @@ impl CalculatorEngine {
                                         self.rounding_mode,
                                         &self.decimal_separator,
                                         true,
+                                        self.allow_denom_radicals,
                                     );
                                     let export_out = format_numeric_result(
                                         *val,
@@ -2738,6 +3038,7 @@ impl CalculatorEngine {
                                         self.rounding_mode,
                                         ".",
                                         true,
+                                        self.allow_denom_radicals,
                                     );
                                     let copy_latex =
                                         format_numeric_copy_latex(&entry.input, &export_out);
@@ -2761,6 +3062,7 @@ impl CalculatorEngine {
                                         use_exact,
                                         self.rounding_mode,
                                         &self.decimal_separator,
+                                        self.allow_denom_radicals,
                                     );
                                     let copy_latex = format_equation_copy_latex(
                                         &entry.input,
@@ -2768,6 +3070,7 @@ impl CalculatorEngine {
                                         note,
                                         use_exact,
                                         self.rounding_mode,
+                                        self.allow_denom_radicals,
                                     );
                                     let copy_typst = format_equation_copy_typst(
                                         &entry.input,
@@ -2775,6 +3078,7 @@ impl CalculatorEngine {
                                         note,
                                         use_exact,
                                         self.rounding_mode,
+                                        self.allow_denom_radicals,
                                     );
                                     w.push_key("outputSlot", fh);
                                     summary.write_slot_json(w);
@@ -2794,6 +3098,7 @@ impl CalculatorEngine {
                                                 w,
                                                 self.rounding_mode,
                                                 &self.decimal_separator,
+                                                self.allow_denom_radicals,
                                             );
                                         }
                                     });
@@ -2804,18 +3109,21 @@ impl CalculatorEngine {
                                         use_exact,
                                         self.rounding_mode,
                                         &self.decimal_separator,
+                                        self.allow_denom_radicals,
                                     );
                                     let copy_latex = format_system_copy_latex(
                                         equations,
                                         output,
                                         use_exact,
                                         self.rounding_mode,
+                                        self.allow_denom_radicals,
                                     );
                                     let copy_typst = format_system_copy_typst(
                                         equations,
                                         output,
                                         use_exact,
                                         self.rounding_mode,
+                                        self.allow_denom_radicals,
                                     );
                                     let summary_out = FormattedOutput::from_nodes(
                                         vec![OutputNode::Text(plain.clone())],
@@ -2859,6 +3167,7 @@ impl CalculatorEngine {
                                         use_exact,
                                         self.rounding_mode,
                                         &self.decimal_separator,
+                                        self.allow_denom_radicals,
                                     );
                                 }
                             }
@@ -2917,6 +3226,7 @@ impl CalculatorEngine {
                         self.system.use_exact,
                         self.rounding_mode,
                         &self.decimal_separator,
+                        self.allow_denom_radicals,
                     );
                 } else {
                     w.obj(|w, fr| {

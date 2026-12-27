@@ -1422,7 +1422,7 @@ fn build_sqrt_nodes(abs_k: u128, r: i128) -> (Vec<OutputNode>, String) {
 }
 
 /// Formats a positive `QuadRat` (magnitude) into `(nodes, copy_text, is_symbolic_frac)`.
-fn format_quad_abs(q: QuadRat) -> Option<(Vec<OutputNode>, String, bool)> {
+fn format_quad_abs(q: QuadRat, allow_denom_radicals: bool) -> Option<(Vec<OutputNode>, String, bool)> {
     if !q.is_displayable() {
         return None;
     }
@@ -1445,6 +1445,21 @@ fn format_quad_abs(q: QuadRat) -> Option<(Vec<OutputNode>, String, bool)> {
 
     let (p, k, den) = q.to_common_triple()?;
     if p == 0 {
+        if den > 1 && q.r > 1 && allow_denom_radicals && den.unsigned_abs().is_multiple_of(q.r.unsigned_abs()) {
+            let d_prime = den / q.r;
+            let abs_k = k.unsigned_abs().to_string();
+            let (den_nodes, den_copy) = build_sqrt_nodes(d_prime as u128, q.r);
+            let copy = if d_prime == 1 {
+                format!("{}/{}", abs_k, den_copy)
+            } else {
+                format!("{}/({})", abs_k, den_copy)
+            };
+            let nodes = vec![OutputNode::Frac {
+                num: vec![OutputNode::Text(abs_k)],
+                den: den_nodes,
+            }];
+            return Some((nodes, copy, true));
+        }
         let (rad_nodes, rad_copy) = build_sqrt_nodes(k.unsigned_abs(), q.r);
         if den == 1 {
             return Some((rad_nodes, rad_copy, true));
@@ -1491,14 +1506,14 @@ fn format_quad_abs(q: QuadRat) -> Option<(Vec<OutputNode>, String, bool)> {
     }
 }
 
-fn format_signed_quad(q: QuadRat) -> Option<(Vec<OutputNode>, String, bool)> {
+fn format_signed_quad(q: QuadRat, allow_denom_radicals: bool) -> Option<(Vec<OutputNode>, String, bool)> {
     if q.is_zero() {
         return Some((vec![OutputNode::Text("0".to_string())], "0".to_string(), false));
     }
     if q.b.is_zero() {
         let neg = q.a.num < 0;
         let abs_q = QuadRat::from_rat(Rat::new(q.a.num.unsigned_abs() as i128, q.a.den)?);
-        let (mut nodes, copy, sym) = format_quad_abs(abs_q)?;
+        let (mut nodes, copy, sym) = format_quad_abs(abs_q, allow_denom_radicals)?;
         if neg {
             nodes.insert(0, OutputNode::Op("−".to_string()));
             return Some((nodes, format!("-{}", copy), sym));
@@ -1508,6 +1523,28 @@ fn format_signed_quad(q: QuadRat) -> Option<(Vec<OutputNode>, String, bool)> {
     let (p, k, den) = q.to_common_triple()?;
     if p == 0 {
         let neg = k < 0;
+        if den > 1 && q.r > 1 && allow_denom_radicals && den.unsigned_abs().is_multiple_of(q.r.unsigned_abs()) {
+            let d_prime = den / q.r;
+            let abs_k = k.unsigned_abs().to_string();
+            let (den_nodes, den_copy) = build_sqrt_nodes(d_prime as u128, q.r);
+            let mut out_nodes = Vec::new();
+            let sign = if neg {
+                out_nodes.push(OutputNode::Op("−".to_string()));
+                "-"
+            } else {
+                ""
+            };
+            let full_copy = if d_prime == 1 {
+                format!("{}{}/{}", sign, abs_k, den_copy)
+            } else {
+                format!("{}{}/({})", sign, abs_k, den_copy)
+            };
+            out_nodes.push(OutputNode::Frac {
+                num: vec![OutputNode::Text(abs_k)],
+                den: den_nodes,
+            });
+            return Some((out_nodes, full_copy, true));
+        }
         let (mut nodes, copy) = build_sqrt_nodes(k.unsigned_abs(), q.r);
         if den == 1 {
             if neg {
@@ -1535,14 +1572,14 @@ fn format_signed_quad(q: QuadRat) -> Option<(Vec<OutputNode>, String, bool)> {
     // Factor out overall minus when p < 0 and k < 0 for cleaner display
     if p < 0 && k < 0 && den > 1 {
         let pos = q.checked_neg()?;
-        let (mut nodes, copy, _) = format_quad_abs(pos)?;
+        let (mut nodes, copy, _) = format_quad_abs(pos, allow_denom_radicals)?;
         nodes.insert(0, OutputNode::Op("−".to_string()));
         return Some((nodes, format!("-{}", copy), true));
     }
-    format_quad_abs(q)
+    format_quad_abs(q, allow_denom_radicals)
 }
 
-fn format_imag_part_abs(im: QuadRat) -> Option<(Vec<OutputNode>, String, bool)> {
+fn format_imag_part_abs(im: QuadRat, allow_denom_radicals: bool) -> Option<(Vec<OutputNode>, String, bool)> {
     let abs_im = im.to_abs()?;
     if abs_im == QuadRat::ONE {
         return Some((vec![OutputNode::Var("i".to_string())], "i".to_string(), false));
@@ -1572,6 +1609,27 @@ fn format_imag_part_abs(im: QuadRat) -> Option<(Vec<OutputNode>, String, bool)> 
 
     let (p, k, den) = abs_im.to_common_triple()?;
     if p == 0 {
+        if den > 1 && abs_im.r > 1 && allow_denom_radicals && den.unsigned_abs().is_multiple_of(abs_im.r.unsigned_abs()) {
+            let d_prime = den / abs_im.r;
+            let abs_k = k.unsigned_abs().to_string();
+            let (den_nodes, den_copy) = build_sqrt_nodes(d_prime as u128, abs_im.r);
+            let copy = if d_prime == 1 {
+                format!("{}/{}i", abs_k, den_copy)
+            } else {
+                format!("{}/({})i", abs_k, den_copy)
+            };
+            return Some((
+                vec![
+                    OutputNode::Frac {
+                        num: vec![OutputNode::Text(abs_k)],
+                        den: den_nodes,
+                    },
+                    OutputNode::Var("i".to_string()),
+                ],
+                copy,
+                true,
+            ));
+        }
         let (mut rad_nodes, rad_copy) = build_sqrt_nodes(k.unsigned_abs(), abs_im.r);
         if den == 1 {
             rad_nodes.push(OutputNode::Var("i".to_string()));
@@ -1591,7 +1649,7 @@ fn format_imag_part_abs(im: QuadRat) -> Option<(Vec<OutputNode>, String, bool)> 
         ));
     }
 
-    let (nodes, copy, _) = format_quad_abs(abs_im)?;
+    let (nodes, copy, _) = format_quad_abs(abs_im, allow_denom_radicals)?;
     if den == 1 {
         let mut out = vec![OutputNode::Text("(".to_string())];
         out.extend(nodes);
@@ -1642,28 +1700,32 @@ fn format_pi_coeff_abs(r: Rat, with_i: bool) -> Option<(Vec<OutputNode>, String)
     }
 }
 
-pub fn format_exact_val(val: &ExactVal, _allow_newline: bool) -> Option<FormattedOutput> {
+pub fn format_exact_val(
+    val: &ExactVal,
+    _allow_newline: bool,
+    allow_denom_radicals: bool,
+) -> Option<FormattedOutput> {
     if !val.is_displayable() {
         return None;
     }
     match val {
         ExactVal::Quad(z) => {
             if z.im.is_zero() {
-                let (nodes, copy, sym) = format_signed_quad(z.re)?;
+                let (nodes, copy, sym) = format_signed_quad(z.re, allow_denom_radicals)?;
                 return Some(FormattedOutput::from_nodes(nodes, copy, sym));
             }
             if z.re.is_zero() {
                 let neg = z.im.sign_f64() < 0;
-                let (mut nodes, copy, sym) = format_imag_part_abs(z.im)?;
+                let (mut nodes, copy, sym) = format_imag_part_abs(z.im, allow_denom_radicals)?;
                 if neg {
                     nodes.insert(0, OutputNode::Op("−".to_string()));
                     return Some(FormattedOutput::from_nodes(nodes, format!("-{}", copy), sym));
                 }
                 return Some(FormattedOutput::from_nodes(nodes, copy, sym));
             }
-            let (mut nodes, mut copy, sym_re) = format_signed_quad(z.re)?;
+            let (mut nodes, mut copy, sym_re) = format_signed_quad(z.re, allow_denom_radicals)?;
             let im_neg = z.im.sign_f64() < 0;
-            let (im_nodes, im_copy, sym_im) = format_imag_part_abs(z.im)?;
+            let (im_nodes, im_copy, sym_im) = format_imag_part_abs(z.im, allow_denom_radicals)?;
             if im_neg {
                 nodes.push(OutputNode::Op("−".to_string()));
                 copy.push('-');
@@ -1716,7 +1778,11 @@ pub fn format_exact_val(val: &ExactVal, _allow_newline: bool) -> Option<Formatte
     }
 }
 
-pub fn format_polar_exact(val: &ExactVal, angle_mode: AngleMode) -> Option<FormattedOutput> {
+pub fn format_polar_exact(
+    val: &ExactVal,
+    angle_mode: AngleMode,
+    allow_denom_radicals: bool,
+) -> Option<FormattedOutput> {
     if val.is_zero() {
         return None;
     }
@@ -1739,8 +1805,8 @@ pub fn format_polar_exact(val: &ExactVal, angle_mode: AngleMode) -> Option<Forma
         return None;
     }
 
-    let r_fmt = format_exact_val(&r_val, false)?;
-    let t_fmt = format_exact_val(&theta_val, false)?;
+    let r_fmt = format_exact_val(&r_val, false, allow_denom_radicals)?;
+    let t_fmt = format_exact_val(&theta_val, false, allow_denom_radicals)?;
     let unit_str = match angle_mode {
         AngleMode::Deg => "°",
         AngleMode::Rad => " rad",
@@ -1797,7 +1863,7 @@ fn push_rat_nodes(out: &mut Vec<Node>, r: Rat) {
     }
 }
 
-fn push_quad_nodes(out: &mut Vec<Node>, q: QuadRat) {
+fn push_quad_nodes(out: &mut Vec<Node>, q: QuadRat, allow_denom_radicals: bool) {
     if q.is_zero() {
         out.push(Node::Digit('0'));
         return;
@@ -1809,6 +1875,28 @@ fn push_quad_nodes(out: &mut Vec<Node>, q: QuadRat) {
     let Some((p, k, den)) = q.to_common_triple() else {
         return;
     };
+    if p == 0 && den > 1 && q.r > 1 && allow_denom_radicals && den.unsigned_abs().is_multiple_of(q.r.unsigned_abs()) {
+        if k < 0 {
+            out.push(Node::Op(OpKind::Minus));
+        }
+        let d_prime = den / q.r;
+        let mut num_nodes = Vec::new();
+        push_uint_nodes(&mut num_nodes, k.unsigned_abs());
+        let mut den_nodes = Vec::new();
+        if d_prime > 1 {
+            push_uint_nodes(&mut den_nodes, d_prime as u128);
+        }
+        let mut body = Vec::new();
+        push_uint_nodes(&mut body, q.r as u128);
+        den_nodes.push(Node::Sqrt {
+            body: Slot::from_nodes(body),
+        });
+        out.push(Node::Frac {
+            num: Slot::from_nodes(num_nodes),
+            den: Slot::from_nodes(den_nodes),
+        });
+        return;
+    }
     let mut num_nodes = Vec::new();
     if p != 0 {
         if p < 0 {
@@ -1854,16 +1942,16 @@ pub fn exact_val_needs_parens(val: &ExactVal) -> bool {
     }
 }
 
-pub fn exact_val_to_ast_nodes(val: &ExactVal) -> Vec<Node> {
+pub fn exact_val_to_ast_nodes(val: &ExactVal, allow_denom_radicals: bool) -> Vec<Node> {
     let mut out = Vec::new();
     match val {
         ExactVal::Quad(z) => {
             if z.im.is_zero() {
-                push_quad_nodes(&mut out, z.re);
+                push_quad_nodes(&mut out, z.re, allow_denom_radicals);
                 return out;
             }
             if !z.re.is_zero() {
-                push_quad_nodes(&mut out, z.re);
+                push_quad_nodes(&mut out, z.re, allow_denom_radicals);
                 out.push(Node::Op(if z.im.sign_f64() < 0 {
                     OpKind::Minus
                 } else {
@@ -1882,7 +1970,7 @@ pub fn exact_val_to_ast_nodes(val: &ExactVal) -> Vec<Node> {
                     if wrap {
                         out.push(Node::LParen);
                     }
-                    push_quad_nodes(&mut out, abs_im);
+                    push_quad_nodes(&mut out, abs_im, allow_denom_radicals);
                     if wrap {
                         out.push(Node::RParen);
                     }

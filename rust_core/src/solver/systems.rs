@@ -38,9 +38,12 @@ impl SystemSolveOutput {
         use_exact: bool,
         rounding: RoundingMode,
         decimal_sep: &str,
+        allow_denom_radicals: bool,
     ) {
-        let copy_latex = format_system_copy_latex(equations, self, use_exact, rounding);
-        let copy_typst = format_system_copy_typst(equations, self, use_exact, rounding);
+        let copy_latex =
+            format_system_copy_latex(equations, self, use_exact, rounding, allow_denom_radicals);
+        let copy_typst =
+            format_system_copy_typst(equations, self, use_exact, rounding, allow_denom_radicals);
         w.obj(|w, first| {
             w.field_str("status", &self.status, first);
             w.field_str("message", &self.message, first);
@@ -58,7 +61,7 @@ impl SystemSolveOutput {
                             if j > 0 {
                                 w.push_char(',');
                             }
-                            root.write_json(w, rounding, decimal_sep);
+                            root.write_json(w, rounding, decimal_sep, allow_denom_radicals);
                         }
                     });
                 }

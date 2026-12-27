@@ -265,29 +265,28 @@ pub fn output_nodes_to_typst(nodes: &[OutputNode]) -> String {
             }
             OutputNode::Var(v) => push_typst_piece(&mut out, v, v.len() > 1),
             OutputNode::Frac { num, den } => {
-                out.push_str("frac(");
-                out.push_str(&output_nodes_to_typst(num));
-                out.push_str(", ");
-                out.push_str(&output_nodes_to_typst(den));
-                out.push(')');
+                let piece = format!(
+                    "frac({}, {})",
+                    output_nodes_to_typst(num),
+                    output_nodes_to_typst(den)
+                );
+                push_typst_piece(&mut out, &piece, true);
             }
             OutputNode::Sqrt { body } => {
-                out.push_str("sqrt(");
-                out.push_str(&output_nodes_to_typst(body));
-                out.push(')');
+                let piece = format!("sqrt({})", output_nodes_to_typst(body));
+                push_typst_piece(&mut out, &piece, true);
             }
             OutputNode::Pow { base, exp } => {
                 let b = output_nodes_to_typst(base);
                 let e = output_nodes_to_typst(exp);
-                if is_simple_typst_base(&b) {
-                    out.push_str(&b);
+                let b_fmt = if is_simple_typst_base(&b) {
+                    b.clone()
                 } else {
-                    out.push('(');
-                    out.push_str(&b);
-                    out.push(')');
-                }
-                out.push('^');
-                out.push_str(&format_typst_script(&e, true));
+                    format!("({})", b)
+                };
+                let e_fmt = format_typst_script(&e, true);
+                let piece = format!("{}^{}", b_fmt, e_fmt);
+                push_typst_piece(&mut out, &piece, is_typst_symbol_or_keyword(&b));
             }
             OutputNode::Pow10 { exp } => {
                 let e = output_nodes_to_typst(exp);
@@ -1057,6 +1056,199 @@ fn nodes_to_typst(nodes: &[Node]) -> String {
     out.trim().to_string()
 }
 
+pub fn nodes_to_plain_label(nodes: &[Node]) -> String {
+    fn to_sup_digit(ch: char) -> Option<char> {
+        match ch {
+            '0' => Some('⁰'),
+            '1' => Some('¹'),
+            '2' => Some('²'),
+            '3' => Some('³'),
+            '4' => Some('⁴'),
+            '5' => Some('⁵'),
+            '6' => Some('⁶'),
+            '7' => Some('⁷'),
+            '8' => Some('⁸'),
+            '9' => Some('⁹'),
+            _ => None,
+        }
+    }
+
+    fn slot_has_top_op(s: &Slot) -> bool {
+        s.nodes.iter().any(|n| matches!(n, Node::Op(_)))
+    }
+
+    let mut out = String::new();
+    for node in nodes {
+        match node {
+            Node::Digit(d) => out.push(*d),
+            Node::DecimalPoint => out.push('.'),
+            Node::Op(op) => match op {
+                OpKind::Plus => {
+                    if !out.is_empty() {
+                        out.push_str(" + ");
+                    }
+                }
+                OpKind::Minus => {
+                    let prev_is_atom = out
+                        .chars()
+                        .last()
+                        .is_some_and(|c| !matches!(c, '(' | ' ' | '+' | '−' | '×' | '÷' | '∠'));
+                    if prev_is_atom {
+                        out.push_str(" − ");
+                    } else {
+                        out.push('−');
+                    }
+                }
+                other => {
+                    out.push(' ');
+                    out.push_str(other.display_str());
+                    out.push(' ');
+                }
+            },
+            Node::Eq => out.push_str(" = "),
+            Node::LParen => out.push('('),
+            Node::RParen => out.push(')'),
+            Node::Factorial => out.push('!'),
+            Node::Degree => out.push('°'),
+            Node::Func(f) => {
+                let (name, sup) = f.display_parts();
+                out.push_str(name);
+                if sup == "-1" {
+                    out.push_str("⁻¹");
+                }
+                out.push('(');
+            }
+            Node::Const(c) => {
+                let (txt, sub, _) = c.display_parts();
+                out.push_str(txt);
+                out.push_str(sub);
+            }
+            Node::Var(v) => out.push_str(v.display_str()),
+            Node::Sto(_) => {}
+            Node::Frac { num, den } => {
+                let n = nodes_to_plain_label(&num.nodes);
+                let d = nodes_to_plain_label(&den.nodes);
+                if slot_has_top_op(num) {
+                    out.push('(');
+                    out.push_str(&n);
+                    out.push(')');
+                } else {
+                    out.push_str(&n);
+                }
+                out.push('/');
+                let den_needs_parens = slot_has_top_op(den)
+                    || (den.nodes.len() > 1
+                        && !den
+                            .nodes
+                            .iter()
+                            .all(|n| matches!(n, Node::Digit(_) | Node::DecimalPoint)));
+                if den_needs_parens {
+                    out.push('(');
+                    out.push_str(&d);
+                    out.push(')');
+                } else {
+                    out.push_str(&d);
+                }
+            }
+            Node::Sqrt { body } => {
+                let b = nodes_to_plain_label(&body.nodes);
+                out.push('√');
+                if body.nodes.len() > 1 || slot_has_top_op(body) {
+                    out.push('(');
+                    out.push_str(&b);
+                    out.push(')');
+                } else {
+                    out.push_str(&b);
+                }
+            }
+            Node::NthRoot { index, body } => {
+                let idx = nodes_to_plain_label(&index.nodes);
+                for ch in idx.chars() {
+                    out.push(to_sup_digit(ch).unwrap_or(ch));
+                }
+                out.push('√');
+                let b = nodes_to_plain_label(&body.nodes);
+                if body.nodes.len() > 1 || slot_has_top_op(body) {
+                    out.push('(');
+                    out.push_str(&b);
+                    out.push(')');
+                } else {
+                    out.push_str(&b);
+                }
+            }
+            Node::Pow { base, exp } => {
+                let b = nodes_to_plain_label(&base.nodes);
+                let e = nodes_to_plain_label(&exp.nodes);
+                if base.nodes.len() > 1 || slot_has_top_op(base) {
+                    out.push('(');
+                    out.push_str(&b);
+                    out.push(')');
+                } else {
+                    out.push_str(&b);
+                }
+                if e == "2" {
+                    out.push('²');
+                } else if e == "3" {
+                    out.push('³');
+                } else if exp.nodes.len() == 1 {
+                    if let Node::Digit(d) = exp.nodes[0] {
+                        out.push(to_sup_digit(d).unwrap_or(d));
+                    } else {
+                        out.push('^');
+                        out.push_str(&e);
+                    }
+                } else {
+                    out.push_str("^(");
+                    out.push_str(&e);
+                    out.push(')');
+                }
+            }
+            Node::Pow10 { exp } => {
+                let e = nodes_to_plain_label(&exp.nodes);
+                if !out.is_empty() {
+                    out.push('×');
+                }
+                out.push_str("10^(");
+                out.push_str(&e);
+                out.push(')');
+            }
+            Node::LogN { base, arg } => {
+                out.push_str("log_");
+                out.push_str(&nodes_to_plain_label(&base.nodes));
+                out.push('(');
+                out.push_str(&nodes_to_plain_label(&arg.nodes));
+                out.push(')');
+            }
+            Node::Deriv { expr, .. } => {
+                out.push_str("d/dx(");
+                out.push_str(&nodes_to_plain_label(&expr.nodes));
+                out.push(')');
+            }
+            Node::Integ { expr, .. } => {
+                out.push_str("∫(");
+                out.push_str(&nodes_to_plain_label(&expr.nodes));
+                out.push(')');
+            }
+            Node::Abs { body } => {
+                out.push('|');
+                out.push_str(&nodes_to_plain_label(&body.nodes));
+                out.push('|');
+            }
+            Node::Sum { expr, .. } => {
+                out.push_str("Σ(");
+                out.push_str(&nodes_to_plain_label(&expr.nodes));
+                out.push(')');
+            }
+            Node::Prod { expr, .. } => {
+                out.push_str("Π(");
+                out.push_str(&nodes_to_plain_label(&expr.nodes));
+                out.push(')');
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
 pub fn format_root_label_latex(label: &str) -> String {
     match label {
         "x₁" => "x_{1}".to_string(),
@@ -1174,6 +1366,7 @@ pub fn format_equation_copy_latex(
     note: &str,
     use_exact: bool,
     rounding: RoundingMode,
+    allow_denom_radicals: bool,
 ) -> String {
     let (lhs_slot, rhs_slot) = split_equation_sides(input);
     let lhs = slot_to_latex(&lhs_slot);
@@ -1193,7 +1386,7 @@ pub fn format_equation_copy_latex(
     lines.push(format!("{} &= {}", lhs, rhs));
     for r in roots {
         let fmt = if use_exact {
-            r.format_exact(rounding, ".")
+            r.format_exact(rounding, ".", allow_denom_radicals)
         } else {
             r.format_decimal(rounding, ".")
         };
@@ -1212,6 +1405,7 @@ pub fn format_equation_copy_typst(
     note: &str,
     use_exact: bool,
     rounding: RoundingMode,
+    allow_denom_radicals: bool,
 ) -> String {
     let (lhs_slot, rhs_slot) = split_equation_sides(input);
     let lhs = slot_to_typst(&lhs_slot);
@@ -1226,7 +1420,7 @@ pub fn format_equation_copy_typst(
     lines.push(format!("{} &= {}", lhs, rhs));
     for r in roots {
         let fmt = if use_exact {
-            r.format_exact(rounding, ".")
+            r.format_exact(rounding, ".", allow_denom_radicals)
         } else {
             r.format_decimal(rounding, ".")
         };
@@ -1244,6 +1438,7 @@ pub fn format_system_copy_latex(
     res: &SystemSolveOutput,
     use_exact: bool,
     rounding: RoundingMode,
+    allow_denom_radicals: bool,
 ) -> String {
     if res.status == "none" || res.status == "error" {
         return String::new();
@@ -1266,7 +1461,7 @@ pub fn format_system_copy_latex(
     if res.sets.len() == 1 {
         for root in &res.sets[0].values {
             let fmt = if use_exact {
-                root.format_exact(rounding, ".")
+                root.format_exact(rounding, ".", allow_denom_radicals)
             } else {
                 root.format_decimal(rounding, ".")
             };
@@ -1283,7 +1478,7 @@ pub fn format_system_copy_latex(
                 .iter()
                 .map(|root| {
                     let fmt = if use_exact {
-                        root.format_exact(rounding, ".")
+                        root.format_exact(rounding, ".", allow_denom_radicals)
                     } else {
                         root.format_decimal(rounding, ".")
                     };
@@ -1322,6 +1517,7 @@ pub fn format_system_copy_typst(
     res: &SystemSolveOutput,
     use_exact: bool,
     rounding: RoundingMode,
+    allow_denom_radicals: bool,
 ) -> String {
     if res.status == "none" || res.status == "error" {
         return String::new();
@@ -1345,7 +1541,7 @@ pub fn format_system_copy_typst(
     if res.sets.len() == 1 {
         for root in &res.sets[0].values {
             let fmt = if use_exact {
-                root.format_exact(rounding, ".")
+                root.format_exact(rounding, ".", allow_denom_radicals)
             } else {
                 root.format_decimal(rounding, ".")
             };
@@ -1362,7 +1558,7 @@ pub fn format_system_copy_typst(
                 .iter()
                 .map(|root| {
                     let fmt = if use_exact {
-                        root.format_exact(rounding, ".")
+                        root.format_exact(rounding, ".", allow_denom_radicals)
                     } else {
                         root.format_decimal(rounding, ".")
                     };
@@ -1401,6 +1597,7 @@ pub fn format_system_copy_plain(
     use_exact: bool,
     rounding: RoundingMode,
     decimal_sep: &str,
+    allow_denom_radicals: bool,
 ) -> String {
     if res.status == "none" || res.status == "error" {
         return String::new();
@@ -1411,7 +1608,7 @@ pub fn format_system_copy_plain(
             .iter()
             .map(|root| {
                 let fmt = if use_exact {
-                    root.format_exact(rounding, decimal_sep)
+                    root.format_exact(rounding, decimal_sep, allow_denom_radicals)
                 } else {
                     root.format_decimal(rounding, decimal_sep)
                 };
@@ -1430,7 +1627,7 @@ pub fn format_system_copy_plain(
                     .iter()
                     .map(|root| {
                         let fmt = if use_exact {
-                            root.format_exact(rounding, decimal_sep)
+                            root.format_exact(rounding, decimal_sep, allow_denom_radicals)
                         } else {
                             root.format_decimal(rounding, decimal_sep)
                         };
@@ -1534,6 +1731,7 @@ fn write_output_node(w: &mut JsonWriter, node: &OutputNode) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn format_numeric_result(
     val: Complex,
     exact: Option<&crate::exact::ExactVal>,
@@ -1542,11 +1740,14 @@ pub fn format_numeric_result(
     rounding: RoundingMode,
     decimal_sep: &str,
     allow_newline: bool,
+    allow_denom_radicals: bool,
 ) -> FormattedOutput {
     match mode {
         FormatMode::Fraction => {
             if let Some(ex) = exact {
-                if let Some(out) = crate::exact::format_exact_val(ex, allow_newline) {
+                if let Some(out) =
+                    crate::exact::format_exact_val(ex, allow_newline, allow_denom_radicals)
+                {
                     if out.is_fraction
                         || matches!(rounding, RoundingMode::Norm1 | RoundingMode::Norm2)
                     {
@@ -1562,7 +1763,9 @@ pub fn format_numeric_result(
         FormatMode::Polar { exact: use_exact } => {
             if use_exact {
                 if let Some(ex) = exact {
-                    if let Some(out) = crate::exact::format_polar_exact(ex, angle_mode) {
+                    if let Some(out) =
+                        crate::exact::format_polar_exact(ex, angle_mode, allow_denom_radicals)
+                    {
                         return out;
                     }
                 }

@@ -412,6 +412,61 @@ class EngineStateTest {
     }
 
     @Test
+    fun parseAllowDenomRadicalsAndEquationSolutionLines() {
+        val defaultState = EngineState.fromJson("""{"indicators": {}}""")
+        assertFalse(defaultState.indicators.allowDenomRadicals)
+
+        val enabledState = EngineState.fromJson("""{"indicators": {"allowDenomRadicals": true}}""")
+        assertTrue(enabledState.indicators.allowDenomRadicals)
+
+        val raw = """
+            {
+              "ok": true,
+              "error": "",
+              "isEquation": true,
+              "lhsLabel": "x²",
+              "rhsLabel": "1",
+              "solutionNote": "",
+              "table": [
+                {"x": 2.0, "y": 4.0, "valid": true, "xStr": "2", "yStr": "4", "y2": 1.0, "valid2": true, "y2Str": "1"},
+                {"x": 0.0, "y": 0.0, "valid": true, "xStr": "0", "yStr": "0", "y2": 0.0, "valid2": false, "y2Str": "Indef."}
+              ],
+              "curve": [],
+              "roots": [-1.0, 1.0],
+              "solutionLines": [
+                {"x": -1.0, "label": "-1"},
+                {"x": 1.0, "label": "1"}
+              ]
+            }
+        """.trimIndent()
+
+        val result = TableEvalResult.fromJson(raw)
+        assertTrue(result.ok)
+        assertTrue(result.isEquation)
+        assertEquals("x²", result.lhsLabel)
+        assertEquals("1", result.rhsLabel)
+        assertEquals("", result.solutionNote)
+        assertTrue(result.curve.isEmpty())
+        assertEquals(2, result.solutionLines.size)
+        assertEquals(-1.0, result.solutionLines[0].x, 1e-12)
+        assertEquals("-1", result.solutionLines[0].label)
+        assertEquals(1.0, result.solutionLines[1].x, 1e-12)
+        assertEquals("1", result.solutionLines[1].label)
+
+        assertTrue(result.table[0].valid2)
+        assertEquals(1.0, result.table[0].y2, 1e-12)
+        assertEquals("1", result.table[0].y2Str)
+        assertFalse(result.table[1].valid2)
+        assertEquals("Indef.", result.table[1].y2Str)
+
+        val complexOnly = TableEvalResult.fromJson(
+            """{"ok": true, "isEquation": true, "solutionNote": "Solo soluciones complejas (sin rectas reales)", "solutionLines": []}"""
+        )
+        assertTrue(complexOnly.solutionLines.isEmpty())
+        assertEquals("Solo soluciones complejas (sin rectas reales)", complexOnly.solutionNote)
+    }
+
+    @Test
     fun parsePhysicalConstantsAndDisplayFormatting() {
         val raw = """
             {

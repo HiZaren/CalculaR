@@ -2545,7 +2545,7 @@ mod tests {
         approx_eq(roots[0], -2.0, 1e-4);
         approx_eq(roots[1], 2.0, 1e-4);
 
-        // Equation x^2 = 9 -> evaluates x^2 - 9, isEquation == true, roots ±3
+        // Equation x^2 = 9 -> evaluates LHS x^2 and RHS 9, isEquation == true, roots ±3
         paste_json(&mut eng, "x^2 = 9");
         let tbl_eq = cmd(&mut eng, r#"{"cmd":"eval_table","start":-4,"end":4,"step":1,"plotPoints":101}"#);
         assert_eq!(tbl_eq.get("ok").and_then(|v| v.as_bool()), Some(true));
@@ -2562,6 +2562,7 @@ mod tests {
         approx_eq(roots_eq[1], 3.0, 1e-4);
 
         // Pole rejection: 1/x on [-2, 2] must NOT report x=0 as a root, and marks x=0 invalid
+        press(&mut eng, &["key_ac"]);
         paste_json(&mut eng, "1/x");
         let tbl_pole = cmd(&mut eng, r#"{"cmd":"eval_table","start":-2,"end":2,"step":1,"plotPoints":120}"#);
         assert_eq!(tbl_pole.get("ok").and_then(|v| v.as_bool()), Some(true));
@@ -3052,5 +3053,314 @@ mod tests {
         cmd(&mut eng, &format!(r#"{{"cmd":"insert_history_result","index":{},"setIndex":0,"solIndex":1}}"#, sys_idx));
         let st_sys_ins = press(&mut eng, &["key_equals"]);
         assert_eq!(copy_text(&st_sys_ins), "8");
+    }
+
+    #[test]
+    fn test_odd_denominator_rational_powers() {
+        let mut eng = CalculatorEngine::new();
+
+        // x^(2/3) = 1 -> both x = -1 and x = 1
+        paste_json(&mut eng, "x^(2/3) = 1");
+        let st = press(&mut eng, &["key_equals"]);
+        let sols = solutions(&st);
+        assert_eq!(sols.len(), 2, "expected 2 solutions for x^(2/3)=1, got {:?}", sols);
+        let vals: Vec<&str> = sols.iter().map(sol_exact).collect();
+        assert!(vals.contains(&"-1") && vals.contains(&"1"), "got {:?}", vals);
+
+        // x^(1/3) = -2 -> x = -8
+        paste_json(&mut eng, "x^(1/3) = -2");
+        let st = press(&mut eng, &["key_equals"]);
+        let sols = solutions(&st);
+        assert_eq!(sols.len(), 1, "expected 1 solution for x^(1/3)=-2, got {:?}", sols);
+        assert_eq!(sol_exact(&sols[0]), "-8");
+
+        // Direct evaluation of negative real bases with exact odd-denominator exponents
+        paste_json(&mut eng, "(-8)^(2/3)");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(copy_text(&st), "4");
+
+        paste_json(&mut eng, "(-8)^(1/3)");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(copy_text(&st), "-2");
+
+        paste_json(&mut eng, "(-1)^(2/3)");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(copy_text(&st), "1");
+
+        // Regression: even denominator in CMPLX mode still uses complex branch (-1)^(3/2) = -i
+        cmd(&mut eng, r#"{"cmd":"set_settings","calcMode":"CMPLX"}"#);
+        paste_json(&mut eng, "(-1)^(3/2)");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(copy_text(&st), "-i");
+
+        // Regression: sweeping (-2)^x in eval_table must NOT snap bound float x to odd-denominator rationals
+        cmd(&mut eng, r#"{"cmd":"set_settings","calcMode":"COMP"}"#);
+        paste_json(&mut eng, "(-2)^x");
+        let tbl = cmd(&mut eng, r#"{"cmd":"eval_table","start":-3,"end":3,"step":1,"plotPoints":280}"#);
+        let curve = tbl.get("curve").and_then(|v| v.as_array()).unwrap();
+        let neg_non_int_valid = curve.iter().filter(|pt| {
+            let x = pt.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let valid = pt.get("valid").and_then(|v| v.as_bool()).unwrap_or(false);
+            valid && x < 0.0 && (x - x.round()).abs() > 1e-6
+        }).count();
+        assert_eq!(neg_non_int_valid, 0, "(-2)^x should not be valid at non-integer negative x points");
+    }
+
+    #[test]
+    fn test_typst_spacing_and_paste_roundtrip() {
+        let mut eng = CalculatorEngine::new();
+
+        // 400 / sqrt(3) -> Typst has required space between 400 and sqrt(3)
+        paste_json(&mut eng, "400/√3");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(copy_text(&st), "400√3/3");
+        assert_eq!(
+            st.get("outputCopyLatex").and_then(|v| v.as_str()),
+            Some(r"\frac{400}{\sqrt{3}} = \frac{400\sqrt{3}}{3}")
+        );
+        assert_eq!(
+            st.get("outputCopyTypst").and_then(|v| v.as_str()),
+            Some("frac(400, sqrt(3)) = frac(400 sqrt(3), 3)")
+        );
+
+        // Paste round-trips of copied plain-text results
+        for (input, expected) in [
+            ("400√3/3", "400√3/3"),
+            ("-400√3/3", "-400√3/3"),
+            ("√2/2", "√2/2"),
+            ("√3/3", "√3/3"),
+            ("√(2/3)", "√6/3"),
+            ("2^10", "1024"),
+            ("1°30′0″", "3/2"),
+        ] {
+            let p = paste_json(&mut eng, input);
+            assert_eq!(
+                p.get("pasteResult").and_then(|r| r.get("ok")).and_then(|v| v.as_bool()),
+                Some(true),
+                "paste failed for {}",
+                input
+            );
+            let st = press(&mut eng, &["key_equals"]);
+            assert_eq!(copy_text(&st), expected, "round-trip mismatch for {}", input);
+        }
+
+        // Complex radical paste round-trip
+        cmd(&mut eng, r#"{"cmd":"set_settings","calcMode":"CMPLX"}"#);
+        paste_json(&mut eng, "1/2+√3/2i");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(copy_text(&st), "1/2+√3/2i");
+
+        // Scientific notation multi-digit exponent paste
+        cmd(&mut eng, r#"{"cmd":"set_settings","calcMode":"COMP","preferDecimals":true}"#);
+        paste_json(&mut eng, "1×10^-12");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(copy_text(&st), "1×10^-12");
+
+        // √x without space
+        cmd(&mut eng, r#"{"cmd":"set_settings","preferDecimals":false}"#);
+        paste_json(&mut eng, "√x = 3");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(sol_exact(&solutions(&st)[0]), "9");
+
+        // Typst multiline equation snippet with trailing single backslash detected as Typst
+        let p = paste_json(&mut eng, "x^(frac(2, 3)) &= 1 \\\nx &= 1");
+        assert_eq!(
+            p.get("pasteResult").and_then(|r| r.get("format")).and_then(|v| v.as_str()),
+            Some("typst")
+        );
+        assert_eq!(
+            p.get("pasteResult").and_then(|r| r.get("ok")).and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn test_allow_denom_radicals_setting() {
+        let mut eng = CalculatorEngine::new();
+
+        // Default is false (rationalized)
+        let st0 = cmd(&mut eng, r#"{"cmd":"get_state"}"#);
+        assert_eq!(
+            st0.get("indicators").and_then(|i| i.get("allowDenomRadicals")).and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        let hv0 = st0.get("historyVersion").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+
+        paste_json(&mut eng, "400/√3");
+        let st_off = press(&mut eng, &["key_equals"]);
+        let idx_400 = st_off.get("history").and_then(|h| h.as_array()).unwrap().len() - 1;
+        assert_eq!(copy_text(&st_off), "400√3/3");
+        let hv1 = st_off.get("historyVersion").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+        assert!(hv1 >= hv0);
+
+        // Toggle ON -> bumps historyVersion and live-updates displayed result + LaTeX + Typst
+        let st_on = cmd(&mut eng, r#"{"cmd":"set_settings","allowDenomRadicals":true}"#);
+        assert_eq!(
+            st_on.get("indicators").and_then(|i| i.get("allowDenomRadicals")).and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let hv2 = st_on.get("historyVersion").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+        assert!(hv2 > hv1, "historyVersion should bump when allowDenomRadicals changes");
+        assert_eq!(copy_text(&st_on), "400/√3");
+        assert_eq!(
+            st_on.get("outputCopyLatex").and_then(|v| v.as_str()),
+            Some(r"\frac{400}{\sqrt{3}} = \frac{400}{\sqrt{3}}")
+        );
+        assert_eq!(
+            st_on.get("outputCopyTypst").and_then(|v| v.as_str()),
+            Some("frac(400, sqrt(3)) = frac(400, sqrt(3))")
+        );
+
+        // Various numeric simplification rules
+        for (input, expected_plain, expected_typst_rhs) in [
+            ("400/√12", "200/√3", "frac(200, sqrt(3))"),
+            ("1/√2", "1/√2", "frac(1, sqrt(2))"),
+            ("tan(30)", "1/√3", "frac(1, sqrt(3))"),
+            ("5/(3√2)", "5/(3√2)", "frac(5, 3 sqrt(2))"),
+            ("1/√8", "1/(2√2)", "frac(1, 2 sqrt(2))"),
+            ("6/√3", "2√3", "2 sqrt(3)"),
+            ("sin(60)", "√3/2", "frac(sqrt(3), 2)"),
+        ] {
+            paste_json(&mut eng, input);
+            let st = press(&mut eng, &["key_equals"]);
+            assert_eq!(copy_text(&st), expected_plain, "plain mismatch for {}", input);
+            let typst = st.get("outputCopyTypst").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(
+                typst.ends_with(expected_typst_rhs),
+                "typst mismatch for {}: got {:?}",
+                input,
+                typst
+            );
+        }
+
+        // Equation roots (real and complex)
+        paste_json(&mut eng, "3x^2 = 1");
+        let st = press(&mut eng, &["key_equals"]);
+        let vals: Vec<&str> = solutions(&st).iter().map(sol_exact).collect();
+        assert_eq!(vals, vec!["-1/√3", "1/√3"]);
+
+        paste_json(&mut eng, "2x^2 + 1 = 0");
+        let st = press(&mut eng, &["key_equals"]);
+        let vals: Vec<&str> = solutions(&st).iter().map(sol_exact).collect();
+        assert_eq!(vals, vec!["1/√2i", "-1/√2i"]);
+
+        // Paste round-trip of denominator-radical plain text
+        cmd(&mut eng, r#"{"cmd":"set_settings","calcMode":"CMPLX"}"#);
+        for (input, expected) in [
+            ("400/√3", "400/√3"),
+            ("5/(3√2)", "5/(3√2)"),
+            ("5/(3√2)i", "5/(3√2)i"),
+        ] {
+            paste_json(&mut eng, input);
+            let st = press(&mut eng, &["key_equals"]);
+            assert_eq!(copy_text(&st), expected, "round-trip mismatch for {}", input);
+        }
+
+        // History insert uses 400 / √3 AST structure when enabled
+        press(&mut eng, &["key_ac"]);
+        let st_ins = cmd(
+            &mut eng,
+            &format!(r#"{{"cmd":"insert_history_result","index":{},"setIndex":0,"solIndex":0}}"#, idx_400),
+        );
+        let input_nodes = st_ins
+            .get("inputSlot")
+            .and_then(|s| s.get("nodes"))
+            .and_then(|n| n.as_array())
+            .unwrap();
+        assert_eq!(input_nodes.len(), 1);
+        assert_eq!(input_nodes[0].get("kind").and_then(|v| v.as_str()), Some("frac"));
+        let den_nodes = input_nodes[0]
+            .get("den")
+            .and_then(|d| d.get("nodes"))
+            .and_then(|n| n.as_array())
+            .unwrap();
+        assert_eq!(den_nodes.len(), 1);
+        assert_eq!(den_nodes[0].get("kind").and_then(|v| v.as_str()), Some("sqrt"));
+    }
+
+    #[test]
+    fn test_eval_table_equation_vertical_lines_and_y_equals() {
+        let mut eng = CalculatorEngine::new();
+
+        // x^2 = 1 solves to vertical lines x = -1 and x = 1 while keeping 3-column table rows
+        paste_json(&mut eng, "x^2 = 1");
+        let tbl = cmd(&mut eng, r#"{"cmd":"eval_table","start":-3,"end":3,"step":1,"plotPoints":241}"#);
+        assert_eq!(tbl.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(tbl.get("isEquation").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(tbl.get("lhsLabel").and_then(|v| v.as_str()), Some("x²"));
+        assert_eq!(tbl.get("rhsLabel").and_then(|v| v.as_str()), Some("1"));
+
+        let curve = tbl.get("curve").and_then(|v| v.as_array()).unwrap();
+        assert!(curve.is_empty(), "equations should emit vertical solutionLines, not curves");
+
+        let table = tbl.get("table").and_then(|v| v.as_array()).unwrap();
+        let row_at_2 = table.iter().find(|r| (r.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) - 2.0).abs() < 1e-9).unwrap();
+        approx_eq(row_at_2.get("y").and_then(|v| v.as_f64()).unwrap(), 4.0, 1e-9);
+        assert_eq!(row_at_2.get("valid2").and_then(|v| v.as_bool()), Some(true));
+        approx_eq(row_at_2.get("y2").and_then(|v| v.as_f64()).unwrap(), 1.0, 1e-9);
+
+        let roots = tbl.get("roots").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(roots.len(), 2);
+        approx_eq(roots[0].as_f64().unwrap(), -1.0, 1e-6);
+        approx_eq(roots[1].as_f64().unwrap(), 1.0, 1e-6);
+
+        let lines = tbl.get("solutionLines").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(lines.len(), 2);
+        approx_eq(lines[0].get("x").and_then(|v| v.as_f64()).unwrap(), -1.0, 1e-6);
+        assert_eq!(lines[0].get("label").and_then(|v| v.as_str()), Some("-1"));
+        approx_eq(lines[1].get("x").and_then(|v| v.as_f64()).unwrap(), 1.0, 1e-6);
+        assert_eq!(lines[1].get("label").and_then(|v| v.as_str()), Some("1"));
+
+        // x^(2/3) = 1 -> both x = -1 and x = 1
+        paste_json(&mut eng, "x^(2/3) = 1");
+        let tbl_rat = cmd(&mut eng, r#"{"cmd":"eval_table","start":-5,"end":5,"step":1,"plotPoints":200}"#);
+        let lines_rat = tbl_rat.get("solutionLines").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(lines_rat.len(), 2);
+        assert_eq!(lines_rat[0].get("label").and_then(|v| v.as_str()), Some("-1"));
+        assert_eq!(lines_rat[1].get("label").and_then(|v| v.as_str()), Some("1"));
+
+        // Tangent double root (x - 1)^2 = 0 -> x = 1 caught by solver
+        paste_json(&mut eng, "(x - 1)^2 = 0");
+        let tbl_dbl = cmd(&mut eng, r#"{"cmd":"eval_table","start":-5,"end":5,"step":1,"plotPoints":120}"#);
+        let lines_dbl = tbl_dbl.get("solutionLines").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(lines_dbl.len(), 1);
+        approx_eq(lines_dbl[0].get("x").and_then(|v| v.as_f64()).unwrap(), 1.0, 1e-6);
+        assert_eq!(lines_dbl[0].get("label").and_then(|v| v.as_str()), Some("1"));
+
+        // Out-of-window solutions: x^2 = 100 on [-5, 5] still returns [-10, 10] for UI auto-framing
+        paste_json(&mut eng, "x^2 = 100");
+        let tbl_wide = cmd(&mut eng, r#"{"cmd":"eval_table","start":-5,"end":5,"step":1,"plotPoints":120}"#);
+        let lines_wide = tbl_wide.get("solutionLines").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(lines_wide.len(), 2);
+        assert_eq!(lines_wide[0].get("label").and_then(|v| v.as_str()), Some("-10"));
+        assert_eq!(lines_wide[1].get("label").and_then(|v| v.as_str()), Some("10"));
+
+        // Complex-only equation: x^2 = -1 -> no real lines, non-empty complex note
+        paste_json(&mut eng, "x^2 = -1");
+        let tbl_cx = cmd(&mut eng, r#"{"cmd":"eval_table","start":-5,"end":5,"step":1,"plotPoints":120}"#);
+        let lines_cx = tbl_cx.get("solutionLines").and_then(|v| v.as_array()).unwrap();
+        assert!(lines_cx.is_empty());
+        let note_cx = tbl_cx.get("solutionNote").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(note_cx.to_lowercase().contains("complej"), "expected complex note, got {:?}", note_cx);
+
+        // allowDenomRadicals reflected in solutionLines labels: 3x^2 = 1 -> -1/√3, 1/√3
+        cmd(&mut eng, r#"{"cmd":"set_settings","allowDenomRadicals":true}"#);
+        paste_json(&mut eng, "3x^2 = 1");
+        let tbl_rad = cmd(&mut eng, r#"{"cmd":"eval_table","start":-3,"end":3,"step":1,"plotPoints":120}"#);
+        let lines_rad = tbl_rad.get("solutionLines").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(lines_rad.len(), 2);
+        assert_eq!(lines_rad[0].get("label").and_then(|v| v.as_str()), Some("-1/√3"));
+        assert_eq!(lines_rad[1].get("label").and_then(|v| v.as_str()), Some("1/√3"));
+
+        // Explicit y = x^2 plots single curve y = x² (not -x²)
+        paste_json(&mut eng, "y = x^2");
+        let tbl_y = cmd(&mut eng, r#"{"cmd":"eval_table","start":-2,"end":2,"step":1,"plotPoints":101}"#);
+        assert_eq!(tbl_y.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(tbl_y.get("isEquation").and_then(|v| v.as_bool()), Some(false));
+        let c_y = tbl_y.get("curve").and_then(|v| v.as_array()).unwrap();
+        let l_y = tbl_y.get("solutionLines").and_then(|v| v.as_array()).unwrap();
+        assert!(l_y.is_empty());
+        let y_at_2 = c_y.last().unwrap().get("y").and_then(|v| v.as_f64()).unwrap();
+        approx_eq(y_at_2, 4.0, 1e-9);
     }
 }
