@@ -2,6 +2,13 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
+## [3.3.2]
+
+- **Potencias racionales con denominador impar**: ecuaciones como `x^(2/3) = 1` devuelven ahora ambas soluciones reales (`x = -1` y `x = 1`), conservando la rama compleja en modo `CMPLX` (p. ej. `(-1)^(3/2) = -i`).
+- **Gráficas de ecuaciones como rectas solución**: al graficar una ecuación (`x^2 = 1`, `x^(2/3) = 1`, etc.), la app resuelve la ecuación y dibuja rectas verticales en cada solución real (estilo Desmos/GeoGebra) con etiquetas escalonadas, puntos dorados sobre el eje X, auto-encuadre, imán en modo `Trazar` y aviso cuando no hay soluciones reales, manteniendo la tabla de 3 columnas (`x | LHS | RHS`) resaltando las filas coincidentes y la curva única para `y = f(x)`.
+- **Ajuste «Raíces en el denominador»**: nueva opción persistente en Ajustes (desactivada por defecto) para simplificar fracciones radicales puras dejando la raíz en el denominador (p. ej. `400/√3` o `5/(3√2)`), actualizando en vivo pantalla, historial, variables, exportaciones y etiquetas de soluciones.
+- **Copiado en Typst y pegado de texto normal**: corregido el espaciado entre coeficientes y raíces al copiar en Typst (`frac(400 sqrt(3), 3)`) y el pegado de resultados en texto plano (`400√3/3`, `√x`, exponentes de varios dígitos como `1×10^-12`, notación sexagesimal y sistemas multilínea en Typst).
+
 ## [3.3.1]
 
 - **Vibración háptica fiable en Android 7–16**: uso explícito de `VibrationAttributes.USAGE_MEDIA` (Android 13+) y `AudioAttributes.USAGE_MEDIA` (Android 7–12) para evitar que pulsos cortos se silencien cuando la respuesta táctil del sistema está desactivada o el móvil está en silencio; primitivas HD (`PRIMITIVE_CLICK` / `PRIMITIVE_TICK`) en Android 12+, pulsos `createOneShot` calibrados, fallback a `VIBRATOR_SERVICE` y vista previa única al elegir `Suave | Media | Fuerte`.
