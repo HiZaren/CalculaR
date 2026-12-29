@@ -506,3 +506,27 @@ pub fn get_physical_const(number: u8) -> Option<&'static PhysicalConst> {
         None
     }
 }
+
+/// Folds common Latin accents/diacritics and lowercases ASCII/Unicode letters for search matching.
+pub fn ascii_fold_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let mapped = match ch {
+            'Á' | 'À' | 'Ä' | 'Â' | 'Ã' | 'Å' | 'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
+            'É' | 'È' | 'Ë' | 'Ê' | 'é' | 'è' | 'ë' | 'ê' => 'e',
+            'Í' | 'Ì' | 'Ï' | 'Î' | 'í' | 'ì' | 'ï' | 'î' => 'i',
+            'Ó' | 'Ò' | 'Ö' | 'Ô' | 'Õ' | 'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+            'Ú' | 'Ù' | 'Ü' | 'Û' | 'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'Ñ' | 'ñ' => 'n',
+            'Ç' | 'ç' => 'c',
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+                continue;
+            }
+        };
+        out.push(mapped);
+    }
+    out
+}

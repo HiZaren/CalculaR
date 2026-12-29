@@ -1,21 +1,24 @@
 //! Minimal zero-dependency JNI FFI bridge (`jni_sys`) and C-ABI exports for
 //! `com.calcular.app.RustEngine`.
 //!
-//! Thread-safe handle wrapping `CalculatorEngine` in a `Mutex` alongside a lock-free
-//! `Arc<AtomicBool>` cancellation flag so in-flight evaluations/solves can be
-//! cancelled immediately from another thread without blocking on the engine lock.
+//! Thread-safe handle table mapping opaque generational `jlong` IDs to
+//! `Arc<NativeHandle>` so `nativeDestroy` is non-blocking and stale/double-destroyed
+//! handles cannot cause use-after-free. In-flight evaluations/solves are cancelled
+//! lock-free via a monotonic `AtomicU64` epoch counter.
 //!
 //! Vtable offsets match standard JNI 1.6 / Android NDK `jni.h`:
 //!   167: NewStringUTF
 //!   169: GetStringUTFChars
 //!   170: ReleaseStringUTFChars
+//!   228: ExceptionCheck
 
 #![allow(non_camel_case_types, non_snake_case)]
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::engine::CalculatorEngine;
 
@@ -35,11 +38,83 @@ pub struct JNINativeInterface {
         unsafe extern "C" fn(env: *mut JNIEnv, s: jstring, is_copy: *mut jboolean) -> *const c_char,
     pub ReleaseStringUTFChars:
         unsafe extern "C" fn(env: *mut JNIEnv, s: jstring, chars: *const c_char),
+    pub _pad2: [*const c_void; 57],
+    pub ExceptionCheck: Option<unsafe extern "C" fn(env: *mut JNIEnv) -> jboolean>,
 }
+
+const _: () = {
+    let p = std::mem::size_of::<*const c_void>();
+    assert!(std::mem::offset_of!(JNINativeInterface, NewStringUTF) == 167 * p);
+    assert!(std::mem::offset_of!(JNINativeInterface, GetStringUTFChars) == 169 * p);
+    assert!(std::mem::offset_of!(JNINativeInterface, ReleaseStringUTFChars) == 170 * p);
+    assert!(std::mem::offset_of!(JNINativeInterface, ExceptionCheck) == 228 * p);
+};
 
 struct NativeHandle {
     engine: Mutex<CalculatorEngine>,
-    cancel: Arc<AtomicBool>,
+    cancel_epoch: Arc<AtomicU64>,
+}
+
+struct HandleTable {
+    next_id: i64,
+    entries: HashMap<i64, Arc<NativeHandle>>,
+}
+
+impl HandleTable {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, handle: Arc<NativeHandle>) -> jlong {
+        let mut id = self.next_id;
+        if id <= 0 {
+            id = 1;
+        }
+        while self.entries.contains_key(&id) {
+            id = id.wrapping_add(1);
+            if id <= 0 {
+                id = 1;
+            }
+        }
+        self.next_id = id.wrapping_add(1);
+        if self.next_id <= 0 {
+            self.next_id = 1;
+        }
+        self.entries.insert(id, handle);
+        id
+    }
+
+    fn get(&self, id: jlong) -> Option<Arc<NativeHandle>> {
+        if id <= 0 {
+            return None;
+        }
+        self.entries.get(&id).cloned()
+    }
+
+    fn remove(&mut self, id: jlong) -> Option<Arc<NativeHandle>> {
+        if id <= 0 {
+            return None;
+        }
+        self.entries.remove(&id)
+    }
+}
+
+fn handle_table() -> &'static Mutex<HandleTable> {
+    static TABLE: OnceLock<Mutex<HandleTable>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HandleTable::new()))
+}
+
+fn lookup_handle(id: jlong) -> Option<Arc<NativeHandle>> {
+    if id <= 0 {
+        return None;
+    }
+    handle_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
 }
 
 /// Converts a Rust UTF-8 string into an Android ART Modified UTF-8 `CString`:
@@ -70,7 +145,13 @@ pub fn rust_str_to_mutf8_cstring(s: &str) -> CString {
     CString::new(out).unwrap_or_default()
 }
 
+#[inline]
+fn is_cont(b: u8) -> bool {
+    (b & 0xC0) == 0x80
+}
+
 /// Decodes Android ART Modified UTF-8 bytes (without trailing NUL) into a Rust `String`.
+/// Validates continuation bytes and emits U+FFFD for malformed sequences or unpaired surrogates.
 pub fn mutf8_bytes_to_rust_string(bytes: &[u8]) -> String {
     // Fast path: pure valid UTF-8 with no 0xC0 0x80 or CESU-8 surrogates
     if let Ok(s) = std::str::from_utf8(bytes) {
@@ -84,36 +165,61 @@ pub fn mutf8_bytes_to_rust_string(bytes: &[u8]) -> String {
         if b0 < 0x80 {
             out.push(b0 as char);
             i += 1;
-        } else if (b0 & 0xE0) == 0xC0 && i + 1 < bytes.len() {
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < bytes.len() && is_cont(bytes[i + 1]) {
             let b1 = bytes[i + 1];
             let cp = (((b0 & 0x1F) as u32) << 6) | ((b1 & 0x3F) as u32);
             if let Some(ch) = char::from_u32(cp) {
                 out.push(ch);
+            } else {
+                out.push('\u{FFFD}');
             }
             i += 2;
-        } else if (b0 & 0xF0) == 0xE0 && i + 2 < bytes.len() {
+        } else if (b0 & 0xF0) == 0xE0
+            && i + 2 < bytes.len()
+            && is_cont(bytes[i + 1])
+            && is_cont(bytes[i + 2])
+        {
             let b1 = bytes[i + 1];
             let b2 = bytes[i + 2];
             let u1 = (((b0 & 0x0F) as u32) << 12)
                 | (((b1 & 0x3F) as u32) << 6)
                 | ((b2 & 0x3F) as u32);
             // Check for surrogate pair (6-byte MUTF-8 sequence)
-            if (0xD800..=0xDBFF).contains(&u1) && i + 5 < bytes.len() && (bytes[i + 3] & 0xF0) == 0xE0
-            {
-                let u2 = (((bytes[i + 3] & 0x0F) as u32) << 12)
-                    | (((bytes[i + 4] & 0x3F) as u32) << 6)
-                    | ((bytes[i + 5] & 0x3F) as u32);
-                if (0xDC00..=0xDFFF).contains(&u2) {
-                    let cp = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00));
-                    if let Some(ch) = char::from_u32(cp) {
-                        out.push(ch);
+            if (0xD800..=0xDBFF).contains(&u1) {
+                if i + 5 < bytes.len()
+                    && (bytes[i + 3] & 0xF0) == 0xE0
+                    && is_cont(bytes[i + 4])
+                    && is_cont(bytes[i + 5])
+                {
+                    let u2 = (((bytes[i + 3] & 0x0F) as u32) << 12)
+                        | (((bytes[i + 4] & 0x3F) as u32) << 6)
+                        | ((bytes[i + 5] & 0x3F) as u32);
+                    if (0xDC00..=0xDFFF).contains(&u2) {
+                        let cp = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00));
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                        } else {
+                            out.push('\u{FFFD}');
+                        }
+                        i += 6;
+                        continue;
                     }
-                    i += 6;
-                    continue;
                 }
+                // Unpaired high surrogate
+                out.push('\u{FFFD}');
+                i += 3;
+                continue;
+            }
+            if (0xDC00..=0xDFFF).contains(&u1) {
+                // Unpaired low surrogate
+                out.push('\u{FFFD}');
+                i += 3;
+                continue;
             }
             if let Some(ch) = char::from_u32(u1) {
                 out.push(ch);
+            } else {
+                out.push('\u{FFFD}');
             }
             i += 3;
         } else {
@@ -124,19 +230,25 @@ pub fn mutf8_bytes_to_rust_string(bytes: &[u8]) -> String {
     out
 }
 
-unsafe fn jstring_to_string(env: *mut JNIEnv, js: jstring) -> String {
+unsafe fn jstring_to_string(env: *mut JNIEnv, js: jstring) -> Option<String> {
     if env.is_null() || (*env).is_null() || js.is_null() {
-        return String::new();
+        return Some(String::new());
     }
     let vtable = &**env;
     let raw = (vtable.GetStringUTFChars)(env, js, ptr::null_mut());
     if raw.is_null() {
-        return String::new();
+        // Pending OutOfMemoryError or JNI error: return None so caller aborts cleanly
+        return None;
     }
     let bytes = CStr::from_ptr(raw).to_bytes();
     let result = mutf8_bytes_to_rust_string(bytes);
     (vtable.ReleaseStringUTFChars)(env, js, raw);
-    result
+    if let Some(check_exc) = vtable.ExceptionCheck {
+        if check_exc(env) != 0 {
+            return None;
+        }
+    }
+    Some(result)
 }
 
 unsafe fn string_to_jstring(env: *mut JNIEnv, s: &str) -> jstring {
@@ -155,69 +267,84 @@ pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeCreate(
     _env: *mut JNIEnv,
     _class: jobject,
 ) -> jlong {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let engine = CalculatorEngine::with_cancel_flag(Arc::clone(&cancel));
-    let handle = Box::new(NativeHandle {
+    let cancel_epoch = Arc::new(AtomicU64::new(0));
+    let engine = CalculatorEngine::with_cancel_epoch(Arc::clone(&cancel_epoch));
+    let handle = Arc::new(NativeHandle {
         engine: Mutex::new(engine),
-        cancel,
+        cancel_epoch,
     });
-    Box::into_raw(handle) as usize as jlong
+    handle_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle)
 }
 
+/// Non-blocking destroy: cancels the handle's epoch and removes it from the handle table.
+/// Any in-flight JNI call holding an `Arc<NativeHandle>` finishes safely without UAF.
+///
 /// # Safety
-/// `handle` must be a valid pointer returned by `nativeCreate` (or 0) and not previously destroyed.
+/// Must be called via JNI. Passing 0 or an already-destroyed ID is a safe no-op.
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeDestroy(
     _env: *mut JNIEnv,
     _class: jobject,
     handle: jlong,
 ) {
-    if handle != 0 {
-        let ptr = (handle as usize) as *mut NativeHandle;
-        (*ptr).cancel.store(true, Ordering::Relaxed);
-        drop(Box::from_raw(ptr));
+    let removed = handle_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(handle);
+    if let Some(h) = removed {
+        h.cancel_epoch.fetch_add(1, Ordering::Release);
     }
 }
 
 /// Signals immediate cancellation to any in-flight evaluation or equation/system solve
-/// WITHOUT acquiring the engine mutex.
+/// WITHOUT acquiring the engine mutex, returning the new monotonic cancel epoch.
 ///
 /// # Safety
-/// `handle` must be a live handle returned by `nativeCreate` (or 0).
+/// Must be called via JNI. Passing 0 or a stale ID safely returns 0.
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeCancel(
     _env: *mut JNIEnv,
     _class: jobject,
     handle: jlong,
-) {
-    if handle != 0 {
-        let h = &*((handle as usize) as *const NativeHandle);
-        h.cancel.store(true, Ordering::Relaxed);
-    }
+) -> jlong {
+    let Some(h) = lookup_handle(handle) else {
+        return 0;
+    };
+    (h.cancel_epoch.fetch_add(1, Ordering::Release).wrapping_add(1)) as jlong
 }
 
 /// # Safety
-/// Must be called via JNI with a live `handle` (or 0) and valid `env`/`key_code`.
+/// Must be called via JNI with valid `env`/`key_code`. `expected_epoch < 0` uses current epoch.
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeHandleKey(
     env: *mut JNIEnv,
     _class: jobject,
     handle: jlong,
     key_code: jstring,
+    expected_epoch: jlong,
 ) -> jstring {
-    if handle == 0 {
+    let Some(h) = lookup_handle(handle) else {
         return string_to_jstring(env, "");
-    }
-    let h = &*((handle as usize) as *const NativeHandle);
-    let key = jstring_to_string(env, key_code);
+    };
+    let Some(key) = jstring_to_string(env, key_code) else {
+        return ptr::null_mut();
+    };
     let mut engine = h.engine.lock().unwrap_or_else(|e| e.into_inner());
-    h.cancel.store(false, Ordering::Relaxed);
+    let epoch = if expected_epoch < 0 {
+        h.cancel_epoch.load(Ordering::Acquire)
+    } else {
+        expected_epoch as u64
+    };
+    engine.set_active_cancel_epoch(epoch);
     let json = engine.handle_key(&key);
     string_to_jstring(env, &json)
 }
 
 /// # Safety
-/// Must be called via JNI with a live `handle` (or 0) and valid `env`.
+/// Must be called via JNI with valid `env`. `expected_epoch < 0` uses current epoch.
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeSetCursor(
     env: *mut JNIEnv,
@@ -225,33 +352,45 @@ pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeSetCursor(
     handle: jlong,
     slot_id: jint,
     offset: jint,
+    expected_epoch: jlong,
 ) -> jstring {
-    if handle == 0 {
+    let Some(h) = lookup_handle(handle) else {
         return string_to_jstring(env, "");
-    }
-    let h = &*((handle as usize) as *const NativeHandle);
+    };
     let mut engine = h.engine.lock().unwrap_or_else(|e| e.into_inner());
-    h.cancel.store(false, Ordering::Relaxed);
+    let epoch = if expected_epoch < 0 {
+        h.cancel_epoch.load(Ordering::Acquire)
+    } else {
+        expected_epoch as u64
+    };
+    engine.set_active_cancel_epoch(epoch);
     let json = engine.set_cursor(slot_id, offset);
     string_to_jstring(env, &json)
 }
 
 /// # Safety
-/// Must be called via JNI with a live `handle` (or 0) and valid `env`/`cmd_json`.
+/// Must be called via JNI with valid `env`/`cmd_json`. `expected_epoch < 0` uses current epoch.
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeDispatchCommand(
     env: *mut JNIEnv,
     _class: jobject,
     handle: jlong,
     cmd_json: jstring,
+    expected_epoch: jlong,
 ) -> jstring {
-    if handle == 0 {
+    let Some(h) = lookup_handle(handle) else {
         return string_to_jstring(env, "");
-    }
-    let h = &*((handle as usize) as *const NativeHandle);
-    let cmd = jstring_to_string(env, cmd_json);
+    };
+    let Some(cmd) = jstring_to_string(env, cmd_json) else {
+        return ptr::null_mut();
+    };
     let mut engine = h.engine.lock().unwrap_or_else(|e| e.into_inner());
-    h.cancel.store(false, Ordering::Relaxed);
+    let epoch = if expected_epoch < 0 {
+        h.cancel_epoch.load(Ordering::Acquire)
+    } else {
+        expected_epoch as u64
+    };
+    engine.set_active_cancel_epoch(epoch);
     let json = engine.dispatch_command(&cmd);
     string_to_jstring(env, &json)
 }

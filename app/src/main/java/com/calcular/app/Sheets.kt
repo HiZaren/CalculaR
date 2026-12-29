@@ -71,8 +71,10 @@ class PurpleToggleSwitch(context: Context) : View(context) {
 
     fun setChecked(checked: Boolean, animate: Boolean = false) {
         if (isChecked == checked && !animate) {
-            progress = if (checked) 1f else 0f
-            invalidate()
+            if (animator?.isRunning != true) {
+                progress = if (checked) 1f else 0f
+                invalidate()
+            }
             return
         }
         isChecked = checked
@@ -351,6 +353,8 @@ abstract class BaseBottomSheet(context: Context) : FrameLayout(context) {
     protected val panel: LinearLayout
     protected val handleView: View
     protected var bottomInsetPx: Int = 0
+    protected var leftInsetPx: Int = 0
+    protected var rightInsetPx: Int = 0
 
     var isOpen: Boolean = false
         private set
@@ -397,13 +401,27 @@ abstract class BaseBottomSheet(context: Context) : FrameLayout(context) {
         handleView.background = Theme.roundedDrawable(Theme.CARD_BORDER, dp(3f))
     }
 
-    fun applyBottomInset(insetPx: Int) {
-        if (bottomInsetPx != insetPx) {
-            bottomInsetPx = insetPx
-            panel.setPadding(dpInt(16f), dpInt(10f), dpInt(16f), dpInt(16f) + insetPx)
-            onBottomInsetChanged(insetPx)
-            onViewportChanged(width, height, bottomInsetPx)
+    fun applyInsets(leftPx: Int, rightPx: Int, bottomPx: Int) {
+        val bottomChanged = bottomInsetPx != bottomPx
+        val horizChanged = leftInsetPx != leftPx || rightInsetPx != rightPx
+        if (!bottomChanged && !horizChanged) return
+        leftInsetPx = leftPx
+        rightInsetPx = rightPx
+        bottomInsetPx = bottomPx
+        panel.setPadding(
+            dpInt(16f) + leftInsetPx,
+            dpInt(10f),
+            dpInt(16f) + rightInsetPx,
+            dpInt(16f) + bottomInsetPx
+        )
+        if (bottomChanged) {
+            onBottomInsetChanged(bottomInsetPx)
         }
+        onViewportChanged(width, height, bottomInsetPx)
+    }
+
+    fun applyBottomInset(insetPx: Int) {
+        applyInsets(leftInsetPx, rightInsetPx, insetPx)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -498,16 +516,15 @@ internal class MaxHeightScrollView(
 }
 
 /**
- * Variables & Memory Sheet (`A–F, X, Y, M`):
+ * Variables & Memory Sheet (`A–F, x, y, M`):
  * Tap to insert, `Guardar` (STO) to store active result/solution/Ans,
- * `M+` / `M−` on `M`, and `Limpiar` on `X` (plus any defined variable).
+ * and `Limpiar` on `x` (plus any defined variable).
  */
 class VariablesSheetView(context: Context) : BaseBottomSheet(context) {
 
     var onInsertVar: ((String) -> Unit)? = null
     var onStoreVar: ((String) -> Unit)? = null
     var onClearVar: ((String) -> Unit)? = null
-    var onMemOp: ((String) -> Unit)? = null
 
     private val titleTv: TextView
     private val subtitleTv: TextView
@@ -623,8 +640,8 @@ class VariablesSheetView(context: Context) : BaseBottomSheet(context) {
         }
 
         val badge = TextView(context).apply {
-            text = if (isX) "x" else item.name
-            typeface = if (isX) AppFonts.monoItalic else AppFonts.monoBold
+            text = item.displayLabel
+            typeface = if (item.isItalic) AppFonts.monoItalic else AppFonts.monoBold
             setTextColor(if (isX) Theme.X_KEY_TEXT else Theme.ACCENT_PURPLE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
             gravity = Gravity.CENTER
@@ -797,6 +814,14 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
             setOnFocusChangeListener { _, hasFocus ->
                 styleSearchBox(hasFocus)
             }
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+                    hideKeyboard()
+                    true
+                } else {
+                    false
+                }
+            }
         }
 
         clearSearchBtn = TextView(context).apply {
@@ -912,9 +937,11 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
         cardHolders.clear()
         for (item in currentItems) {
             val card = createConstantCard(item)
-            val haystack = normalizeQuery(
-                "${item.number} ${item.symbol} ${item.text}${item.sub} ${item.asciiAlias} ${item.name} ${item.displayValueAndUnit}"
-            )
+            val haystack = item.searchHaystack.ifEmpty {
+                normalizeQuery(
+                    "${item.number} ${item.symbol} ${item.text}${item.sub} ${item.asciiAlias} ${item.name} ${item.displayValueAndUnit}"
+                )
+            }
             cardHolders.add(ConstantCardHolder(item, haystack, card))
             listContainer.addView(
                 card,
@@ -1017,7 +1044,7 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
     var onSelectHistory: ((index: Int) -> Unit)? = null
     var onInsertHistoryResult: ((index: Int, setIndex: Int, solIndex: Int) -> Unit)? = null
     var onCopyText: ((String) -> Unit)? = null
-    var onLongPressCopy: ((plain: String, latex: String, typst: String) -> Unit)? = null
+    var onLongPressCopy: ((index: Int, plain: String, latex: String, typst: String) -> Unit)? = null
     var onClearHistory: (() -> Unit)? = null
 
     private val titleTv: TextView
@@ -1252,10 +1279,10 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
         val hasCopy = item.outputCopyText.isNotEmpty() || res.copyLatex.isNotEmpty() || res.copyTypst.isNotEmpty()
         if (hasCopy) {
             val copyPlain = item.outputCopyText.ifEmpty { statusMsg }
-            val copyLatex = item.outputCopyLatex.ifEmpty { res.copyLatex.ifEmpty { copyPlain } }
-            val copyTypst = item.outputCopyTypst.ifEmpty { res.copyTypst.ifEmpty { copyPlain } }
+            val copyLatex = item.outputCopyLatex.ifEmpty { res.copyLatex }
+            val copyTypst = item.outputCopyTypst.ifEmpty { res.copyTypst }
             bottomRow.addView(
-                makeCopyChip(copyPlain, copyLatex, copyTypst),
+                makeCopyChip(item.index, copyPlain, copyLatex, copyTypst),
                 LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                     rightMargin = dpInt(10f)
                 }
@@ -1384,7 +1411,7 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
             badgeRow.addView(eqTag)
 
             if (item.solutionNote.isNotEmpty()) {
-                val isComplex = item.solutions.any { it.isComplex } || item.solutionNote.contains("complej", ignoreCase = true)
+                val isComplex = item.hasComplexSolutions
                 val noteTag = TextView(context).apply {
                     text = item.solutionNote
                     typeface = AppFonts.sansSemiBold
@@ -1468,9 +1495,10 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
             if (item.outputCopyText.isNotEmpty()) {
                 bottomRow.addView(
                     makeCopyChip(
+                        item.index,
                         item.outputCopyText,
-                        item.outputCopyLatex.ifEmpty { item.outputCopyText },
-                        item.outputCopyTypst.ifEmpty { item.outputCopyText }
+                        item.outputCopyLatex,
+                        item.outputCopyTypst
                     ),
                     LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                         rightMargin = dpInt(10f)
@@ -1487,9 +1515,10 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
             if (item.outputCopyText.isNotEmpty()) {
                 bottomRow.addView(
                     makeCopyChip(
+                        item.index,
                         item.outputCopyText,
-                        item.outputCopyLatex.ifEmpty { item.outputCopyText },
-                        item.outputCopyTypst.ifEmpty { item.outputCopyText }
+                        item.outputCopyLatex,
+                        item.outputCopyTypst
                     ),
                     LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                         rightMargin = dpInt(6f)
@@ -1562,7 +1591,7 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
         }
     }
 
-    private fun makeCopyChip(plain: String, latex: String, typst: String): TextView = TextView(context).apply {
+    private fun makeCopyChip(index: Int, plain: String, latex: String, typst: String): TextView = TextView(context).apply {
         text = "Copiar"
         typeface = AppFonts.sansSemiBold
         setTextColor(Theme.ACCENT_PURPLE)
@@ -1577,7 +1606,7 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
         }
         setOnLongClickListener {
             Theme.performHaptic(this, HapticFeedbackConstants.LONG_PRESS)
-            onLongPressCopy?.invoke(plain, latex, typst)
+            onLongPressCopy?.invoke(index, plain, latex, typst)
             true
         }
     }
@@ -1979,18 +2008,24 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
         val sep = ind.decimalSeparator
         stylePill(autoPill, ind.roundingMode == "Norm_2")
         stylePill(sciPill, ind.roundingMode == "Norm_1")
-        val fixDigits = if (isFix) ind.roundingMode.removePrefix("Fix_").toIntOrNull() ?: 2 else -1
+        val fixDigits = if (isFix) {
+            if (ind.fixDigits in 0..9) ind.fixDigits else ind.roundingMode.removePrefix("Fix_").toIntOrNull() ?: 2
+        } else {
+            -1
+        }
         fixPill.text = if (isFix) "Fijo $fixDigits" else "Fijo"
         stylePill(fixPill, isFix)
 
-        roundingDescText.text = when {
-            ind.roundingMode == "Norm_2" ->
-                "Automático (Norm 2): muestra decimales normales hasta 10⁻⁹ y solo usa ×10ⁿ en números extremos.\nEj: 0${sep}005 → 0${sep}005"
-            ind.roundingMode == "Norm_1" ->
-                "Científico pronto (Norm 1): pasa a notación científica cuando el número es menor que 0${sep}01.\nEj: 0${sep}005 → 5×10⁻³"
-            else -> {
-                val samplePi = String.format(Locale.US, "%.${fixDigits.coerceIn(0, 9)}f", Math.PI).replace(".", sep)
-                "Decimales fijos (Fix $fixDigits): redondea siempre a $fixDigits decimales.\nEj: π → $samplePi"
+        roundingDescText.text = ind.roundingPreview.ifEmpty {
+            when {
+                ind.roundingMode == "Norm_2" ->
+                    "Automático (Norm 2): muestra decimales normales hasta 10⁻⁹ y solo usa ×10ⁿ en números extremos.\nEj: 0${sep}005 → 0${sep}005"
+                ind.roundingMode == "Norm_1" ->
+                    "Científico pronto (Norm 1): pasa a notación científica cuando el número es menor que 0${sep}01.\nEj: 0${sep}005 → 5×10⁻³"
+                else -> {
+                    val samplePi = String.format(Locale.US, "%.${fixDigits.coerceIn(0, 9)}f", Math.PI).replace(".", sep)
+                    "Decimales fijos (Fix $fixDigits): redondea siempre a $fixDigits decimales.\nEj: π → $samplePi"
+                }
             }
         }
 

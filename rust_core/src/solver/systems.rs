@@ -5,7 +5,6 @@
 //! and compact JSON serialization for history / session persistence.
 
 use std::cell::Cell;
-use std::cmp::Ordering;
 
 use crate::ast::{Node, Slot, VarKind};
 use crate::complex::{Complex, MathError};
@@ -16,7 +15,9 @@ use crate::json::{JsonValue, JsonWriter};
 use super::numeric::expr_has_heavy_op;
 use super::poly::{eval_const_exact_rat, solve_poly_f64, solve_poly_rat};
 use super::rat::{affine_symbolic_root, sqrt_rat_symbolic, sym_as_rat, PolyRat, Rat};
-use super::{solve_1d_expr, SolvedRoot, SymbolicRoot, SystemSolutionSet, SystemSolveOutput};
+use super::{
+    solve_1d_expr, EquationStatus, SolvedRoot, SymbolicRoot, SystemSolutionSet, SystemSolveOutput,
+};
 
 const MAX_EVALS_2D: usize = 25_000;
 const MAX_EVALS_2D_HEAVY: usize = 1_500;
@@ -31,6 +32,7 @@ impl SystemSolveOutput {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn write_json(
         &self,
         w: &mut JsonWriter,
@@ -39,11 +41,16 @@ impl SystemSolveOutput {
         rounding: RoundingMode,
         decimal_sep: &str,
         allow_denom_radicals: bool,
+        include_copy_exports: bool,
     ) {
-        let copy_latex =
-            format_system_copy_latex(equations, self, use_exact, rounding, allow_denom_radicals);
-        let copy_typst =
-            format_system_copy_typst(equations, self, use_exact, rounding, allow_denom_radicals);
+        let (copy_latex, copy_typst) = if include_copy_exports {
+            (
+                format_system_copy_latex(equations, self, use_exact, rounding, allow_denom_radicals),
+                format_system_copy_typst(equations, self, use_exact, rounding, allow_denom_radicals),
+            )
+        } else {
+            (String::new(), String::new())
+        };
         w.obj(|w, first| {
             w.field_str("status", &self.status, first);
             w.field_str("message", &self.message, first);
@@ -136,7 +143,7 @@ fn collect_expr_unknowns(expr: &Expr, present: &mut [bool; 4]) {
                 }
             }
         }
-        Expr::Neg(a) | Expr::Factorial(a) | Expr::Func(_, a) | Expr::Abs(a) => {
+        Expr::Neg(a) | Expr::Sqrt(a) | Expr::Factorial(a) | Expr::Func(_, a) | Expr::Abs(a) => {
             collect_expr_unknowns(a, present);
         }
         Expr::Add(a, b)
@@ -186,7 +193,7 @@ fn expr_has_any_unknown(expr: &Expr, unknowns: &[VarKind]) -> bool {
     match expr {
         Expr::Num(_) | Expr::Lit { .. } | Expr::Const(_) => false,
         Expr::Var(v) => unknowns.contains(v),
-        Expr::Neg(a) | Expr::Factorial(a) | Expr::Func(_, a) | Expr::Abs(a) => {
+        Expr::Neg(a) | Expr::Sqrt(a) | Expr::Factorial(a) | Expr::Func(_, a) | Expr::Abs(a) => {
             expr_has_any_unknown(a, unknowns)
         }
         Expr::Add(a, b)
@@ -219,7 +226,7 @@ fn expr_has_any_unknown(expr: &Expr, unknowns: &[VarKind]) -> bool {
 fn expr_has_binder_free_unknown(expr: &Expr, unknowns: &[VarKind]) -> bool {
     match expr {
         Expr::Num(_) | Expr::Lit { .. } | Expr::Const(_) | Expr::Var(_) => false,
-        Expr::Neg(a) | Expr::Factorial(a) | Expr::Func(_, a) | Expr::Abs(a) => {
+        Expr::Neg(a) | Expr::Sqrt(a) | Expr::Factorial(a) | Expr::Func(_, a) | Expr::Abs(a) => {
             expr_has_binder_free_unknown(a, unknowns)
         }
         Expr::Add(a, b)
@@ -414,6 +421,7 @@ fn extract_affine_rat(
         | Expr::Ncr(_, _)
         | Expr::Npr(_, _)
         | Expr::Polar(_, _)
+        | Expr::Sqrt(_)
         | Expr::NthRoot(_, _)
         | Expr::LogN(_, _)
         | Expr::Abs(_)
@@ -448,7 +456,7 @@ impl AffineF64 {
     }
 
     fn is_constant(&self) -> bool {
-        self.coeffs.iter().all(|c| c.abs() <= 1e-15)
+        self.coeffs.iter().all(|c| *c == 0.0)
     }
 
     fn neg(&self) -> Self {
@@ -556,7 +564,7 @@ fn extract_affine_f64(
             let Some(denom) = eval_const_real_f64(b, env)? else {
                 return Ok(None);
             };
-            if denom.abs() <= 1e-15 {
+            if denom == 0.0 {
                 return Err(MathError::Calc);
             }
             Ok(extract_affine_f64(a, unknowns, env)?.map(|x| x.scale(1.0 / denom)))
@@ -583,6 +591,7 @@ fn extract_affine_f64(
         | Expr::Ncr(_, _)
         | Expr::Npr(_, _)
         | Expr::Polar(_, _)
+        | Expr::Sqrt(_)
         | Expr::NthRoot(_, _)
         | Expr::LogN(_, _)
         | Expr::Abs(_)
@@ -668,13 +677,18 @@ fn solve_rect_system_exact_rat(
 fn solve_rect_system_f64(mut a: Vec<Vec<f64>>, unknowns: &[VarKind]) -> SystemSolveOutput {
     let m = a.len();
     let k = unknowns.len();
-    let mut mat_norm = 0.0f64;
-    for row in &a {
-        for &v in row {
-            mat_norm = mat_norm.max(v.abs());
+    // Row equilibration over matrix A (excluding RHS b) so small/large-scale equations
+    // do not get swallowed by a global norm floor.
+    for row in &mut a {
+        let row_max = row[..k].iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
+        if row_max > 0.0 && row_max.is_finite() {
+            for cell in row.iter_mut() {
+                *cell /= row_max;
+            }
         }
     }
-    let eps = 1e-10 * mat_norm.max(1.0);
+    let mut rhs_scale: Vec<f64> = a.iter().map(|row| row[k].abs()).collect();
+    let eps = 1e-12;
     let mut pivot_row = 0usize;
 
     for col in 0..k {
@@ -694,10 +708,12 @@ fn solve_rect_system_f64(mut a: Vec<Vec<f64>>, unknowns: &[VarKind]) -> SystemSo
             continue;
         }
         a.swap(pivot_row, best_row);
+        rhs_scale.swap(pivot_row, best_row);
         let pivot = a[pivot_row][col];
         for cell in a[pivot_row].iter_mut().take(k + 1).skip(col) {
             *cell /= pivot;
         }
+        rhs_scale[pivot_row] /= pivot.abs();
         a[pivot_row][col] = 1.0;
 
         for r in 0..m {
@@ -705,19 +721,21 @@ fn solve_rect_system_f64(mut a: Vec<Vec<f64>>, unknowns: &[VarKind]) -> SystemSo
                 continue;
             }
             let factor = a[r][col];
-            if factor.abs() <= 1e-15 {
+            if factor == 0.0 {
                 continue;
             }
             for j in col..=k {
                 a[r][j] -= factor * a[pivot_row][j];
             }
+            rhs_scale[r] += factor.abs() * rhs_scale[pivot_row];
             a[r][col] = 0.0;
         }
         pivot_row += 1;
     }
 
-    for row in a.iter().skip(pivot_row) {
-        if row[k].abs() > eps {
+    for (r, row) in a.iter().enumerate().skip(pivot_row) {
+        let scale = rhs_scale[r].max(f64::MIN_POSITIVE);
+        if !row[k].is_finite() || row[k].abs() > eps * scale {
             return SystemSolveOutput {
                 status: "inconsistent".to_string(),
                 message: "Sin solución (sistema incompatible)".to_string(),
@@ -738,7 +756,7 @@ fn solve_rect_system_f64(mut a: Vec<Vec<f64>>, unknowns: &[VarKind]) -> SystemSo
     let mut values = Vec::with_capacity(k);
     for (i, &u) in unknowns.iter().enumerate() {
         let mut v = a[i][k];
-        if v.abs() < 1e-13 {
+        if v.abs() < 1e-13 * rhs_scale[i] {
             v = 0.0;
         }
         if !v.is_finite() {
@@ -805,6 +823,7 @@ fn substitute_expr(expr: &Expr, map: &dyn Fn(VarKind) -> Option<Expr>) -> Expr {
             Box::new(substitute_expr(a, map)),
             Box::new(substitute_expr(b, map)),
         ),
+        Expr::Sqrt(a) => Expr::Sqrt(Box::new(substitute_expr(a, map))),
         Expr::NthRoot(a, b) => Expr::NthRoot(
             Box::new(substitute_expr(a, map)),
             Box::new(substitute_expr(b, map)),
@@ -999,6 +1018,46 @@ impl BivQuad {
             + self.cvv.to_f64() * v * v
     }
 
+    fn abs_term_sum(&self, u: f64, v: f64) -> f64 {
+        self.c0.to_f64().abs()
+            + self.cu.to_f64().abs() * u.abs()
+            + self.cv.to_f64().abs() * v.abs()
+            + self.cuu.to_f64().abs() * u * u
+            + self.cuv.to_f64().abs() * (u * v).abs()
+            + self.cvv.to_f64().abs() * v * v
+    }
+
+    fn coeffs(&self) -> [Rat; 6] {
+        [self.c0, self.cu, self.cv, self.cuu, self.cuv, self.cvv]
+    }
+
+    fn is_zero(&self) -> bool {
+        self.coeffs().iter().all(|c| c.is_zero())
+    }
+
+    fn is_proportional_to(&self, other: &Self) -> bool {
+        let a = self.coeffs();
+        let b = other.coeffs();
+        let Some(idx) = a.iter().position(|c| !c.is_zero()) else {
+            return b.iter().all(|c| c.is_zero());
+        };
+        if b[idx].is_zero() {
+            return false;
+        }
+        let Some(ratio) = a[idx].checked_div(b[idx]) else {
+            return false;
+        };
+        for i in 0..6 {
+            let Some(scaled) = b[i].checked_mul(ratio) else {
+                return false;
+            };
+            if scaled != a[i] {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Coefficients as polynomial in `v`: `(A, B(u), C(u))`
     fn in_v_polys(&self) -> Option<(Rat, PolyRat, PolyRat)> {
         let mut bt = PolyRat {
@@ -1116,6 +1175,7 @@ fn extract_biv_quad(
         | Expr::Ncr(_, _)
         | Expr::Npr(_, _)
         | Expr::Polar(_, _)
+        | Expr::Sqrt(_)
         | Expr::NthRoot(_, _)
         | Expr::LogN(_, _)
         | Expr::Abs(_)
@@ -1128,14 +1188,98 @@ fn extract_biv_quad(
     }
 }
 
+enum Nonlinear2DOutcome {
+    Pairs(Vec<(SolvedRoot, SolvedRoot)>),
+    Infinite,
+}
+
+fn biv_quad_residual_ok(q: &BivQuad, u: f64, v: f64) -> bool {
+    let res = q.eval_f64(u, v).abs();
+    let scale = q.abs_term_sum(u, v).max(f64::MIN_POSITIVE);
+    res.is_finite() && res <= 1e-6 * scale
+}
+
 fn solve_biv_quad_pair(
     q1: BivQuad,
     q2: BivQuad,
     u: VarKind,
     v: VarKind,
-) -> Option<Vec<(SolvedRoot, SolvedRoot)>> {
+) -> Option<Nonlinear2DOutcome> {
     let lu = unknown_label(u).to_string();
     let lv = unknown_label(v).to_string();
+
+    if (q1.total_deg() == 0 && !q1.c0.is_zero()) || (q2.total_deg() == 0 && !q2.c0.is_zero()) {
+        return Some(Nonlinear2DOutcome::Pairs(Vec::new()));
+    }
+
+    if q1.is_zero() || q2.is_zero() || q1.is_proportional_to(&q2) {
+        if q1.is_zero() && q2.is_zero() {
+            return Some(Nonlinear2DOutcome::Infinite);
+        }
+        let conic = if !q1.is_zero() { q1 } else { q2 };
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        let samples = [-10.0, -3.0, -1.0, 0.0, 1.0, 2.0, 5.0];
+        if conic.cvv.is_zero() && conic.cv.is_zero() && conic.cuv.is_zero() {
+            let swapped = BivQuad {
+                c0: conic.c0,
+                cu: conic.cv,
+                cv: conic.cu,
+                cuu: conic.cvv,
+                cuv: conic.cuv,
+                cvv: conic.cuu,
+            };
+            for s in samples {
+                let c = swapped.at_u_f64(s);
+                let mut trimmed: Vec<f64> = c.to_vec();
+                while trimmed.last().is_some_and(|&x| x == 0.0) {
+                    trimmed.pop();
+                }
+                if trimmed.is_empty() {
+                    return Some(Nonlinear2DOutcome::Infinite);
+                }
+                if trimmed.len() == 1 {
+                    continue;
+                }
+                for r in solve_poly_f64(&trimmed, &[]).roots {
+                    if !r.is_complex && r.value.im.abs() <= 1e-8 {
+                        let p = (r.value.re, s);
+                        if !pts.iter().any(|&(px, py)| (px - p.0).hypot(py - p.1) <= 1e-6) {
+                            pts.push(p);
+                        }
+                    }
+                }
+                if pts.len() >= 2 {
+                    return Some(Nonlinear2DOutcome::Infinite);
+                }
+            }
+        } else {
+            for s in samples {
+                let c = conic.at_u_f64(s);
+                let mut trimmed: Vec<f64> = c.to_vec();
+                while trimmed.last().is_some_and(|&x| x == 0.0) {
+                    trimmed.pop();
+                }
+                if trimmed.is_empty() {
+                    return Some(Nonlinear2DOutcome::Infinite);
+                }
+                if trimmed.len() == 1 {
+                    continue;
+                }
+                for r in solve_poly_f64(&trimmed, &[]).roots {
+                    if !r.is_complex && r.value.im.abs() <= 1e-8 {
+                        let p = (s, r.value.re);
+                        if !pts.iter().any(|&(px, py)| (px - p.0).hypot(py - p.1) <= 1e-6) {
+                            pts.push(p);
+                        }
+                    }
+                }
+                if pts.len() >= 2 {
+                    return Some(Nonlinear2DOutcome::Infinite);
+                }
+            }
+        }
+        return None;
+    }
 
     // Case 1: Both diagonal (c0 + cuu*u^2 + cvv*v^2 = 0)
     if q1.is_diagonal() && q2.is_diagonal() {
@@ -1147,6 +1291,9 @@ fn solve_biv_quad_pair(
             .checked_mul(mat[1][1])?
             .checked_sub(mat[0][1].checked_mul(mat[1][0])?)?;
         if det.is_zero() {
+            if !(q1.cuu.is_zero() && q1.cvv.is_zero()) && !(q2.cuu.is_zero() && q2.cvv.is_zero()) {
+                return Some(Nonlinear2DOutcome::Pairs(Vec::new()));
+            }
             return None;
         }
         let u2 = mat[0][2]
@@ -1159,7 +1306,7 @@ fn solve_biv_quad_pair(
             .checked_div(det)?;
 
         if u2.num < 0 || v2.num < 0 {
-            return Some(Vec::new()); // no real solutions
+            return Some(Nonlinear2DOutcome::Pairs(Vec::new())); // no real solutions
         }
         let u_signs: &[bool] = if u2.is_zero() { &[false] } else { &[false, true] };
         let v_signs: &[bool] = if v2.is_zero() { &[false] } else { &[false, true] };
@@ -1194,7 +1341,7 @@ fn solve_biv_quad_pair(
                 ));
             }
         }
-        return Some(pairs);
+        return Some(Nonlinear2DOutcome::Pairs(pairs));
     }
 
     // Case 2: Bilinear substitution (cuu == 0, cvv == 0, cuv != 0)
@@ -1217,23 +1364,64 @@ fn solve_biv_quad_pair(
         let term2 = ob.mul(&num_vt)?.mul(&den_vt)?;
         let term3 = oc.mul(&den2)?;
         let res = term1.add(&term2)?.add(&term3)?;
-        if res.is_zero() || res.degree() > 4 {
+        if res.is_zero() {
+            return Some(Nonlinear2DOutcome::Infinite);
+        }
+        if res.degree() > 4 {
             return None;
         }
-        let u_sol = solve_poly_rat(&res, &[]);
         let mut pairs = Vec::new();
+
+        // C-02: handle degenerate root u0 where D(u0) == 0 && N(u0) == 0
+        let u0 = bil.cv.checked_neg()?.checked_div(bil.cuv)?;
+        let n_at_u0 = bil.c0.checked_add(bil.cu.checked_mul(u0)?)?;
+        if n_at_u0.is_zero() {
+            let p_v = oth.at_u_rat(u0)?;
+            if p_v.is_zero() {
+                return Some(Nonlinear2DOutcome::Infinite);
+            }
+            if p_v.degree() >= 1 {
+                let v_sol = solve_poly_rat(&p_v, &[]);
+                let u0_f = u0.to_f64();
+                for vr in v_sol.roots {
+                    if vr.is_complex || vr.value.im.abs() > 1e-8 {
+                        continue;
+                    }
+                    let vf = vr.value.re;
+                    if biv_quad_residual_ok(&q1, u0_f, vf) && biv_quad_residual_ok(&q2, u0_f, vf) {
+                        pairs.push((
+                            SolvedRoot {
+                                label: lu.clone(),
+                                value: Complex::real(u0_f),
+                                symbolic: Some(SymbolicRoot::from_rat(u0)),
+                                is_complex: false,
+                            },
+                            SolvedRoot {
+                                label: lv.clone(),
+                                value: Complex::real(vf),
+                                symbolic: vr.symbolic,
+                                is_complex: false,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        let u_sol = solve_poly_rat(&res, &[]);
         for ur in u_sol.roots {
             if ur.is_complex || ur.value.im.abs() > 1e-8 {
                 continue;
             }
             let uf = ur.value.re;
             let df = bil.cv.to_f64() + bil.cuv.to_f64() * uf;
-            if df.abs() < 1e-10 {
+            let d_scale = bil.cv.to_f64().abs().max((bil.cuv.to_f64() * uf).abs());
+            if df.abs() <= 1e-10 * d_scale.max(1e-30) {
                 continue;
             }
             let nf = -(bil.c0.to_f64() + bil.cu.to_f64() * uf);
             let vf = nf / df;
-            if q1.eval_f64(uf, vf).abs() > 1e-6 || q2.eval_f64(uf, vf).abs() > 1e-6 {
+            if !biv_quad_residual_ok(&q1, uf, vf) || !biv_quad_residual_ok(&q2, uf, vf) {
                 continue;
             }
             let vsym = if let Some(u_rat) = sym_as_rat(&ur.symbolic) {
@@ -1265,7 +1453,7 @@ fn solve_biv_quad_pair(
                 },
             ));
         }
-        return Some(pairs);
+        return Some(Nonlinear2DOutcome::Pairs(pairs));
     }
 
     // Case 3: General Sylvester resultant eliminating v between
@@ -1297,7 +1485,10 @@ fn solve_biv_quad_pair(
         d_ac.mul(&d_ac)?.sub(&d_ab.mul(&d_bc)?)?
     };
 
-    if resultant.is_zero() || resultant.degree() > 4 {
+    if resultant.is_zero() {
+        return Some(Nonlinear2DOutcome::Infinite);
+    }
+    if resultant.degree() > 4 {
         return None;
     }
 
@@ -1312,9 +1503,16 @@ fn solve_biv_quad_pair(
         let v_roots: Vec<SolvedRoot> = if let Some(u_rat) = sym_as_rat(&ur.symbolic) {
             let p1 = q1.at_u_rat(u_rat)?;
             let p2 = q2.at_u_rat(u_rat)?;
-            let chosen = if !p1.is_zero() && p1.degree() <= p2.degree() && p1.degree() >= 1 {
+            // C-03: guard both-zero (vertical line of solutions) and nonzero constants
+            if p1.is_zero() && p2.is_zero() {
+                return Some(Nonlinear2DOutcome::Infinite);
+            }
+            if (p1.degree() == 0 && !p1.is_zero()) || (p2.degree() == 0 && !p2.is_zero()) {
+                continue;
+            }
+            let chosen = if !p1.is_zero() && (p2.is_zero() || p1.degree() <= p2.degree()) {
                 p1
-            } else if !p2.is_zero() && p2.degree() >= 1 {
+            } else if !p2.is_zero() {
                 p2
             } else {
                 continue;
@@ -1323,30 +1521,40 @@ fn solve_biv_quad_pair(
         } else {
             let c1v = q1.at_u_f64(uf);
             let c2v = q2.at_u_f64(uf);
-            let deg1 = if c1v[2].abs() > 1e-11 {
-                2
-            } else if c1v[1].abs() > 1e-11 {
-                1
+            let s1 = c1v[0].abs().max(c1v[1].abs()).max(c1v[2].abs());
+            let s2 = c2v[0].abs().max(c2v[1].abs()).max(c2v[2].abs());
+            let e1 = 1e-11 * s1;
+            let e2 = 1e-11 * s2;
+            let deg1 = if s1 == 0.0 {
+                None
+            } else if c1v[2].abs() > e1 {
+                Some(2)
+            } else if c1v[1].abs() > e1 {
+                Some(1)
             } else {
-                0
+                Some(0)
             };
-            let deg2 = if c2v[2].abs() > 1e-11 {
-                2
-            } else if c2v[1].abs() > 1e-11 {
-                1
+            let deg2 = if s2 == 0.0 {
+                None
+            } else if c2v[2].abs() > e2 {
+                Some(2)
+            } else if c2v[1].abs() > e2 {
+                Some(1)
             } else {
-                0
+                Some(0)
             };
-            let chosen: &[f64] = if deg1 == 1 {
-                &c1v[..2]
-            } else if deg2 == 1 {
-                &c2v[..2]
-            } else if deg1 == 2 {
-                &c1v[..3]
-            } else if deg2 == 2 {
-                &c2v[..3]
-            } else {
+            if deg1.is_none() && deg2.is_none() {
+                return Some(Nonlinear2DOutcome::Infinite);
+            }
+            if deg1 == Some(0) || deg2 == Some(0) {
                 continue;
+            }
+            let chosen: &[f64] = match (deg1, deg2) {
+                (Some(1), _) => &c1v[..2],
+                (_, Some(1)) => &c2v[..2],
+                (Some(2), _) => &c1v[..3],
+                (_, Some(2)) => &c2v[..3],
+                _ => continue,
             };
             solve_poly_f64(chosen, &[]).roots
         };
@@ -1356,7 +1564,7 @@ fn solve_biv_quad_pair(
                 continue;
             }
             let vf = vr.value.re;
-            if q1.eval_f64(uf, vf).abs() <= 1e-6 && q2.eval_f64(uf, vf).abs() <= 1e-6 {
+            if biv_quad_residual_ok(&q1, uf, vf) && biv_quad_residual_ok(&q2, uf, vf) {
                 pairs.push((
                     SolvedRoot {
                         label: lu.clone(),
@@ -1375,7 +1583,7 @@ fn solve_biv_quad_pair(
         }
     }
 
-    Some(pairs)
+    Some(Nonlinear2DOutcome::Pairs(pairs))
 }
 
 fn solve_2d_linear_sub(
@@ -1384,7 +1592,7 @@ fn solve_2d_linear_sub(
     u: VarKind,
     v: VarKind,
     env: &EvalEnv<'_>,
-) -> Result<Option<Vec<(SolvedRoot, SolvedRoot)>>, MathError> {
+) -> Result<Option<Nonlinear2DOutcome>, MathError> {
     let unknowns = [u, v];
     if expr_has_binder_free_unknown(oth_eq, &unknowns) {
         // Avoid capturing `VarKind::X` inside a `Deriv`/`Integ`/`Sum`/`Prod` body;
@@ -1454,6 +1662,9 @@ fn solve_2d_linear_sub(
                 Err(MathError::Timeout) => return Err(MathError::Timeout),
                 Err(_) => return Ok(None),
             };
+            if sol.status == EquationStatus::Identity {
+                return Ok(Some(Nonlinear2DOutcome::Infinite));
+            }
             let a_c = Complex::real(a_rat.to_f64());
             let b_c = Complex::real(b_rat.to_f64());
 
@@ -1508,25 +1719,27 @@ fn solve_2d_linear_sub(
                     real_pairs.push((ur, vr));
                 }
             }
-            return Ok(Some(if !real_pairs.is_empty() {
+            return Ok(Some(Nonlinear2DOutcome::Pairs(if !real_pairs.is_empty() {
                 real_pairs
             } else {
                 cplx_pairs
-            }));
+            })));
         }
     }
 
-    // Fallback: f64 affine substitution
+    // Fallback: f64 affine substitution (prefer larger coefficient magnitude for stability)
     if let Some(aff) = extract_affine_f64(lin_eq, &unknowns, env)? {
         let cu = aff.coeffs[0];
         let cv = aff.coeffs[1];
         let c0 = aff.c0;
-        let (solve_for_v, a, b) = if cv.abs() > 1e-12 {
-            (true, -cu / cv, -c0 / cv)
-        } else if cu.abs() > 1e-12 {
-            (false, -cv / cu, -c0 / cu)
-        } else {
+        let max_coeff = cu.abs().max(cv.abs());
+        if max_coeff == 0.0 || !max_coeff.is_finite() {
             return Ok(None);
+        }
+        let (solve_for_v, a, b) = if cv.abs() >= cu.abs() {
+            (true, -cu / cv, -c0 / cv)
+        } else {
+            (false, -cv / cu, -c0 / cu)
         };
 
         let (free_var, dep_var) = if solve_for_v { (u, v) } else { (v, u) };
@@ -1551,6 +1764,9 @@ fn solve_2d_linear_sub(
             Err(MathError::Timeout) => return Err(MathError::Timeout),
             Err(_) => return Ok(None),
         };
+        if sol.status == EquationStatus::Identity {
+            return Ok(Some(Nonlinear2DOutcome::Infinite));
+        }
         let a_c = Complex::real(a);
         let b_c = Complex::real(b);
         let mut real_pairs = Vec::new();
@@ -1598,11 +1814,11 @@ fn solve_2d_linear_sub(
                 real_pairs.push((ur, vr));
             }
         }
-        return Ok(Some(if !real_pairs.is_empty() {
+        return Ok(Some(Nonlinear2DOutcome::Pairs(if !real_pairs.is_empty() {
             real_pairs
         } else {
             cplx_pairs
-        }));
+        })));
     }
 
     Ok(None)
@@ -1619,27 +1835,29 @@ fn solve_2d_numerical_newton(
         return Err(MathError::Timeout);
     }
 
+    let is_heavy = expr_has_heavy_op(eq1) || expr_has_heavy_op(eq2);
     let real_env = env.with_cmplx(false);
-    let eval_budget = if expr_has_heavy_op(eq1) || expr_has_heavy_op(eq2) {
+    let eval_budget = if is_heavy {
         MAX_EVALS_2D_HEAVY
     } else {
         MAX_EVALS_2D
     };
     let eval_count = Cell::new(0usize);
-    let aborted = Cell::new(false);
+    let user_cancelled = Cell::new(false);
+    let budget_exhausted = Cell::new(false);
 
     let eval_f = |uv: f64, vv: f64| -> Option<(f64, f64)> {
-        if aborted.get() {
+        if user_cancelled.get() || budget_exhausted.get() {
             return None;
         }
         if real_env.is_cancelled() {
-            aborted.set(true);
+            user_cancelled.set(true);
             return None;
         }
         let count = eval_count.get() + 1;
         eval_count.set(count);
         if count > eval_budget {
-            aborted.set(true);
+            budget_exhausted.set(true);
             return None;
         }
         if !uv.is_finite() || !vv.is_finite() || uv.abs() > 1e7 || vv.abs() > 1e7 {
@@ -1649,7 +1867,9 @@ fn solve_2d_numerical_newton(
         let r1 = match eval_expr_vars(eq1, &real_env, &bindings) {
             Ok(c) => c.clean_tiny(),
             Err(MathError::Timeout) => {
-                aborted.set(true);
+                if real_env.is_cancelled() {
+                    user_cancelled.set(true);
+                }
                 return None;
             }
             Err(_) => return None,
@@ -1657,7 +1877,9 @@ fn solve_2d_numerical_newton(
         let r2 = match eval_expr_vars(eq2, &real_env, &bindings) {
             Ok(c) => c.clean_tiny(),
             Err(MathError::Timeout) => {
-                aborted.set(true);
+                if real_env.is_cancelled() {
+                    user_cancelled.set(true);
+                }
                 return None;
             }
             Err(_) => return None,
@@ -1668,39 +1890,56 @@ fn solve_2d_numerical_newton(
         Some((r1.re, r2.re))
     };
 
-    let mut seeds: Vec<(f64, f64)> = Vec::with_capacity(86);
-    seeds.push((0.1, 0.1));
-    seeds.push((0.5, 0.5));
-    seeds.push((-0.5, 0.5));
-    seeds.push((0.5, -0.5));
-    seeds.push((-0.5, -0.5));
-    for i in 0..9 {
-        let su = -8.0 + (i as f64) * 2.0;
-        for j in 0..9 {
-            let sv = -8.0 + (j as f64) * 2.0;
-            seeds.push((su, sv));
+    let mut seeds: Vec<(f64, f64)> = if is_heavy {
+        let mut s = Vec::with_capacity(25);
+        for &su in &[-4.0, -2.0, 0.0, 2.0, 4.0] {
+            for &sv in &[-4.0, -2.0, 0.0, 2.0, 4.0] {
+                s.push((su, sv));
+            }
         }
-    }
+        s
+    } else {
+        let mut s = Vec::with_capacity(86);
+        s.push((0.1, 0.1));
+        s.push((0.5, 0.5));
+        s.push((-0.5, 0.5));
+        s.push((0.5, -0.5));
+        s.push((-0.5, -0.5));
+        for i in 0..9 {
+            let su = -8.0 + (i as f64) * 2.0;
+            for j in 0..9 {
+                let sv = -8.0 + (j as f64) * 2.0;
+                s.push((su, sv));
+            }
+        }
+        s
+    };
 
     let mut found: Vec<(f64, f64)> = Vec::new();
-    for (su, sv) in seeds {
-        if aborted.get() {
+    for (su, sv) in seeds.drain(..) {
+        if user_cancelled.get() {
             return Err(MathError::Timeout);
         }
-        if found.len() >= 8 {
+        if budget_exhausted.get() || found.len() >= 8 {
             break;
         }
         let (mut cu, mut cv) = (su, sv);
         let Some((mut f1, mut f2)) = eval_f(cu, cv) else {
-            if aborted.get() {
+            if user_cancelled.get() {
                 return Err(MathError::Timeout);
+            }
+            if budget_exhausted.get() {
+                break;
             }
             continue;
         };
         let mut norm = f1.hypot(f2);
         for _ in 0..40 {
-            if aborted.get() {
+            if user_cancelled.get() {
                 return Err(MathError::Timeout);
+            }
+            if budget_exhausted.get() {
+                break;
             }
             if norm < 1e-11 {
                 break;
@@ -1746,8 +1985,10 @@ fn solve_2d_numerical_newton(
                         improved = true;
                         break;
                     }
-                } else if aborted.get() {
+                } else if user_cancelled.get() {
                     return Err(MathError::Timeout);
+                } else if budget_exhausted.get() {
+                    break;
                 }
                 alpha *= 0.5;
             }
@@ -1756,8 +1997,11 @@ fn solve_2d_numerical_newton(
             }
         }
 
-        if aborted.get() {
+        if user_cancelled.get() {
             return Err(MathError::Timeout);
+        }
+        if budget_exhausted.get() {
+            break;
         }
 
         if norm >= 1e-7 {
@@ -1786,21 +2030,55 @@ fn solve_2d_numerical_newton(
         if cv.abs() < 1e-12 {
             cv = 0.0;
         }
-        // Check continuity around candidate to reject poles/asymptotes
-        let d = 1e-5 * cu.abs().max(cv.abs()).max(1.0);
-        let ok_neighbors = eval_f(cu + d, cv).is_none_or(|(a, b)| a.hypot(b) < 1e5)
-            && eval_f(cu - d, cv).is_none_or(|(a, b)| a.hypot(b) < 1e5)
-            && eval_f(cu, cv + d).is_none_or(|(a, b)| a.hypot(b) < 1e5)
-            && eval_f(cu, cv - d).is_none_or(|(a, b)| a.hypot(b) < 1e5);
-        if aborted.get() {
+        // Two-scale pole / discontinuity check around candidate
+        let scale = cu.abs().max(cv.abs()).max(1.0);
+        let d1 = 1e-5 * scale;
+        let d2 = 1e-6 * scale;
+        let mut ok_neighbors = true;
+        for (ou, ov) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let n1 = eval_f(cu + ou * d1, cv + ov * d1).map(|(a, b)| a.hypot(b));
+            let n2 = eval_f(cu + ou * d2, cv + ov * d2).map(|(a, b)| a.hypot(b));
+            if user_cancelled.get() {
+                return Err(MathError::Timeout);
+            }
+            if budget_exhausted.get() {
+                break;
+            }
+            match (n1, n2) {
+                (Some(v1), Some(v2)) => {
+                    if !v1.is_finite() || !v2.is_finite() || (v2 > 1e5 && v2 > 0.5 * v1.max(1.0)) {
+                        ok_neighbors = false;
+                        break;
+                    }
+                }
+                (Some(v1), None) => {
+                    if !v1.is_finite() || v1 > 1e5 {
+                        ok_neighbors = false;
+                        break;
+                    }
+                }
+                (None, Some(v2)) => {
+                    if !v2.is_finite() || v2 > 1e5 {
+                        ok_neighbors = false;
+                        break;
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        if user_cancelled.get() {
             return Err(MathError::Timeout);
+        }
+        if budget_exhausted.get() {
+            break;
         }
         if !ok_neighbors {
             continue;
         }
+        let mag_c = cu.hypot(cv);
         if !found
             .iter()
-            .any(|&(eu, ev)| (eu - cu).hypot(ev - cv) < 1e-5)
+            .any(|&(eu, ev)| (eu - cu).hypot(ev - cv) <= 1e-6 * eu.hypot(ev).max(mag_c).max(1e-12))
         {
             found.push((cu, cv));
         }
@@ -1829,17 +2107,35 @@ fn solve_2d_numerical_newton(
         .collect())
 }
 
+fn infinite_nonlinear_output() -> SystemSolveOutput {
+    SystemSolveOutput {
+        status: "infinite".to_string(),
+        message: "Infinitas soluciones (sistema indeterminado)".to_string(),
+        is_nonlinear: true,
+        sets: Vec::new(),
+    }
+}
+
 fn finalize_2d_pairs(mut pairs: Vec<(SolvedRoot, SolvedRoot)>) -> SystemSolveOutput {
-    // Deduplicate
+    // Scale-relative deduplication (preserving symbolic roots when present)
     let mut unique: Vec<(SolvedRoot, SolvedRoot)> = Vec::new();
     for (a, b) in pairs.drain(..) {
-        let dup = unique.iter().any(|(ea, eb)| {
-            (ea.value.re - a.value.re).abs() < 1e-6
-                && (ea.value.im - a.value.im).abs() < 1e-6
-                && (eb.value.re - b.value.re).abs() < 1e-6
-                && (eb.value.im - b.value.im).abs() < 1e-6
+        let cand_mag = a.value.abs().max(b.value.abs());
+        let dup_idx = unique.iter().position(|(ea, eb)| {
+            let ex_mag = ea.value.abs().max(eb.value.abs());
+            let tol = 1e-6 * cand_mag.max(ex_mag).max(1e-12);
+            (ea.value.re - a.value.re).abs() <= tol
+                && (ea.value.im - a.value.im).abs() <= tol
+                && (eb.value.re - b.value.re).abs() <= tol
+                && (eb.value.im - b.value.im).abs() <= tol
         });
-        if !dup {
+        if let Some(idx) = dup_idx {
+            let ex_has_sym = unique[idx].0.symbolic.is_some() && unique[idx].1.symbolic.is_some();
+            let cand_has_sym = a.symbolic.is_some() && b.symbolic.is_some();
+            if !ex_has_sym && cand_has_sym {
+                unique[idx] = (a, b);
+            }
+        } else {
             unique.push((a, b));
         }
     }
@@ -1852,16 +2148,14 @@ fn finalize_2d_pairs(mut pairs: Vec<(SolvedRoot, SolvedRoot)>) -> SystemSolveOut
         };
     }
 
+    // Strict weak ordering via total_cmp (M-11)
     unique.sort_by(|(a1, b1), (a2, b2)| {
-        let c1 = a1.value.re.total_cmp(&a2.value.re);
-        if c1 != Ordering::Equal && (a1.value.re - a2.value.re).abs() > 1e-8 {
-            return c1;
-        }
-        let c2 = b1.value.re.total_cmp(&b2.value.re);
-        if c2 != Ordering::Equal && (b1.value.re - b2.value.re).abs() > 1e-8 {
-            return c2;
-        }
-        a1.value.im.total_cmp(&a2.value.im)
+        a1.value
+            .re
+            .total_cmp(&a2.value.re)
+            .then_with(|| b1.value.re.total_cmp(&b2.value.re))
+            .then_with(|| a1.value.im.total_cmp(&a2.value.im))
+            .then_with(|| b1.value.im.total_cmp(&b2.value.im))
     });
     unique.truncate(8);
 
@@ -2045,27 +2339,57 @@ pub fn solve_unordered_system(equations: &[Slot], env: &EvalEnv<'_>) -> SystemSo
         return SystemSolveOutput::err("Sistemas no lineales admitidos hasta 2 incógnitas");
     }
     if unknowns.len() == 1 && diffs.len() == 2 {
-        // Rare case: 2 equations in 1 unknown — solve first and verify second
+        // Rare case: 2 equations in 1 unknown — guard binder capture when u != X,
+        // and fall back to diffs[1] if diffs[0] is an identity.
         let u = unknowns[0];
-        let e1 = substitute_expr(&diffs[0], &|v| {
-            if v == u {
-                Some(Expr::Var(VarKind::X))
+        if u != VarKind::X
+            && (expr_has_binder_free_unknown(&diffs[0], &[u])
+                || expr_has_binder_free_unknown(&diffs[1], &[u]))
+        {
+            return SystemSolveOutput::err("No se pudo resolver el sistema");
+        }
+        let rename_to_x = |expr: &Expr| {
+            if u == VarKind::X {
+                expr.clone()
             } else {
-                None
+                substitute_expr(expr, &|v| {
+                    if v == u {
+                        Some(Expr::Var(VarKind::X))
+                    } else {
+                        None
+                    }
+                })
             }
-        });
-        let sol = match solve_1d_expr(&e1, env) {
+        };
+        let e1 = rename_to_x(&diffs[0]);
+        let sol1 = match solve_1d_expr(&e1, env) {
             Ok(s) => s,
             Err(MathError::Timeout) => {
                 return SystemSolveOutput::err(MathError::Timeout.message_es());
             }
             Err(_) => return SystemSolveOutput::err("No se pudo resolver el sistema"),
         };
+        let (sol, check_eq) = if sol1.status == EquationStatus::Identity {
+            let e2 = rename_to_x(&diffs[1]);
+            let sol2 = match solve_1d_expr(&e2, env) {
+                Ok(s) => s,
+                Err(MathError::Timeout) => {
+                    return SystemSolveOutput::err(MathError::Timeout.message_es());
+                }
+                Err(_) => return SystemSolveOutput::err("No se pudo resolver el sistema"),
+            };
+            if sol2.status == EquationStatus::Identity {
+                return infinite_nonlinear_output();
+            }
+            (sol2, &diffs[0])
+        } else {
+            (sol1, &diffs[1])
+        };
         let mut sets = Vec::new();
         for mut r in sol.roots {
             let bindings = [(u, r.value)];
-            match eval_expr_vars(&diffs[1], env, &bindings) {
-                Ok(val2) if val2.abs() < 1e-6 => {
+            match eval_expr_vars(check_eq, env, &bindings) {
+                Ok(val2) if val2.abs() < 1e-6 * r.value.abs().max(1.0) => {
                     r.label = unknown_label(u).to_string();
                     sets.push(SystemSolutionSet { values: vec![r] });
                 }
@@ -2119,7 +2443,8 @@ pub fn solve_unordered_system(equations: &[Slot], env: &EvalEnv<'_>) -> SystemSo
     };
     if eq0_lin {
         match solve_2d_linear_sub(&diffs[0], &diffs[1], u, v, env) {
-            Ok(Some(pairs)) => return finalize_2d_pairs(pairs),
+            Ok(Some(Nonlinear2DOutcome::Pairs(pairs))) => return finalize_2d_pairs(pairs),
+            Ok(Some(Nonlinear2DOutcome::Infinite)) => return infinite_nonlinear_output(),
             Err(MathError::Timeout) => {
                 return SystemSolveOutput::err(MathError::Timeout.message_es());
             }
@@ -2127,7 +2452,8 @@ pub fn solve_unordered_system(equations: &[Slot], env: &EvalEnv<'_>) -> SystemSo
         }
     } else if eq1_lin {
         match solve_2d_linear_sub(&diffs[1], &diffs[0], u, v, env) {
-            Ok(Some(pairs)) => return finalize_2d_pairs(pairs),
+            Ok(Some(Nonlinear2DOutcome::Pairs(pairs))) => return finalize_2d_pairs(pairs),
+            Ok(Some(Nonlinear2DOutcome::Infinite)) => return infinite_nonlinear_output(),
             Err(MathError::Timeout) => {
                 return SystemSolveOutput::err(MathError::Timeout.message_es());
             }
@@ -2143,11 +2469,11 @@ pub fn solve_unordered_system(equations: &[Slot], env: &EvalEnv<'_>) -> SystemSo
         (Err(MathError::Timeout), _) | (_, Err(MathError::Timeout)) => {
             return SystemSolveOutput::err(MathError::Timeout.message_es());
         }
-        (Ok(Some(q1)), Ok(Some(q2))) => {
-            if let Some(pairs) = solve_biv_quad_pair(q1, q2, u, v) {
-                return finalize_2d_pairs(pairs);
-            }
-        }
+        (Ok(Some(q1)), Ok(Some(q2))) => match solve_biv_quad_pair(q1, q2, u, v) {
+            Some(Nonlinear2DOutcome::Pairs(pairs)) => return finalize_2d_pairs(pairs),
+            Some(Nonlinear2DOutcome::Infinite) => return infinite_nonlinear_output(),
+            None => {}
+        },
         _ => {}
     }
 

@@ -8,7 +8,7 @@ use std::cell::Cell;
 use crate::complex::{Complex, MathError};
 use crate::eval::{eval_expr, EvalEnv, Expr};
 
-use super::{assign_x_labels, EquationSolution, SolvedRoot};
+use super::{assign_x_labels, EquationSolution, EquationStatus, SolvedRoot};
 
 const MAX_EVALS_1D: usize = 30_000;
 const MAX_EVALS_1D_HEAVY: usize = 2_000;
@@ -19,7 +19,9 @@ const MAX_EVALS_1D_HEAVY: usize = 2_000;
 pub(super) fn expr_has_heavy_op(expr: &Expr) -> bool {
     match expr {
         Expr::Num(_) | Expr::Lit { .. } | Expr::Const(_) | Expr::Var(_) => false,
-        Expr::Neg(a) | Expr::Factorial(a) | Expr::Func(_, a) | Expr::Abs(a) => expr_has_heavy_op(a),
+        Expr::Neg(a) | Expr::Sqrt(a) | Expr::Factorial(a) | Expr::Func(_, a) | Expr::Abs(a) => {
+            expr_has_heavy_op(a)
+        }
         Expr::Add(a, b)
         | Expr::Sub(a, b)
         | Expr::Mul(a, b)
@@ -146,6 +148,43 @@ pub(super) fn solve_general_numerical(
         }
     }
 
+    // Identity detection (A-16): if >= 80% valid samples vanish (with >= 10 valid points),
+    // verify against 3 irrational interior points before classifying as an identity.
+    let mut valid_count = 0usize;
+    let mut zero_count = 0usize;
+    for v in &vals {
+        if let Some(fi) = *v {
+            valid_count += 1;
+            if fi.abs() <= 1e-11 {
+                zero_count += 1;
+            }
+        }
+    }
+    if valid_count >= 10 && zero_count * 5 >= valid_count * 4 {
+        let probes = [0.314_159_265_35, -1.732_050_807_56, 2.645_751_311_06];
+        let mut valid_probes = 0usize;
+        let mut all_probes_zero = true;
+        for px in probes {
+            if let Some(pv) = eval_real(px) {
+                valid_probes += 1;
+                if pv.abs() > 1e-10 {
+                    all_probes_zero = false;
+                    break;
+                }
+            }
+            if aborted.get() {
+                return Err(MathError::Timeout);
+            }
+        }
+        if all_probes_zero && valid_probes >= 2 {
+            return Ok(EquationSolution {
+                roots: Vec::new(),
+                note: "Infinitas soluciones (identidad)".to_string(),
+                status: EquationStatus::Identity,
+            });
+        }
+    }
+
     // For heavy expressions, inspect intervals closest to 0 first and cap candidate count
     let mut indices: Vec<usize> = (0..xs.len()).collect();
     if is_heavy {
@@ -179,7 +218,7 @@ pub(super) fn solve_general_numerical(
                 }
             }
             (None, Some(_)) | (Some(_), None) => {
-                // Check domain boundary roots like √(x - 2) = 0
+                // Check domain boundary roots like √(x - 2) = 0 and sign changes near the edge
                 if let Some(edge) = bisect_domain_edge(&eval_real, a, b, vals[i].is_some()) {
                     candidates.push(edge);
                 }
@@ -191,10 +230,15 @@ pub(super) fn solve_general_numerical(
             return Err(MathError::Timeout);
         }
 
-        // Local near-zero minima for tangent / even-multiplicity roots (e.g. e^x - 1 - x = 0)
+        // Local near-zero minima for tangent / even-multiplicity roots (e.g. e^x - 1 - x = 0),
+        // handling tangent ties with a relative scale threshold instead of fixed 0.25.
         if i > 0 && i + 1 < xs.len() {
             if let (Some(fp), Some(fc), Some(fnxt)) = (vals[i - 1], vals[i], vals[i + 1]) {
-                if fc.abs() < fp.abs() && fc.abs() < fnxt.abs() && fc.abs() < 0.25 {
+                let ap = fp.abs();
+                let ac = fc.abs();
+                let an = fnxt.abs();
+                let local_scale = ap.max(an);
+                if ac <= ap && ac <= an && (ac < ap || ac < an) && ac < 0.5 * local_scale {
                     if let Some(root) = damped_newton(&eval_real, xs[i]) {
                         candidates.push(root);
                     }
@@ -236,7 +280,10 @@ pub(super) fn solve_general_numerical(
         if !verify_real_root(&eval_real, r) {
             continue;
         }
-        if !verified.iter().any(|&v| (v - r).abs() < 1e-6) {
+        if !verified
+            .iter()
+            .any(|&v| (v - r).abs() <= 1e-8 * r.abs().max(v.abs()).max(1e-12))
+        {
             verified.push(r);
         }
     }
@@ -249,18 +296,15 @@ pub(super) fn solve_general_numerical(
         return Ok(EquationSolution {
             roots: Vec::new(),
             note: "Sin solución real encontrada".to_string(),
+            status: EquationStatus::NoSolution,
         });
     }
 
     // Sort closest to 0 first so periodic equations highlight principal roots (e.g. 30°, 150°, ...)
     verified.sort_by(|a, b| {
-        let da = a.abs();
-        let db = b.abs();
-        if (da - db).abs() > 1e-9 {
-            da.total_cmp(&db)
-        } else {
-            b.total_cmp(a) // positive root before equal-magnitude negative root
-        }
+        a.abs()
+            .total_cmp(&b.abs())
+            .then_with(|| b.total_cmp(a))
     });
 
     let truncated = verified.len() > 6;
@@ -283,7 +327,11 @@ pub(super) fn solve_general_numerical(
         String::new()
     };
 
-    Ok(EquationSolution { roots, note })
+    Ok(EquationSolution {
+        roots,
+        note,
+        status: EquationStatus::Solved,
+    })
 }
 
 fn brent_root<F: Fn(f64) -> Option<f64>>(
@@ -379,7 +427,8 @@ fn bisect_domain_edge<F: Fn(f64) -> Option<f64>>(
     b: f64,
     a_valid: bool,
 ) -> Option<f64> {
-    let (mut valid, mut invalid) = if a_valid { (a, b) } else { (b, a) };
+    let (outer, mut invalid) = if a_valid { (a, b) } else { (b, a) };
+    let mut valid = outer;
     for _ in 0..55 {
         let mid = 0.5 * (valid + invalid);
         if f(mid).is_some() {
@@ -390,10 +439,14 @@ fn bisect_domain_edge<F: Fn(f64) -> Option<f64>>(
     }
     let fv = f(valid)?;
     if fv.abs() < 1e-8 {
-        Some(valid)
-    } else {
-        None
+        return Some(valid);
     }
+    // Sign change between domain boundary and valid endpoint (e.g. √(x-2) - 0.05 = 0)
+    let fo = f(outer)?;
+    if (fv < 0.0 && fo > 0.0) || (fv > 0.0 && fo < 0.0) {
+        return brent_root(f, valid, outer, fv, fo);
+    }
+    None
 }
 
 fn damped_newton<F: Fn(f64) -> Option<f64>>(f: &F, start: f64) -> Option<f64> {
@@ -478,15 +531,34 @@ fn verify_real_root<F: Fn(f64) -> Option<f64>>(f: &F, r: f64) -> bool {
     if !fr.is_finite() || fr.abs() >= 1e-8 {
         return false;
     }
-    // Reject vertical asymptotes / jump discontinuities (e.g. tan(x) at π/2, 1/x at 0)
-    let delta = 1e-5 * r.abs().max(1.0);
-    let left_bad = match f(r - delta) {
-        Some(v) => !v.is_finite() || v.abs() > 1e5,
-        None => false, // allow one-sided domain endpoints like √(x - 2) = 0
-    };
-    let right_bad = match f(r + delta) {
-        Some(v) => !v.is_finite() || v.abs() > 1e5,
-        None => false,
-    };
-    !(left_bad || right_bad)
+    // Two-scale pole / discontinuity test (delta vs delta/10):
+    // genuine steep roots shrink as we approach r, while poles diverge or jump.
+    let d1 = 1e-5 * r.abs().max(1.0);
+    let d2 = 1e-6 * r.abs().max(1.0);
+    for side in [-1.0f64, 1.0f64] {
+        let s1 = f(r + side * d1);
+        let s2 = f(r + side * d2);
+        match (s1, s2) {
+            (Some(v1), Some(v2)) => {
+                if !v1.is_finite() || !v2.is_finite() {
+                    return false;
+                }
+                if v2.abs() > 1e5 && v2.abs() > 0.5 * v1.abs().max(1.0) {
+                    return false;
+                }
+            }
+            (Some(v1), None) => {
+                if !v1.is_finite() || v1.abs() > 1e5 {
+                    return false;
+                }
+            }
+            (None, Some(v2)) => {
+                if !v2.is_finite() || v2.abs() > 1e5 {
+                    return false;
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    true
 }

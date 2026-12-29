@@ -197,7 +197,7 @@ pub fn output_nodes_to_latex(nodes: &[OutputNode]) -> String {
                 if is_simple_latex_base(&b) {
                     out.push_str(&format!("{}^{{{}}}", b, e));
                 } else {
-                    out.push_str(&format!("{{{}}}^{{{}}}", b, e));
+                    out.push_str(&format!("\\left({}\\right)^{{{}}}", b, e));
                 }
             }
             OutputNode::Pow10 { exp } => {
@@ -231,7 +231,7 @@ pub fn output_nodes_to_typst(nodes: &[OutputNode]) -> String {
                         match ch {
                             '−' => out.push('-'),
                             '×' => out.push_str(" times "),
-                            '÷' => out.push_str(" / "),
+                            '÷' => out.push_str(" div "),
                             '∠' => out.push_str(" angle "),
                             _ => out.push(ch),
                         }
@@ -254,7 +254,8 @@ pub fn output_nodes_to_typst(nodes: &[OutputNode]) -> String {
                     }
                 }
                 "×" | "*" => out.push_str(" times "),
-                "÷" | "/" => out.push_str(" / "),
+                "÷" => out.push_str(" div "),
+                "/" => out.push_str(" / "),
                 "=" => out.push_str(" = "),
                 "∠" => out.push_str(" angle "),
                 other => out.push_str(other),
@@ -415,6 +416,7 @@ fn latex_symbol_part(s: &str) -> &str {
         "σ" => "\\sigma",
         "ε" => "\\varepsilon",
         "Φ" => "\\Phi",
+        "π" => "\\pi",
         "∞" => "\\infty",
         "atm" => "\\mathrm{atm}",
         other => other,
@@ -600,7 +602,7 @@ fn nodes_to_latex(nodes: &[Node]) -> String {
                 let piece = if is_simple_latex_base(&b) {
                     format!("{}^{{{}}}", b, e)
                 } else {
-                    format!("{{{}}}^{{{}}}", b, e)
+                    format!("\\left({}\\right)^{{{}}}", b, e)
                 };
                 push_latex_piece(&mut out, &piece);
                 prev_is_atom = true;
@@ -756,6 +758,7 @@ fn typst_symbol_part(s: &str) -> &str {
         "σ" => "sigma",
         "ε" => "epsilon",
         "Φ" => "Phi",
+        "π" => "pi",
         "∞" => "infinity",
         "atm" => "\"atm\"",
         other => other,
@@ -838,11 +841,11 @@ fn nodes_to_typst(nodes: &[Node]) -> String {
                 prev_is_atom = false;
             }
             Node::Op(OpKind::Ncr) => {
-                out.push_str(" nCr ");
+                out.push_str(" op(\"nCr\") ");
                 prev_is_atom = false;
             }
             Node::Op(OpKind::Npr) => {
-                out.push_str(" nPr ");
+                out.push_str(" op(\"nPr\") ");
                 prev_is_atom = false;
             }
             Node::Op(OpKind::PolarAngle) => {
@@ -892,7 +895,7 @@ fn nodes_to_typst(nodes: &[Node]) -> String {
                     FuncKind::Log => "log(",
                     FuncKind::Ln => "ln(",
                     FuncKind::Arg => "arg(",
-                    FuncKind::Conj => "conj(",
+                    FuncKind::Conj => "op(\"conj\")(",
                     FuncKind::RealPart => "Re(",
                     FuncKind::ImagPart => "Im(",
                 };
@@ -1824,6 +1827,9 @@ fn format_polar(
     }
     let r = c.abs();
     let theta = c.arg_in_mode(angle_mode).map(|v| v.re).unwrap_or(0.0);
+    if !r.is_finite() || !theta.is_finite() {
+        return FormattedOutput::empty();
+    }
     let r_fmt = format_decimal(r, rounding, decimal_sep);
     let t_fmt = format_decimal(theta, rounding, decimal_sep);
 
@@ -2091,10 +2097,10 @@ fn format_sexagesimal(num: f64, decimal_sep: &str) -> FormattedOutput {
 /// across the entire finite `f64` range (including subnormals down to `5e-324`
 /// and numbers near `±1.79e308`).
 fn div_pow10_safe(num: f64, exp: i32) -> f64 {
-    if num == 0.0 || exp == 0 {
+    if num == 0.0 || exp == 0 || !num.is_finite() {
         return num;
     }
-    let mut rem = -exp;
+    let mut rem = exp.saturating_neg();
     let mut val = num;
     while rem > 300 {
         val *= 1e300;
@@ -2117,6 +2123,9 @@ fn format_eng(
     rounding: RoundingMode,
     decimal_sep: &str,
 ) -> FormattedOutput {
+    if !num.is_finite() {
+        return FormattedOutput::empty();
+    }
     let exp = if num == 0.0 {
         0
     } else {
@@ -2142,21 +2151,47 @@ fn format_eng(
     }
 }
 
+fn round_fixed_carry_safe(num: f64, places: usize) -> f64 {
+    if num == 0.0 || !num.is_finite() {
+        return 0.0;
+    }
+    let p = places.min(9);
+    let abs = num.abs();
+    let int_part = abs.trunc();
+    let frac_part = abs.fract();
+    let scale = 10f64.powi(p as i32);
+    let frac_scaled = (frac_part * scale).round();
+    let mag = if frac_scaled >= scale {
+        int_part + 1.0
+    } else {
+        int_part + frac_scaled / scale
+    };
+    if mag == 0.0 {
+        0.0
+    } else if num < 0.0 {
+        -mag
+    } else {
+        mag
+    }
+}
+
 fn format_decimal(num: f64, rounding: RoundingMode, decimal_sep: &str) -> FormattedOutput {
+    if !num.is_finite() {
+        return FormattedOutput::empty();
+    }
     let abs = num.abs();
 
     match rounding {
         RoundingMode::Fix(places) => {
+            let p = (places as usize).min(9);
             if abs >= 1e10 {
-                return format_scientific(num, Some(places as usize), decimal_sep);
+                return format_scientific(num, Some(p), decimal_sep);
             }
-            let s = format_fixed_decimal(num, places as usize, decimal_sep);
-            // Re-check if rounding pushed |num| to >= 1e10
-            let scale = 10f64.powi(places as i32);
-            let rounded = (num * scale).round() / scale;
-            if rounded.abs() >= 1e10 {
-                return format_scientific(rounded, Some(places as usize), decimal_sep);
+            let rounded = round_fixed_carry_safe(num, p);
+            if !rounded.is_finite() || rounded.abs() >= 1e10 {
+                return format_scientific(rounded, Some(p), decimal_sep);
             }
+            let s = format_fixed_decimal(num, p, decimal_sep);
             build_plain_output(&s)
         }
         RoundingMode::Norm1 | RoundingMode::Norm2 => {
@@ -2165,8 +2200,14 @@ fn format_decimal(num: f64, rounding: RoundingMode, decimal_sep: &str) -> Format
                 RoundingMode::Norm2 => 1e-9,
                 _ => 1e-2,
             };
-            // Round to 10 significant digits first to prevent boundary artifacts like 10×10^9
+            // Bypass round_sig_figs for large magnitudes and let format_scientific round the mantissa
+            if abs >= 1e10 {
+                return format_scientific(num, None, decimal_sep);
+            }
             let rounded = round_sig_figs(num, 10);
+            if !rounded.is_finite() {
+                return format_scientific(num, None, decimal_sep);
+            }
             let r_abs = rounded.abs();
             if r_abs >= 1e10 || (rounded != 0.0 && r_abs < lower) {
                 return format_scientific(rounded, None, decimal_sep);
@@ -2178,6 +2219,10 @@ fn format_decimal(num: f64, rounding: RoundingMode, decimal_sep: &str) -> Format
 }
 
 fn format_scientific(num: f64, fix_places: Option<usize>, decimal_sep: &str) -> FormattedOutput {
+    if !num.is_finite() {
+        return FormattedOutput::empty();
+    }
+    let fix_places = fix_places.map(|p| p.min(9));
     if num == 0.0 {
         let s = match fix_places {
             Some(p) => format_fixed_decimal(0.0, p, decimal_sep),
@@ -2190,25 +2235,25 @@ fn format_scientific(num: f64, fix_places: Option<usize>, decimal_sep: &str) -> 
     let abs = num.abs();
     let mut exp = abs.log10().floor() as i32;
     let mut mant = div_pow10_safe(abs, exp);
+    if !mant.is_finite() {
+        return FormattedOutput::empty();
+    }
     if mant < 1.0 && mant > 0.0 {
         mant *= 10.0;
-        exp -= 1;
+        exp = exp.saturating_sub(1);
     } else if mant >= 10.0 {
         mant /= 10.0;
-        exp += 1;
+        exp = exp.saturating_add(1);
     }
 
     // Round mantissa and handle carry to 10.0
     let mant_rounded = match fix_places {
-        Some(p) => {
-            let sc = 10f64.powi(p as i32);
-            (mant * sc).round() / sc
-        }
+        Some(p) => round_fixed_carry_safe(mant, p),
         None => round_sig_figs(mant, 10),
     };
     if mant_rounded >= 10.0 {
         mant = mant_rounded / 10.0;
-        exp += 1;
+        exp = exp.saturating_add(1);
     } else {
         mant = mant_rounded;
     }
@@ -2226,31 +2271,60 @@ fn round_sig_figs(num: f64, sig: i32) -> f64 {
         return 0.0;
     }
     let exp = num.abs().log10().floor() as i32;
-    let shift = sig - 1 - exp;
+    let shift = sig.saturating_sub(1).saturating_sub(exp);
     if (0..=300).contains(&shift) {
         let sc = 10f64.powi(shift);
         let r = (num * sc).round() / sc;
-        if r == 0.0 { 0.0 } else { r }
+        if !r.is_finite() {
+            num
+        } else if r == 0.0 {
+            0.0
+        } else {
+            r
+        }
     } else if (-300..0).contains(&shift) {
         let sc = 10f64.powi(-shift);
         let r = (num / sc).round() * sc;
-        if r == 0.0 { 0.0 } else { r }
+        if !r.is_finite() {
+            num
+        } else if r == 0.0 {
+            0.0
+        } else {
+            r
+        }
     } else {
         num
     }
 }
 
 fn format_fixed_decimal(num: f64, places: usize, decimal_sep: &str) -> String {
-    let scale = 10f64.powi(places as i32);
-    let mut rounded = (num * scale).round() / scale;
-    if rounded == 0.0 {
-        rounded = 0.0;
+    if !num.is_finite() {
+        return "0".to_string();
     }
-    let raw = format!("{:.*}", places, rounded);
-    if decimal_sep == "." {
-        raw
+    let p = places.min(9);
+    let abs = num.abs();
+    let int_part = abs.trunc();
+    let frac_part = abs.fract();
+    let scale = 10f64.powi(p as i32);
+    let frac_scaled = (frac_part * scale).round();
+    let (int_carried, frac_int) = if frac_scaled >= scale {
+        (int_part + 1.0, 0u64)
     } else {
-        raw.replace('.', decimal_sep)
+        (int_part, frac_scaled as u64)
+    };
+    let is_zero = int_carried == 0.0 && frac_int == 0;
+    let sign = if num < 0.0 && !is_zero { "-" } else { "" };
+    if p == 0 {
+        format!("{}{:.0}", sign, int_carried)
+    } else {
+        format!(
+            "{}{:.0}{}{:0>width$}",
+            sign,
+            int_carried,
+            decimal_sep,
+            frac_int,
+            width = p
+        )
     }
 }
 

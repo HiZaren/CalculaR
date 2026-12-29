@@ -227,14 +227,28 @@ fn detect_format(raw: &str) -> PasteFormat {
 fn strip_outer_math_delims(mut s: &str) -> &str {
     loop {
         let t = s.trim();
-        if t.len() >= 4
-            && ((t.starts_with("$$") && t.ends_with("$$"))
-                || (t.starts_with("\\[") && t.ends_with("\\]"))
-                || (t.starts_with("\\(") && t.ends_with("\\)")))
-        {
-            s = &t[2..t.len() - 2];
+        if t.len() >= 4 && t.starts_with("$$") && t.ends_with("$$") {
+            let inner = &t[2..t.len() - 2];
+            if !inner.contains("$$") {
+                s = inner;
+                continue;
+            }
+            return t;
+        } else if t.len() >= 4 && t.starts_with("\\[") && t.ends_with("\\]") {
+            let inner = &t[2..t.len() - 2];
+            if has_unclosed_outer_pair(inner, "\\[", "\\]") {
+                s = inner;
+                continue;
+            }
+            return t;
+        } else if t.len() >= 4 && t.starts_with("\\(") && t.ends_with("\\)") {
+            let inner = &t[2..t.len() - 2];
+            if has_unclosed_outer_pair(inner, "\\(", "\\)") {
+                s = inner;
+                continue;
+            }
+            return t;
         } else if t.len() >= 2 && t.starts_with('$') && t.ends_with('$') {
-            // Ensure no inner unescaped '$'
             let inner = &t[1..t.len() - 1];
             if !inner.contains('$') {
                 s = inner;
@@ -247,8 +261,62 @@ fn strip_outer_math_delims(mut s: &str) -> &str {
     }
 }
 
+/// Returns true iff `inner` has balanced (no premature negative depth) `open`/`close` markers.
+fn has_unclosed_outer_pair(inner: &str, open: &str, close: &str) -> bool {
+    let mut depth = 0i32;
+    let bytes = inner.as_bytes();
+    let ob = open.as_bytes();
+    let cb = close.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(ob) {
+            depth += 1;
+            i += ob.len();
+        } else if bytes[i..].starts_with(cb) {
+            depth -= 1;
+            if depth < 0 {
+                return false;
+            }
+            i += cb.len();
+        } else {
+            i += 1;
+        }
+    }
+    depth == 0
+}
+
+fn replace_sup_roots(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("<sup>") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 5..];
+        if let Some(end) = after.find("</sup>") {
+            let content = after[..end].trim();
+            let tail = after[end + 6..].trim_start();
+            if let Some(rem) = tail.strip_prefix('√') {
+                out.push_str(&format!(" \\sqrt[{}]", content));
+                rest = rem;
+                continue;
+            }
+        }
+        out.push_str("<sup>");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 fn preprocess(raw: &str) -> String {
     let inner = strip_outer_math_delims(raw);
+    let inner = inner
+        .replace("op(\"nCr\")", " nCr ")
+        .replace("op(\"nPr\")", " nPr ")
+        .replace("op(\"conj\")", " conj ")
+        .replace("\"Ans\"", " Ans ")
+        .replace("\"rad\"", " ")
+        .replace("\"gra\"", " ");
+    let inner = replace_sup_roots(&inner);
 
     // First expand Unicode superscript runs like ²³ or ⁻³ into ^(...)
     let mut expanded = String::with_capacity(inner.len() + 16);
@@ -283,6 +351,8 @@ fn preprocess(raw: &str) -> String {
             '×' | '·' | '⋅' | '∙' => expanded.push('*'),
             '÷' => expanded.push('/'),
             '√' => expanded.push_str(" sqrt "),
+            '∛' => expanded.push_str(" cbrt "),
+            '∜' => expanded.push_str(" qtrt "),
             'π' => expanded.push_str(" pi "),
             'Σ' | '∑' => expanded.push_str(" sum "),
             'Π' | '∏' => expanded.push_str(" product "),
@@ -291,8 +361,13 @@ fn preprocess(raw: &str) -> String {
             ']' | '}' => expanded.push(ch),
             '\u{00A0}' | '\u{2009}' | '\u{200A}' | '\u{202F}' => expanded.push(' '),
             '′' | '″' => expanded.push('°'),
-            '’' => expanded.push('\''),
-            '”' => expanded.push_str("''"),
+            '\'' | '’' if i > 0 && chars[i - 1].is_ascii_digit() => {
+                if i + 1 < chars.len() && matches!(chars[i + 1], '\'' | '’') {
+                    i += 1;
+                }
+                expanded.push('°');
+            }
+            '"' | '”' if i > 0 && chars[i - 1].is_ascii_digit() => expanded.push('°'),
             _ => expanded.push(ch),
         }
         i += 1;
@@ -333,7 +408,6 @@ fn preprocess(raw: &str) -> String {
     s = replace_single_brace_cmd(&s, "\\mathrm", true);
     s = replace_single_brace_cmd(&s, "\\text", false);
     s = replace_single_brace_cmd(&s, "\\operatorname", true);
-    s = s.replace("\"rad\"", " ").replace("\"gra\"", " ");
     s = s.replace('~', " ");
     s
 }
@@ -454,7 +528,14 @@ fn extract_typst_cases(s: &str) -> Option<Vec<String>> {
     let after = &t[idx + "cases(".len()..];
     let end = find_matching_delim(after, '(', ')')?;
     let trailing = after[end + 1..].trim();
-    if !trailing.is_empty() {
+    if !trailing.is_empty()
+        && !trailing.starts_with("=>")
+        && !trailing.starts_with("->")
+        && !trailing.starts_with('⇒')
+        && !trailing.starts_with('→')
+        && !trailing.starts_with('|')
+        && !trailing.starts_with(';')
+    {
         return None;
     }
     let body = &after[..end];
@@ -769,12 +850,7 @@ impl ExprParser {
             }
             if ch == '^' {
                 self.pos += 1;
-                let exp_nodes = strip_outer_parens(self.parse_script_arg(depth + 1)?);
-                if matches!(exp_nodes.as_slice(), [Node::Degree]) {
-                    out.push(Node::Degree);
-                } else {
-                    attach_power(&mut out, exp_nodes);
-                }
+                self.apply_caret_or_degree(&mut out, depth)?;
                 continue;
             }
             if ch == '!' {
@@ -825,20 +901,64 @@ impl ExprParser {
         Ok(out)
     }
 
-    fn parse_frac_operand(&mut self, depth: usize) -> Result<Vec<Node>, String> {
+    fn parse_power_rhs(&mut self, depth: usize) -> Result<Vec<Node>, String> {
+        if depth > 48 {
+            return Err("Expresión demasiado anidada".to_string());
+        }
+        let mut exp_nodes = strip_outer_parens(self.parse_script_arg(depth + 1)?);
         self.skip_ws();
-        let mut nodes = self.parse_atom(depth)?;
-        if nodes.is_empty() {
+        if self.peek() == Some('^') {
+            self.pos += 1;
+            let next_exp = self.parse_power_rhs(depth + 1)?;
+            if matches!(next_exp.as_slice(), [Node::Degree]) {
+                exp_nodes.push(Node::Degree);
+            } else {
+                attach_power(&mut exp_nodes, next_exp)?;
+            }
+        }
+        Ok(exp_nodes)
+    }
+
+    fn apply_caret_or_degree(&mut self, target: &mut Vec<Node>, depth: usize) -> Result<(), String> {
+        let exp_nodes = self.parse_power_rhs(depth)?;
+        if matches!(exp_nodes.as_slice(), [Node::Degree]) {
+            target.push(Node::Degree);
+            Ok(())
+        } else {
+            attach_power(target, exp_nodes)
+        }
+    }
+
+    fn parse_frac_operand(&mut self, depth: usize) -> Result<Vec<Node>, String> {
+        if depth > 48 {
+            return Err("Expresión demasiado anidada".to_string());
+        }
+        self.skip_ws();
+        let mut nodes = Vec::new();
+        while let Some(s) = self.peek() {
+            if s == '+' {
+                self.pos += 1;
+                self.skip_ws();
+            } else if s == '-' {
+                self.pos += 1;
+                nodes.push(Node::Op(OpKind::Minus));
+                self.skip_ws();
+            } else {
+                break;
+            }
+        }
+        let atom = self.parse_atom(depth)?;
+        if atom.is_empty() {
             return Err("Denominador vacío".to_string());
         }
-        // Attach any trailing power/factorial to the denominator operand
+        nodes.extend(atom);
+        // Attach any trailing power/factorial/postfix/polar angle to the denominator operand
         loop {
             self.skip_ws();
             match self.peek() {
                 Some('^') => {
                     self.pos += 1;
-                    let exp_nodes = self.parse_script_arg(depth + 1)?;
-                    attach_power(&mut nodes, strip_outer_parens(exp_nodes));
+                    self.apply_caret_or_degree(&mut nodes, depth)?;
                 }
                 Some('!') => {
                     self.pos += 1;
@@ -852,15 +972,21 @@ impl ExprParser {
                     self.pos += 1;
                     nodes.push(Node::Degree);
                 }
+                Some('∠') => {
+                    self.pos += 1;
+                    nodes.push(Node::Op(OpKind::PolarAngle));
+                    let rhs = self.parse_frac_operand(depth + 1)?;
+                    nodes.extend(rhs);
+                }
                 Some(c) if c.is_ascii_alphabetic() => {
                     let save = self.pos;
                     let w = self.read_word();
                     let lw = w.to_ascii_lowercase();
-                    if lw == "ncr" || lw == "npr" {
-                        nodes.push(Node::Op(if lw == "ncr" {
-                            OpKind::Ncr
-                        } else {
-                            OpKind::Npr
+                    if lw == "ncr" || lw == "npr" || lw == "angle" {
+                        nodes.push(Node::Op(match lw.as_str() {
+                            "ncr" => OpKind::Ncr,
+                            "npr" => OpKind::Npr,
+                            _ => OpKind::PolarAngle,
                         }));
                         let rhs = self.parse_frac_operand(depth + 1)?;
                         nodes.extend(rhs);
@@ -888,7 +1014,7 @@ impl ExprParser {
             let next_after = self.chars.get(after_10).copied();
             if next_after == Some('^') {
                 self.pos = after_10 + 1;
-                let exp_nodes = self.parse_script_arg(depth + 1)?;
+                let exp_nodes = self.parse_power_rhs(depth)?;
                 out.push(Node::Pow10 {
                     exp: Slot::from_nodes(strip_outer_parens(exp_nodes)),
                 });
@@ -935,21 +1061,29 @@ impl ExprParser {
     fn parse_single_char_or_atom(&mut self, depth: usize) -> Result<Vec<Node>, String> {
         self.skip_ws();
         match self.peek() {
-            Some(c) if c.is_ascii_digit() => {
+            Some(c) if c.is_ascii_digit() || (self.format != PasteFormat::Latex && c == '.') => {
                 if self.format == PasteFormat::Latex {
                     self.pos += 1;
                     Ok(vec![Node::Digit(c)])
                 } else {
-                    let mut digits = Vec::new();
+                    let mut nodes = Vec::new();
+                    let mut seen_dot = false;
                     while let Some(d) = self.peek() {
                         if d.is_ascii_digit() {
-                            digits.push(Node::Digit(d));
+                            nodes.push(Node::Digit(d));
+                            self.pos += 1;
+                        } else if d == '.' && !seen_dot {
+                            seen_dot = true;
+                            nodes.push(Node::DecimalPoint);
                             self.pos += 1;
                         } else {
                             break;
                         }
                     }
-                    Ok(digits)
+                    if matches!(nodes.as_slice(), [Node::DecimalPoint]) {
+                        return Err("Exponente decimal inválido".to_string());
+                    }
+                    Ok(nodes)
                 }
             }
             Some('{') => self.parse_braced_group(depth),
@@ -1166,6 +1300,12 @@ impl ExprParser {
                     '%' => Ok(vec![Node::Const(ConstKind::Percent)]),
                     '{' => {
                         let inner = self.parse_expr(depth)?;
+                        self.skip_ws();
+                        if self.starts_with("\\}") {
+                            self.pos += 2;
+                        } else {
+                            return Err("Llave '\\}' sin cerrar".to_string());
+                        }
                         let mut nodes = vec![Node::LParen];
                         nodes.extend(inner);
                         nodes.push(Node::RParen);
@@ -1187,18 +1327,7 @@ impl ExprParser {
                 ) {
                     if is_d_over_dx(&num, &den) {
                         let expr = self.parse_func_arg(depth + 1)?;
-                        let mut at = Vec::new();
-                        self.skip_ws();
-                        if self.starts_with("|") || self.starts_with("_{") {
-                            if self.peek() == Some('|') {
-                                self.pos += 1;
-                                self.skip_ws();
-                            }
-                            if self.peek() == Some('_') {
-                                self.pos += 1;
-                                at = self.parse_bound_script_arg(depth + 1)?;
-                            }
-                        }
+                        let at = self.parse_optional_eval_at(depth + 1)?;
                         return Ok(vec![Node::Deriv {
                             expr: Slot::from_nodes(expr),
                             at: Slot::from_nodes(at),
@@ -1222,7 +1351,12 @@ impl ExprParser {
                         return Err("Índice de raíz sin cerrar".to_string());
                     }
                     self.pos += 1;
-                    let body = self.parse_latex_frac_arg(depth + 1)?;
+                    self.skip_ws();
+                    let body = if matches!(self.peek(), Some('(' | '-')) {
+                        strip_outer_parens(self.parse_sqrt_arg(depth + 1)?)
+                    } else {
+                        self.parse_latex_frac_arg(depth + 1)?
+                    };
                     Ok(vec![Node::NthRoot {
                         index: Slot::from_nodes(idx),
                         body: Slot::from_nodes(body),
@@ -1295,6 +1429,26 @@ impl ExprParser {
         }
     }
 
+    fn parse_optional_eval_at(&mut self, depth: usize) -> Result<Vec<Node>, String> {
+        self.skip_ws();
+        let save = self.pos;
+        if self.peek() == Some('|') {
+            self.pos += 1;
+            self.skip_ws();
+            if self.peek() == Some('_') {
+                self.pos += 1;
+                return self.parse_bound_script_arg(depth);
+            }
+            self.pos = save;
+            return Ok(Vec::new());
+        }
+        if self.starts_with("_{") {
+            self.pos += 1;
+            return self.parse_bound_script_arg(depth);
+        }
+        Ok(Vec::new())
+    }
+
     /// Parses a subscript bound like `{x=1}`, `(x=1)`, `{1}`, or `1`,
     /// stripping any leading `<var>=` assignment prefix.
     fn parse_bound_script_arg(&mut self, depth: usize) -> Result<Vec<Node>, String> {
@@ -1326,31 +1480,51 @@ impl ExprParser {
 
     fn parse_named_func(&mut self, func: FuncKind, depth: usize) -> Result<Vec<Node>, String> {
         self.skip_ws();
-        // Handle \sin^{-1}(x) or sin^(-1)(x)
-        let effective = if self.peek() == Some('^') {
-            let save = self.pos;
+        // Handle \sin^{-1}(x), ln^(-1)(x), log^(-1)(x), and \sin^2(x) / sin^2(x)
+        let mut wrap_pow: Option<Vec<Node>> = None;
+        let mut effective = func;
+        let mut exp_inv_base: Option<Vec<Node>> = None;
+
+        if self.peek() == Some('^') {
             self.pos += 1;
-            let exp = self.parse_script_arg(depth + 1).ok();
+            let exp = strip_outer_parens(self.parse_script_arg(depth + 1)?);
             let is_inv = matches!(
-                exp.as_deref(),
-                Some([Node::Op(OpKind::Minus), Node::Digit('1')])
+                exp.as_slice(),
+                [Node::Op(OpKind::Minus), Node::Digit('1')]
             );
             if is_inv {
-                inverse_func(func).unwrap_or(func)
+                if func == FuncKind::Ln {
+                    exp_inv_base = Some(vec![Node::Const(ConstKind::EulerE)]);
+                } else if func == FuncKind::Log {
+                    exp_inv_base = Some(vec![Node::Digit('1'), Node::Digit('0')]);
+                } else if let Some(inv) = inverse_func(func) {
+                    effective = inv;
+                } else {
+                    wrap_pow = Some(exp);
+                }
             } else {
-                self.pos = save;
-                func
+                wrap_pow = Some(exp);
             }
-        } else {
-            func
-        };
+        }
 
         let arg = self.parse_func_arg(depth + 1)?;
+        if let Some(base_nodes) = exp_inv_base {
+            return Ok(vec![Node::Pow {
+                base: Slot::from_nodes(base_nodes),
+                exp: Slot::from_nodes(strip_outer_parens(arg)),
+            }]);
+        }
         // Remember: Node::Func ALREADY implies the opening '('!
         let mut nodes = Vec::with_capacity(arg.len() + 2);
         nodes.push(Node::Func(effective));
         nodes.extend(arg);
         nodes.push(Node::RParen);
+        if let Some(exp) = wrap_pow {
+            return Ok(vec![Node::Pow {
+                base: Slot::from_nodes(nodes),
+                exp: Slot::from_nodes(exp),
+            }]);
+        }
         Ok(nodes)
     }
 
@@ -1386,15 +1560,27 @@ impl ExprParser {
             }
             Some('{') => self.parse_braced_group(depth),
             Some(_) => {
-                // e.g. \sin x or \sin \frac{\pi}{6} — parse single atom (+ optional power/frac)
-                let mut inner = self.parse_atom(depth)?;
+                // e.g. \sin -x, \sin x, or \sin \frac{\pi}{6} — allow unary +/- then atom
+                let mut inner = Vec::new();
+                while let Some(s) = self.peek() {
+                    if s == '+' {
+                        self.pos += 1;
+                        self.skip_ws();
+                    } else if s == '-' {
+                        self.pos += 1;
+                        inner.push(Node::Op(OpKind::Minus));
+                        self.skip_ws();
+                    } else {
+                        break;
+                    }
+                }
+                inner.extend(self.parse_atom(depth)?);
                 loop {
                     self.skip_ws();
                     match self.peek() {
                         Some('^') => {
                             self.pos += 1;
-                            let exp_nodes = self.parse_script_arg(depth + 1)?;
-                            attach_power(&mut inner, strip_outer_parens(exp_nodes));
+                            self.apply_caret_or_degree(&mut inner, depth)?;
                         }
                         Some('/') if self.format != PasteFormat::Latex => {
                             self.pos += 1;
@@ -1439,8 +1625,7 @@ impl ExprParser {
                     self.skip_ws();
                     if self.peek() == Some('^') {
                         self.pos += 1;
-                        let exp_nodes = self.parse_script_arg(depth + 1)?;
-                        attach_power(&mut inner, strip_outer_parens(exp_nodes));
+                        self.apply_caret_or_degree(&mut inner, depth)?;
                     } else {
                         break;
                     }
@@ -1454,8 +1639,7 @@ impl ExprParser {
                     self.skip_ws();
                     if self.peek() == Some('^') {
                         self.pos += 1;
-                        let exp_nodes = self.parse_script_arg(depth + 1)?;
-                        attach_power(&mut inner, strip_outer_parens(exp_nodes));
+                        self.apply_caret_or_degree(&mut inner, depth)?;
                     } else {
                         break;
                     }
@@ -1481,28 +1665,41 @@ impl ExprParser {
                 break;
             }
         }
-        // Parse integrand until `dx` / `dif x`
+        // Parse integrand until `dx` / `d x` / `dif x` (case-insensitive variable x/X)
         let mut expr_nodes = Vec::new();
         loop {
             self.skip_ws();
             if self.peek().is_none() || matches!(self.peek(), Some(')' | '}' | ']' | '=')) {
                 break;
             }
-            if self.starts_with("dx") && !self.peek_at(2).map(|c| c.is_ascii_alphabetic()).unwrap_or(false) {
-                self.pos += 2;
-                break;
-            }
-            if self.starts_with("dif ") || self.starts_with("dif\t") {
-                self.pos += 3;
-                self.skip_ws();
-                if matches!(self.peek(), Some('x' | 'X')) {
+            if matches!(self.peek(), Some('d')) {
+                let save = self.pos;
+                self.pos += 1;
+                let had_ws = self.peek().is_some_and(char::is_whitespace);
+                if had_ws {
+                    self.skip_ws();
+                    if matches!(self.peek(), Some('x' | 'X'))
+                        && !self.peek_at(1).is_some_and(|c| c.is_ascii_alphabetic())
+                    {
+                        self.pos += 1;
+                        break;
+                    }
+                } else if matches!(self.peek(), Some('x' | 'X'))
+                    && !self.peek_at(1).is_some_and(|c| c.is_ascii_alphabetic())
+                {
                     self.pos += 1;
+                    break;
+                } else if self.starts_with("if")
+                    && self.peek_at(2).is_some_and(char::is_whitespace)
+                {
+                    self.pos += 2;
+                    self.skip_ws();
+                    if matches!(self.peek(), Some('x' | 'X')) {
+                        self.pos += 1;
+                    }
+                    break;
                 }
-                break;
-            }
-            if self.starts_with("d x") && !self.peek_at(3).map(|c| c.is_ascii_alphabetic()).unwrap_or(false) {
-                self.pos += 3;
-                break;
+                self.pos = save;
             }
             match self.peek() {
                 Some('+') => {
@@ -1521,6 +1718,9 @@ impl ExprParser {
                     self.pos += 1;
                     let num = pop_prev_frac_operand(&mut expr_nodes);
                     let den = self.parse_frac_operand(depth + 1)?;
+                    if num.is_empty() || den.is_empty() {
+                        return Err("Fracción inválida en integral".to_string());
+                    }
                     expr_nodes.push(Node::Frac {
                         num: Slot::from_nodes(strip_outer_parens(num)),
                         den: Slot::from_nodes(strip_outer_parens(den)),
@@ -1528,14 +1728,32 @@ impl ExprParser {
                 }
                 Some('^') => {
                     self.pos += 1;
-                    let exp = self.parse_script_arg(depth + 1)?;
-                    attach_power(&mut expr_nodes, strip_outer_parens(exp));
+                    self.apply_caret_or_degree(&mut expr_nodes, depth)?;
+                }
+                Some('!') => {
+                    self.pos += 1;
+                    expr_nodes.push(Node::Factorial);
+                }
+                Some('%') => {
+                    self.pos += 1;
+                    expr_nodes.push(Node::Const(ConstKind::Percent));
+                }
+                Some('°') => {
+                    self.pos += 1;
+                    expr_nodes.push(Node::Degree);
+                }
+                Some('∠') => {
+                    self.pos += 1;
+                    expr_nodes.push(Node::Op(OpKind::PolarAngle));
                 }
                 _ => {
                     let atom = self.parse_atom(depth + 1)?;
                     expr_nodes.extend(atom);
                 }
             }
+        }
+        if expr_nodes.is_empty() {
+            return Err("Integrando vacío".to_string());
         }
         Ok(vec![Node::Integ {
             expr: Slot::from_nodes(expr_nodes),
@@ -1574,6 +1792,9 @@ impl ExprParser {
                 return Err("Paréntesis sin cerrar".to_string());
             }
             self.pos += 1;
+            if expr_nodes.is_empty() {
+                return Err("Cuerpo vacío en sumatorio/productorio".to_string());
+            }
             let node = if is_sum {
                 Node::Sum {
                     expr: Slot::from_nodes(strip_outer_parens(expr_nodes)),
@@ -1640,6 +1861,9 @@ impl ExprParser {
                     self.pos += 1;
                     let num = pop_prev_frac_operand(&mut expr_nodes);
                     let den = self.parse_frac_operand(depth + 1)?;
+                    if num.is_empty() || den.is_empty() {
+                        return Err("Fracción inválida en sumatorio/productorio".to_string());
+                    }
                     expr_nodes.push(Node::Frac {
                         num: Slot::from_nodes(strip_outer_parens(num)),
                         den: Slot::from_nodes(strip_outer_parens(den)),
@@ -1647,12 +1871,23 @@ impl ExprParser {
                 }
                 '^' => {
                     self.pos += 1;
-                    let exp = self.parse_script_arg(depth + 1)?;
-                    attach_power(&mut expr_nodes, strip_outer_parens(exp));
+                    self.apply_caret_or_degree(&mut expr_nodes, depth)?;
                 }
                 '!' => {
                     self.pos += 1;
                     expr_nodes.push(Node::Factorial);
+                }
+                '%' => {
+                    self.pos += 1;
+                    expr_nodes.push(Node::Const(ConstKind::Percent));
+                }
+                '°' => {
+                    self.pos += 1;
+                    expr_nodes.push(Node::Degree);
+                }
+                '∠' => {
+                    self.pos += 1;
+                    expr_nodes.push(Node::Op(OpKind::PolarAngle));
                 }
                 _ => {
                     let atom = self.parse_atom(depth + 1)?;
@@ -1661,6 +1896,9 @@ impl ExprParser {
             }
         }
         let body = strip_outer_parens(expr_nodes);
+        if body.is_empty() {
+            return Err("Cuerpo vacío en sumatorio/productorio".to_string());
+        }
         let node = if is_sum {
             Node::Sum {
                 expr: Slot::from_nodes(body),
@@ -1709,6 +1947,42 @@ impl ExprParser {
         // Check known functions / Typst keywords first
         match lower.as_str() {
             "frac" => {
+                let save = self.pos;
+                self.skip_ws();
+                if self.peek() == Some('(') {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.starts_with("dif")
+                        && self.peek_at(3).is_some_and(|c| c == ',' || c.is_whitespace())
+                    {
+                        self.pos += 3;
+                        self.skip_ws();
+                        if self.peek() == Some(',') {
+                            self.pos += 1;
+                            self.skip_ws();
+                            if self.starts_with("dif")
+                                && self.peek_at(3).is_some_and(|c| c.is_whitespace())
+                            {
+                                self.pos += 3;
+                                self.skip_ws();
+                                if matches!(self.peek(), Some('x' | 'X')) {
+                                    self.pos += 1;
+                                    self.skip_ws();
+                                    if self.peek() == Some(')') {
+                                        self.pos += 1;
+                                        let expr = self.parse_func_arg(depth + 1)?;
+                                        let at = self.parse_optional_eval_at(depth + 1)?;
+                                        return Ok(vec![Node::Deriv {
+                                            expr: Slot::from_nodes(expr),
+                                            at: Slot::from_nodes(at),
+                                        }]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.pos = save;
                 let (num, den) = self.parse_two_arg_call(depth + 1)?;
                 return Ok(vec![Node::Frac {
                     num: Slot::from_nodes(strip_outer_parens(num)),
@@ -1718,6 +1992,20 @@ impl ExprParser {
             "sqrt" => {
                 let arg = self.parse_sqrt_arg(depth + 1)?;
                 return Ok(vec![Node::Sqrt {
+                    body: Slot::from_nodes(strip_outer_parens(arg)),
+                }]);
+            }
+            "cbrt" => {
+                let arg = self.parse_sqrt_arg(depth + 1)?;
+                return Ok(vec![Node::NthRoot {
+                    index: Slot::from_nodes(vec![Node::Digit('3')]),
+                    body: Slot::from_nodes(strip_outer_parens(arg)),
+                }]);
+            }
+            "qtrt" => {
+                let arg = self.parse_sqrt_arg(depth + 1)?;
+                return Ok(vec![Node::NthRoot {
+                    index: Slot::from_nodes(vec![Node::Digit('4')]),
                     body: Slot::from_nodes(strip_outer_parens(arg)),
                 }]);
             }
@@ -1754,7 +2042,39 @@ impl ExprParser {
                     exp: Slot::from_nodes(strip_outer_parens(arg)),
                 }]);
             }
-            "log" => return self.parse_log_or_func(FuncKind::Log, depth + 1),
+            "log" => {
+                // Support log10(x) and log2(x) when followed by an argument starter
+                if self.peek() == Some('1') && self.peek_at(1) == Some('0') {
+                    let mut j = 2usize;
+                    while self.peek_at(j).is_some_and(char::is_whitespace) {
+                        j += 1;
+                    }
+                    if self
+                        .peek_at(j)
+                        .is_some_and(|c| matches!(c, '(' | '{' | '\\') || c.is_ascii_alphanumeric())
+                    {
+                        self.pos += 2;
+                        return self.parse_named_func(FuncKind::Log, depth + 1);
+                    }
+                } else if self.peek() == Some('2') {
+                    let mut j = 1usize;
+                    while self.peek_at(j).is_some_and(char::is_whitespace) {
+                        j += 1;
+                    }
+                    if self
+                        .peek_at(j)
+                        .is_some_and(|c| matches!(c, '(' | '{' | '\\') || c.is_ascii_alphanumeric())
+                    {
+                        self.pos += 1;
+                        let arg = self.parse_func_arg(depth + 1)?;
+                        return Ok(vec![Node::LogN {
+                            base: Slot::from_nodes(vec![Node::Digit('2')]),
+                            arg: Slot::from_nodes(strip_outer_parens(arg)),
+                        }]);
+                    }
+                }
+                return self.parse_log_or_func(FuncKind::Log, depth + 1);
+            }
             "ln" => return self.parse_named_func(FuncKind::Ln, depth + 1),
             "sin" => return self.parse_named_func(FuncKind::Sin, depth + 1),
             "cos" => return self.parse_named_func(FuncKind::Cos, depth + 1),
@@ -1931,7 +2251,7 @@ fn pop_prev_frac_operand(out: &mut Vec<Node>) -> Vec<Node> {
                     break;
                 }
             }
-            Node::Op(OpKind::Ncr | OpKind::Npr) => i -= 1,
+            Node::Op(OpKind::Ncr | OpKind::Npr | OpKind::PolarAngle) => i -= 1,
             Node::Op(_) | Node::Eq | Node::Sto(_) => {
                 if paren_depth > 0 {
                     i -= 1;
@@ -1945,53 +2265,60 @@ fn pop_prev_frac_operand(out: &mut Vec<Node>) -> Vec<Node> {
     out.split_off(i)
 }
 
-fn attach_power(out: &mut Vec<Node>, exp_nodes: Vec<Node>) {
+fn attach_power(out: &mut Vec<Node>, exp_nodes: Vec<Node>) -> Result<(), String> {
     if out.is_empty() {
-        out.push(Node::Pow {
-            base: Slot::empty(),
-            exp: Slot::from_nodes(exp_nodes),
-        });
-        return;
+        return Err("Falta la base del exponente".to_string());
     }
     let mut i = out.len();
-    while i > 0 && matches!(out[i - 1], Node::Factorial) {
+    while i > 0
+        && matches!(
+            out[i - 1],
+            Node::Factorial | Node::Const(ConstKind::Percent) | Node::Degree | Node::Pow10 { .. }
+        )
+    {
         i -= 1;
     }
-    let start = if i == 0 {
-        out.len()
-    } else {
-        match out[i - 1] {
-            Node::Digit(_) | Node::DecimalPoint => {
-                let mut j = i;
-                while j > 0 && matches!(out[j - 1], Node::Digit(_) | Node::DecimalPoint) {
-                    j -= 1;
-                }
-                j
-            }
-            Node::RParen => {
-                let mut j = i - 1;
-                let mut depth = 1i32;
-                while j > 0 && depth > 0 {
-                    match out[j - 1] {
-                        Node::RParen => {
-                            depth += 1;
-                            j -= 1;
-                        }
-                        Node::LParen | Node::Func(_) => {
-                            depth -= 1;
-                            j -= 1;
-                        }
-                        _ => j -= 1,
-                    }
-                }
-                j
-            }
-            _ => i - 1,
+    if i == 0 {
+        return Err("Base de exponente inválida".to_string());
+    }
+    let start = match out[i - 1] {
+        Node::Op(_) | Node::Eq | Node::Sto(_) | Node::LParen | Node::Func(_) => {
+            return Err("Base de exponente inválida".to_string());
         }
+        Node::Digit(_) | Node::DecimalPoint => {
+            let mut j = i;
+            while j > 0 && matches!(out[j - 1], Node::Digit(_) | Node::DecimalPoint) {
+                j -= 1;
+            }
+            j
+        }
+        Node::RParen => {
+            let mut j = i - 1;
+            let mut depth = 1i32;
+            while j > 0 && depth > 0 {
+                match out[j - 1] {
+                    Node::RParen => {
+                        depth += 1;
+                        j -= 1;
+                    }
+                    Node::LParen | Node::Func(_) => {
+                        depth -= 1;
+                        j -= 1;
+                    }
+                    _ => j -= 1,
+                }
+            }
+            j
+        }
+        _ => i - 1,
     };
     let base = out.split_off(start);
+    if base.is_empty() {
+        return Err("Falta la base del exponente".to_string());
+    }
     out.push(Node::Pow {
         base: Slot::from_nodes(base),
         exp: Slot::from_nodes(exp_nodes),
     });
+    Ok(())
 }

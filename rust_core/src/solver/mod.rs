@@ -73,8 +73,18 @@ impl SolvedRoot {
     ) {
         let exact = self.format_exact(rounding, decimal_sep, allow_denom_radicals);
         let decimal = self.format_decimal(rounding, decimal_sep);
-        let exact_export = self.format_exact(rounding, ".", allow_denom_radicals);
-        let decimal_export = self.format_decimal(rounding, ".");
+        let exact_export_opt = if decimal_sep == "." || self.symbolic.is_some() {
+            None
+        } else {
+            Some(self.format_exact(rounding, ".", allow_denom_radicals))
+        };
+        let decimal_export_opt = if decimal_sep == "." {
+            None
+        } else {
+            Some(self.format_decimal(rounding, "."))
+        };
+        let exact_export = exact_export_opt.as_ref().unwrap_or(&exact);
+        let decimal_export = decimal_export_opt.as_ref().unwrap_or(&decimal);
         let exact_latex = exact_export.latex_text();
         let exact_typst = exact_export.typst_text();
         let dec_latex = decimal_export.latex_text();
@@ -130,10 +140,30 @@ impl SolvedRoot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EquationStatus {
+    Solved,
+    NoSolution,
+    Identity,
+    ComplexOnly,
+}
+
+impl EquationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EquationStatus::Solved => "solved",
+            EquationStatus::NoSolution => "no_solution",
+            EquationStatus::Identity => "identity",
+            EquationStatus::ComplexOnly => "complex_only",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EquationSolution {
     pub roots: Vec<SolvedRoot>,
     pub note: String,
+    pub status: EquationStatus,
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +295,7 @@ pub fn solve_1d_expr(diff_expr: &Expr, env: &EvalEnv<'_>) -> Result<EquationSolu
                 return Ok(EquationSolution {
                     roots: Vec::new(),
                     note: "Infinitas soluciones (identidad)".to_string(),
+                    status: EquationStatus::Identity,
                 });
             }
             if rf.num.degree() <= 4 {
@@ -283,6 +314,7 @@ pub fn solve_1d_expr(diff_expr: &Expr, env: &EvalEnv<'_>) -> Result<EquationSolu
                 return Ok(EquationSolution {
                     roots: Vec::new(),
                     note: "Infinitas soluciones (identidad)".to_string(),
+                    status: EquationStatus::Identity,
                 });
             }
             if rf.num.degree() <= 4 {
@@ -299,7 +331,7 @@ pub fn solve_1d_expr(diff_expr: &Expr, env: &EvalEnv<'_>) -> Result<EquationSolu
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU64;
 
     use crate::ast::{Node, OpKind, Slot, VarKind};
     use crate::complex::{AngleMode, Complex, MathError};
@@ -311,12 +343,12 @@ mod tests {
         SystemSolutionSet, SystemSolveOutput,
     };
 
-    fn make_env<'a>(vars: &'a UserVars, cancel: Option<&'a AtomicBool>) -> EvalEnv<'a> {
+    fn make_env<'a>(vars: &'a UserVars, cancel_epoch: Option<(&'a AtomicU64, u64)>) -> EvalEnv<'a> {
         EvalEnv {
             vars,
             angle_mode: AngleMode::Rad,
             cmplx_mode: false,
-            cancel,
+            cancel_epoch,
         }
     }
 
@@ -588,8 +620,8 @@ mod tests {
     #[test]
     fn test_cancellation_aborts_1d_and_2d_solvers() {
         let vars = UserVars::default();
-        let cancel = AtomicBool::new(true);
-        let env = make_env(&vars, Some(&cancel));
+        let cancel = AtomicU64::new(1);
+        let env = make_env(&vars, Some((&cancel, 0)));
 
         // 1D solve_equation aborts immediately with MathError::Timeout
         let eq_slot = slot_from_str_simple(vec![

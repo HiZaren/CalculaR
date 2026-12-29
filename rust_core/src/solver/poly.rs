@@ -11,7 +11,7 @@ use crate::complex::{Complex, MathError};
 use crate::eval::{eval_expr, EvalEnv, Expr};
 
 use super::rat::{extract_square_factor, gcd_u128, isqrt_u128, PolyRat, Rat};
-use super::{assign_x_labels, EquationSolution, SolvedRoot, SymbolicRoot};
+use super::{assign_x_labels, EquationSolution, EquationStatus, SolvedRoot, SymbolicRoot};
 
 // ---------------------------------------------------------------------------
 // Rational-Function & Float-Polynomial Extraction on Compiled `Expr`
@@ -33,7 +33,7 @@ impl RatFunc {
         }
         if self.den.degree() == 0 {
             // Divide num by scalar den
-            let d0 = self.den.coeffs[0];
+            let &d0 = self.den.coeffs.first()?;
             let mut coeffs = Vec::with_capacity(self.num.coeffs.len());
             for &c in &self.num.coeffs {
                 coeffs.push(c.checked_div(d0)?);
@@ -65,7 +65,7 @@ impl PolyF64 {
     }
 
     fn constant(c: f64) -> Self {
-        if c.abs() < 1e-14 {
+        if c == 0.0 {
             Self::zero()
         } else {
             Self { coeffs: vec![c] }
@@ -80,7 +80,11 @@ impl PolyF64 {
 
     fn trim(&mut self) {
         let max_c = self.coeffs.iter().fold(0.0f64, |m, &c| m.max(c.abs()));
-        let eps = 1e-12 * max_c.max(1.0);
+        if max_c == 0.0 {
+            self.coeffs.clear();
+            return;
+        }
+        let eps = 1e-12 * max_c;
         while self.coeffs.last().is_some_and(|&c| c.abs() <= eps) {
             self.coeffs.pop();
         }
@@ -180,7 +184,9 @@ pub(super) fn expr_has_free_x(expr: &Expr) -> bool {
     match expr {
         Expr::Var(VarKind::X) => true,
         Expr::Num(_) | Expr::Lit { .. } | Expr::Const(_) | Expr::Var(_) => false,
-        Expr::Neg(a) | Expr::Factorial(a) | Expr::Func(_, a) | Expr::Abs(a) => expr_has_free_x(a),
+        Expr::Neg(a) | Expr::Sqrt(a) | Expr::Factorial(a) | Expr::Func(_, a) | Expr::Abs(a) => {
+            expr_has_free_x(a)
+        }
         Expr::Add(a, b)
         | Expr::Sub(a, b)
         | Expr::Mul(a, b)
@@ -298,6 +304,7 @@ pub(super) fn eval_const_exact_rat(expr: &Expr, env: &EvalEnv<'_>) -> Result<Opt
         | Expr::Ncr(_, _)
         | Expr::Npr(_, _)
         | Expr::Polar(_, _)
+        | Expr::Sqrt(_)
         | Expr::NthRoot(_, _)
         | Expr::LogN(_, _)
         | Expr::Func(_, _)
@@ -323,17 +330,23 @@ fn push_excluded_poly(excluded: &mut Vec<Vec<f64>>, coeffs: Vec<f64>) {
         return; // constant denominator never vanishes for x
     }
     let max_c = coeffs.iter().fold(0.0f64, |m, &c| m.max(c.abs()));
-    if max_c <= 1e-14 {
+    if max_c == 0.0 || !max_c.is_finite() {
         return;
     }
     let norm: Vec<f64> = coeffs.into_iter().map(|c| c / max_c).collect();
     excluded.push(norm);
 }
 
+fn push_excluded_rat_poly(excluded: &mut Vec<PolyRat>, poly: PolyRat) {
+    if poly.degree() >= 1 {
+        excluded.push(poly);
+    }
+}
+
 pub(super) fn extract_rat_func(
     expr: &Expr,
     env: &EvalEnv<'_>,
-    excluded: &mut Vec<Vec<f64>>,
+    excluded: &mut Vec<PolyRat>,
 ) -> Result<RatFunc, ExtractErr> {
     if env.is_cancelled() {
         return Err(ExtractErr::Math(MathError::Timeout));
@@ -397,7 +410,7 @@ pub(super) fn extract_rat_func(
             if rb.num.is_zero() {
                 return Err(ExtractErr::Math(MathError::Calc));
             }
-            push_excluded_poly(excluded, rb.num.to_f64_poly());
+            push_excluded_rat_poly(excluded, rb.num.clone());
             let num = ra.num.mul(&rb.den).ok_or(ExtractErr::NotPoly)?;
             let den = ra.den.mul(&rb.num).ok_or(ExtractErr::NotPoly)?;
             RatFunc { num, den }.reduce().ok_or(ExtractErr::NotPoly)
@@ -432,7 +445,7 @@ pub(super) fn extract_rat_func(
                 if rb.num.is_zero() {
                     return Err(ExtractErr::Math(MathError::Calc));
                 }
-                push_excluded_poly(excluded, rb.num.to_f64_poly());
+                push_excluded_rat_poly(excluded, rb.num.clone());
                 let k = n.unsigned_abs();
                 let num = rb.den.pow(k).ok_or(ExtractErr::NotPoly)?;
                 let den = rb.num.pow(k).ok_or(ExtractErr::NotPoly)?;
@@ -447,6 +460,7 @@ pub(super) fn extract_rat_func(
         | Expr::Ncr(_, _)
         | Expr::Npr(_, _)
         | Expr::Polar(_, _)
+        | Expr::Sqrt(_)
         | Expr::NthRoot(_, _)
         | Expr::LogN(_, _)
         | Expr::Abs(_)
@@ -577,6 +591,7 @@ pub(super) fn extract_f64_func(
         | Expr::Ncr(_, _)
         | Expr::Npr(_, _)
         | Expr::Polar(_, _)
+        | Expr::Sqrt(_)
         | Expr::NthRoot(_, _)
         | Expr::LogN(_, _)
         | Expr::Abs(_)
@@ -598,6 +613,15 @@ fn eval_poly_complex(coeffs: &[f64], z: Complex) -> Complex {
     acc
 }
 
+fn eval_poly_abs_bound(coeffs: &[f64], z: Complex) -> f64 {
+    let mag = z.abs();
+    let mut acc = 0.0f64;
+    for &c in coeffs.iter().rev() {
+        acc = acc * mag + c.abs();
+    }
+    acc
+}
+
 fn eval_poly_deriv_complex(coeffs: &[f64], z: Complex) -> Complex {
     if coeffs.len() <= 1 {
         return Complex::ZERO;
@@ -611,9 +635,77 @@ fn eval_poly_deriv_complex(coeffs: &[f64], z: Complex) -> Complex {
     acc
 }
 
-fn is_excluded_root(z: Complex, excluded: &[Vec<f64>]) -> bool {
+fn eval_poly_rat_at_rat(poly: &PolyRat, x: Rat) -> Option<Rat> {
+    let mut acc = Rat::ZERO;
+    for &c in poly.coeffs.iter().rev() {
+        acc = acc.checked_mul(x)?.checked_add(c)?;
+    }
+    Some(acc)
+}
+
+fn eval_poly_rat_at_quad(
+    poly: &PolyRat,
+    p: i128,
+    k: i128,
+    r: i128,
+    q: i128,
+    is_complex: bool,
+) -> Option<bool> {
+    let u_re = Rat::new(p, q)?;
+    let u_im = Rat::new(k, q)?;
+    let d = Rat::new(if is_complex { r.checked_neg()? } else { r }, 1)?;
+    let mut acc_re = Rat::ZERO;
+    let mut acc_im = Rat::ZERO;
+    for &c in poly.coeffs.iter().rev() {
+        let next_re = acc_re
+            .checked_mul(u_re)?
+            .checked_add(acc_im.checked_mul(u_im)?.checked_mul(d)?)?
+            .checked_add(c)?;
+        let next_im = acc_re
+            .checked_mul(u_im)?
+            .checked_add(acc_im.checked_mul(u_re)?)?;
+        acc_re = next_re;
+        acc_im = next_im;
+    }
+    Some(acc_re.is_zero() && acc_im.is_zero())
+}
+
+fn is_excluded_root_f64(z: Complex, excluded: &[Vec<f64>]) -> bool {
     for q in excluded {
-        if eval_poly_complex(q, z).abs() < 1e-8 {
+        let val = eval_poly_complex(q, z).abs();
+        let bound = eval_poly_abs_bound(q, z);
+        if val <= 1e-9 * bound {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_excluded_root_rat(root: &SolvedRoot, excluded: &[PolyRat]) -> bool {
+    for q in excluded {
+        if let Some(ref sym) = root.symbolic {
+            let exact_zero = match *sym {
+                SymbolicRoot::Rational { p, q: rq } => {
+                    Rat::new(p, rq).and_then(|x| eval_poly_rat_at_rat(q, x).map(|v| v.is_zero()))
+                }
+                SymbolicRoot::QuadReal { p, k, r, q: rq } => {
+                    eval_poly_rat_at_quad(q, p, k, r, rq, false)
+                }
+                SymbolicRoot::QuadComplex { p, k, r, q: rq } => {
+                    eval_poly_rat_at_quad(q, p, k, r, rq, true)
+                }
+            };
+            if let Some(is_zero) = exact_zero {
+                if is_zero {
+                    return true;
+                }
+                continue;
+            }
+        }
+        let qf = q.to_f64_poly();
+        let val = eval_poly_complex(&qf, root.value).abs();
+        let bound = eval_poly_abs_bound(&qf, root.value);
+        if val <= 1e-9 * bound {
             return true;
         }
     }
@@ -624,17 +716,26 @@ fn is_excluded_root(z: Complex, excluded: &[Vec<f64>]) -> bool {
 // Analytical & Exact Polynomial Solvers (Degrees 0..=4)
 // ---------------------------------------------------------------------------
 
-pub(super) fn solve_poly_rat(poly: &PolyRat, excluded: &[Vec<f64>]) -> EquationSolution {
+pub(super) fn solve_poly_rat(poly: &PolyRat, excluded: &[PolyRat]) -> EquationSolution {
     if poly.is_zero() {
         return EquationSolution {
             roots: Vec::new(),
             note: "Infinitas soluciones (identidad)".to_string(),
+            status: EquationStatus::Identity,
         };
     }
 
+    let excluded_f64 = || -> Vec<Vec<f64>> { excluded.iter().map(|p| p.to_f64_poly()).collect() };
+
     let deg = poly.degree();
     let (mut roots, mut note) = match deg {
-        0 => (Vec::new(), "Sin solución".to_string()),
+        0 => {
+            return EquationSolution {
+                roots: Vec::new(),
+                note: "Sin solución".to_string(),
+                status: EquationStatus::NoSolution,
+            };
+        }
         1 => {
             let b = poly.coeffs[0];
             let a = poly.coeffs[1];
@@ -649,20 +750,25 @@ pub(super) fn solve_poly_rat(poly: &PolyRat, excluded: &[Vec<f64>]) -> EquationS
                     String::new(),
                 )
             } else {
-                return solve_poly_f64(&poly.to_f64_poly(), excluded);
+                return solve_poly_f64(&poly.to_f64_poly(), &excluded_f64());
             }
         }
         2 => match solve_quadratic_exact(poly) {
             Some(res) => res,
-            None => return solve_poly_f64(&poly.to_f64_poly(), excluded),
+            None => return solve_poly_f64(&poly.to_f64_poly(), &excluded_f64()),
         },
         3 => solve_cubic_rat(poly),
         4 => solve_quartic_rat(poly),
-        _ => return solve_poly_f64(&poly.to_f64_poly(), excluded),
+        _ => return solve_poly_f64(&poly.to_f64_poly(), &excluded_f64()),
     };
 
-    finalize_poly_roots(&mut roots, &mut note, excluded);
-    EquationSolution { roots, note }
+    roots.retain(|r| !is_excluded_root_rat(r, excluded));
+    let status = finalize_poly_roots(&mut roots, &mut note);
+    EquationSolution {
+        roots,
+        note,
+        status,
+    }
 }
 
 fn solve_quadratic_exact(poly: &PolyRat) -> Option<(Vec<SolvedRoot>, String)> {
@@ -722,8 +828,19 @@ fn solve_quadratic_exact(poly: &PolyRat) -> Option<(Vec<SolvedRoot>, String)> {
             let kr = k / g;
             let q = two_a / g;
             let sqrt_r = (r as f64).sqrt();
-            let v1 = ((p as f64) - (kr as f64) * sqrt_r) / (q as f64);
-            let v2 = ((p as f64) + (kr as f64) * sqrt_r) / (q as f64);
+            // Citardauq/Vieta formula avoids catastrophic cancellation when b^2 >> 4ac
+            let (v1, v2) = if p > 0 {
+                let v_large = ((p as f64) + (kr as f64) * sqrt_r) / (q as f64);
+                let v_small = ((c as f64) / (a as f64)) / v_large;
+                (v_small, v_large)
+            } else if p < 0 {
+                let v_large = ((p as f64) - (kr as f64) * sqrt_r) / (q as f64);
+                let v_small = ((c as f64) / (a as f64)) / v_large;
+                (v_large, v_small)
+            } else {
+                let v = ((kr as f64) * sqrt_r) / (q as f64);
+                (-v, v)
+            };
             let roots = vec![
                 SolvedRoot {
                     label: String::new(),
@@ -1040,13 +1157,27 @@ pub(super) fn solve_poly_f64(coeffs: &[f64], excluded: &[Vec<f64>]) -> EquationS
         return EquationSolution {
             roots: Vec::new(),
             note: "Infinitas soluciones (identidad)".to_string(),
+            status: EquationStatus::Identity,
         };
     }
     let deg = coeffs.len() - 1;
     let (mut roots, mut note) = match deg {
-        0 => (Vec::new(), "Sin solución".to_string()),
+        0 => {
+            return EquationSolution {
+                roots: Vec::new(),
+                note: "Sin solución".to_string(),
+                status: EquationStatus::NoSolution,
+            };
+        }
         1 => {
             let r = -coeffs[0] / coeffs[1];
+            if !r.is_finite() {
+                return EquationSolution {
+                    roots: Vec::new(),
+                    note: "Sin solución".to_string(),
+                    status: EquationStatus::NoSolution,
+                };
+            }
             (
                 vec![SolvedRoot {
                     label: String::new(),
@@ -1060,19 +1191,48 @@ pub(super) fn solve_poly_f64(coeffs: &[f64], excluded: &[Vec<f64>]) -> EquationS
         2 => solve_quadratic_f64_raw(coeffs),
         3 => solve_cubic_f64_raw(coeffs),
         4 => solve_durand_kerner(coeffs),
-        _ => (Vec::new(), "Sin solución".to_string()),
+        _ => {
+            return EquationSolution {
+                roots: Vec::new(),
+                note: "Sin solución".to_string(),
+                status: EquationStatus::NoSolution,
+            };
+        }
     };
 
-    finalize_poly_roots(&mut roots, &mut note, excluded);
-    EquationSolution { roots, note }
+    roots.retain(|r| !is_excluded_root_f64(r.value, excluded));
+    let status = finalize_poly_roots(&mut roots, &mut note);
+    EquationSolution {
+        roots,
+        note,
+        status,
+    }
 }
 
 fn solve_quadratic_f64_raw(coeffs: &[f64]) -> (Vec<SolvedRoot>, String) {
-    let c = coeffs[0];
-    let b = coeffs[1];
-    let a = coeffs[2];
+    let max_c = coeffs[0].abs().max(coeffs[1].abs()).max(coeffs[2].abs());
+    if max_c == 0.0 || !max_c.is_finite() {
+        return (Vec::new(), "Sin solución".to_string());
+    }
+    let c = coeffs[0] / max_c;
+    let b = coeffs[1] / max_c;
+    let a = coeffs[2] / max_c;
+    if a == 0.0 {
+        if b == 0.0 {
+            return (Vec::new(), "Sin solución".to_string());
+        }
+        return (
+            vec![SolvedRoot {
+                label: String::new(),
+                value: Complex::real(-c / b),
+                symbolic: None,
+                is_complex: false,
+            }],
+            String::new(),
+        );
+    }
     let disc = b * b - 4.0 * a * c;
-    let scale = (b * b).max((4.0 * a * c).abs()).max(1.0);
+    let scale = (b * b).max((4.0 * a * c).abs());
 
     if disc.abs() <= 1e-12 * scale {
         let r = -b / (2.0 * a);
@@ -1138,9 +1298,13 @@ fn solve_quadratic_f64_raw(coeffs: &[f64]) -> (Vec<SolvedRoot>, String) {
 
 fn solve_cubic_f64_raw(coeffs: &[f64]) -> (Vec<SolvedRoot>, String) {
     let a3 = coeffs[3];
+    if a3 == 0.0 || !a3.is_finite() {
+        return (Vec::new(), "Sin solución".to_string());
+    }
     let b = coeffs[2] / a3;
     let c = coeffs[1] / a3;
     let d = coeffs[0] / a3;
+    let monic = [d, c, b, 1.0];
 
     // Depressed cubic: t^3 + p*t + q = 0 with x = t - b/3
     let b3 = b / 3.0;
@@ -1150,13 +1314,11 @@ fn solve_cubic_f64_raw(coeffs: &[f64]) -> (Vec<SolvedRoot>, String) {
     let half_q = q * 0.5;
     let third_p = p / 3.0;
     let delta = half_q * half_q + third_p * third_p * third_p;
-    let scale = (half_q * half_q)
-        .max((third_p * third_p * third_p).abs())
-        .max(1.0);
+    let scale = (half_q * half_q).max((third_p * third_p * third_p).abs());
 
     let mut raw_z: Vec<Complex> = Vec::with_capacity(3);
 
-    if delta > 1e-13 * scale {
+    if scale > 0.0 && delta > 1e-13 * scale {
         // 1 real root + 2 complex conjugates
         let s = delta.sqrt();
         let u = (-half_q + s).cbrt();
@@ -1177,7 +1339,7 @@ fn solve_cubic_f64_raw(coeffs: &[f64]) -> (Vec<SolvedRoot>, String) {
             raw_z.push(Complex::real(re - sq));
             raw_z.push(Complex::real(re + sq));
         }
-    } else if delta < -1e-13 * scale {
+    } else if scale > 0.0 && delta < -1e-13 * scale {
         // 3 distinct real roots via trigonometric form
         let r = (-third_p).max(0.0).sqrt();
         let denom = r * r * r;
@@ -1193,7 +1355,8 @@ fn solve_cubic_f64_raw(coeffs: &[f64]) -> (Vec<SolvedRoot>, String) {
         }
     } else {
         // Multiple real roots
-        if p.abs() < 1e-14 && q.abs() < 1e-14 {
+        let pq_scale = p.abs().max(q.abs());
+        if pq_scale == 0.0 || (p.abs() <= 1e-14 * pq_scale && q.abs() <= 1e-14 * pq_scale) {
             raw_z.push(Complex::real(-b3));
         } else {
             let u = (-half_q).cbrt();
@@ -1202,7 +1365,7 @@ fn solve_cubic_f64_raw(coeffs: &[f64]) -> (Vec<SolvedRoot>, String) {
         }
     }
 
-    polish_and_package_complex_roots(coeffs, raw_z)
+    polish_and_package_complex_roots(&monic, raw_z)
 }
 
 fn solve_durand_kerner(coeffs: &[f64]) -> (Vec<SolvedRoot>, String) {
@@ -1211,18 +1374,45 @@ fn solve_durand_kerner(coeffs: &[f64]) -> (Vec<SolvedRoot>, String) {
         return (Vec::new(), "Sin solución".to_string());
     }
     let lead = coeffs[deg];
+    if lead == 0.0 || !lead.is_finite() {
+        return (Vec::new(), "Sin solución".to_string());
+    }
     let monic: Vec<f64> = coeffs.iter().map(|&c| c / lead).collect();
+    if monic.iter().any(|c| !c.is_finite()) {
+        return (Vec::new(), "Sin solución".to_string());
+    }
 
-    // Cauchy radius bound
-    let max_c = monic[..deg]
-        .iter()
-        .fold(0.0f64, |m, &c| m.max(c.abs()));
-    let radius = (1.0 + max_c).clamp(0.5, 10.0);
+    // Fujiwara radius bound: all roots satisfy |x| <= 2 * max |a_k / a_n|^(1/(deg-k))
+    let mut max_term = 0.0f64;
+    for (k, &ck) in monic[..deg].iter().enumerate() {
+        let p = deg - k;
+        let term = ck.abs().powf(1.0 / (p as f64));
+        if term.is_finite() && term > max_term {
+            max_term = term;
+        }
+    }
+    let radius = if max_term > 0.0 && max_term.is_finite() {
+        2.0 * max_term
+    } else {
+        1.0
+    };
 
-    let mut roots: Vec<Complex> = (0..deg)
+    // Rescale x = radius * y so all roots of scaled(y) lie inside |y| <= 1
+    let mut scaled = vec![0.0f64; deg + 1];
+    scaled[deg] = 1.0;
+    for (k, &ck) in monic[..deg].iter().enumerate() {
+        let factor = radius.powi(k as i32 - deg as i32);
+        let v = ck * factor;
+        if !v.is_finite() {
+            return (Vec::new(), "Sin solución".to_string());
+        }
+        scaled[k] = v;
+    }
+
+    let mut roots_y: Vec<Complex> = (0..deg)
         .map(|k| {
             let angle = 0.1234567 + 2.0 * PI * (k as f64) / (deg as f64);
-            let r = radius * (1.0 + 0.07 * (k as f64));
+            let r = 1.05 * (1.0 + 0.07 * (k as f64));
             Complex::new(r * angle.cos(), r * angle.sin())
         })
         .collect();
@@ -1230,10 +1420,10 @@ fn solve_durand_kerner(coeffs: &[f64]) -> (Vec<SolvedRoot>, String) {
     for _ in 0..300 {
         let mut max_delta = 0.0f64;
         for i in 0..deg {
-            let zi = roots[i];
-            let p_val = eval_poly_complex(&monic, zi);
+            let zi = roots_y[i];
+            let p_val = eval_poly_complex(&scaled, zi);
             let mut denom = Complex::ONE;
-            for (j, &zj) in roots.iter().enumerate().take(deg) {
+            for (j, &zj) in roots_y.iter().enumerate().take(deg) {
                 if i == j {
                     continue;
                 }
@@ -1249,7 +1439,7 @@ fn solve_durand_kerner(coeffs: &[f64]) -> (Vec<SolvedRoot>, String) {
             if let Ok(step) = p_val.div(denom) {
                 if let Ok(next) = zi.sub(step) {
                     if next.is_finite() {
-                        roots[i] = next;
+                        roots_y[i] = next;
                         max_delta = max_delta.max(step.abs());
                     }
                 }
@@ -1260,14 +1450,32 @@ fn solve_durand_kerner(coeffs: &[f64]) -> (Vec<SolvedRoot>, String) {
         }
     }
 
-    polish_and_package_complex_roots(&monic, roots)
+    let roots: Vec<Complex> = roots_y
+        .into_iter()
+        .map(|y| Complex::new(y.re * radius, y.im * radius))
+        .filter(|z| z.is_finite())
+        .collect();
+
+    let (mut packaged, note) = polish_and_package_complex_roots(&monic, roots);
+    packaged.retain(|r| {
+        if !r.value.is_finite() {
+            return false;
+        }
+        let res = eval_poly_complex(&monic, r.value).abs();
+        let bound = eval_poly_abs_bound(&monic, r.value);
+        res <= 1e-4 * bound.max(f64::MIN_POSITIVE)
+    });
+    (packaged, note)
 }
 
 fn polish_and_package_complex_roots(
     coeffs: &[f64],
     raw_roots: Vec<Complex>,
 ) -> (Vec<SolvedRoot>, String) {
-    let poly_scale = coeffs.iter().fold(1.0f64, |m, &c| m.max(c.abs()));
+    let poly_scale = coeffs.iter().fold(0.0f64, |m, &c| m.max(c.abs()));
+    if poly_scale == 0.0 || !poly_scale.is_finite() {
+        return (Vec::new(), "Sin solución".to_string());
+    }
     let mut packaged = Vec::with_capacity(raw_roots.len());
 
     for mut z in raw_roots {
@@ -1278,7 +1486,7 @@ fn polish_and_package_complex_roots(
                 break;
             }
             let dfz = eval_poly_deriv_complex(coeffs, z);
-            if dfz.abs() < 1e-14 {
+            if dfz.abs() < 1e-14 * poly_scale {
                 break;
             }
             if let Ok(step) = fz.div(dfz) {
@@ -1301,13 +1509,15 @@ fn polish_and_package_complex_roots(
         let mag = z.abs().max(1.0);
         if z.im.abs() <= 1e-6 * mag {
             let real_cand = Complex::real(z.re);
-            if eval_poly_complex(coeffs, real_cand).abs() <= 1e-8 * poly_scale * mag.powi(3) {
+            let real_bound = eval_poly_abs_bound(coeffs, real_cand);
+            if eval_poly_complex(coeffs, real_cand).abs() <= 1e-8 * real_bound.max(f64::MIN_POSITIVE)
+            {
                 // Extra real Newton polish
                 let mut rx = z.re;
                 for _ in 0..15 {
                     let fr = eval_poly_complex(coeffs, Complex::real(rx)).re;
                     let dfr = eval_poly_deriv_complex(coeffs, Complex::real(rx)).re;
-                    if dfr.abs() < 1e-14 {
+                    if dfr.abs() < 1e-14 * poly_scale {
                         break;
                     }
                     let next = rx - fr / dfr;
@@ -1339,7 +1549,7 @@ fn polish_and_package_complex_roots(
             }
         }
 
-        let is_cx = z.im.abs() > 1e-10;
+        let is_cx = z.im.abs() > 1e-10 * z.abs().max(1.0);
         packaged.push(SolvedRoot {
             label: String::new(),
             value: if is_cx { z } else { Complex::real(z.re) },
@@ -1351,19 +1561,23 @@ fn polish_and_package_complex_roots(
     (packaged, String::new())
 }
 
-fn finalize_poly_roots(roots: &mut Vec<SolvedRoot>, note: &mut String, excluded: &[Vec<f64>]) {
-    // 1. Filter extraneous roots where any cleared denominator vanishes
-    roots.retain(|r| !is_excluded_root(r.value, excluded));
-
-    // 2. Deduplicate roots (prefer keeping symbolic representation if one exists)
+fn finalize_poly_roots(roots: &mut Vec<SolvedRoot>, note: &mut String) -> EquationStatus {
+    // 1. Deduplicate roots: prefer exact SymbolicRoot equality when both carry one,
+    //    otherwise use scale-relative numeric tolerance (no fixed 1e-5 cutoff).
     let mut unique: Vec<SolvedRoot> = Vec::with_capacity(roots.len());
     for cand in roots.drain(..) {
-        if let Some(existing) = unique
-            .iter_mut()
-            .find(|u| u.value.sub(cand.value).is_ok_and(|d| d.abs() < 1e-5))
-        {
-            if existing.symbolic.is_none() && cand.symbolic.is_some() {
-                *existing = cand;
+        let dup_idx = unique.iter().position(|u| {
+            if let (Some(ref su), Some(ref sc)) = (&u.symbolic, &cand.symbolic) {
+                return su == sc;
+            }
+            let mag = u.value.abs().max(cand.value.abs());
+            u.value
+                .sub(cand.value)
+                .is_ok_and(|d| d.abs() <= 1e-6 * mag)
+        });
+        if let Some(idx) = dup_idx {
+            if unique[idx].symbolic.is_none() && cand.symbolic.is_some() {
+                unique[idx] = cand;
             }
         } else {
             unique.push(cand);
@@ -1371,31 +1585,38 @@ fn finalize_poly_roots(roots: &mut Vec<SolvedRoot>, note: &mut String, excluded:
     }
     *roots = unique;
 
-    // 3. Order: real roots ascending first, then complex roots (re ascending, +im before -im)
+    // 2. Order with strict weak ordering (`total_cmp`): real roots ascending first,
+    //    then complex roots (re ascending, +im before -im).
     roots.sort_by(|a, b| match (a.is_complex, b.is_complex) {
         (false, true) => Ordering::Less,
         (true, false) => Ordering::Greater,
         (false, false) => a.value.re.total_cmp(&b.value.re),
-        (true, true) => {
-            if (a.value.re - b.value.re).abs() > 1e-7 {
-                a.value.re.total_cmp(&b.value.re)
-            } else {
-                b.value.im.total_cmp(&a.value.im) // +i before -i
-            }
-        }
+        (true, true) => a
+            .value
+            .re
+            .total_cmp(&b.value.re)
+            .then_with(|| b.value.im.total_cmp(&a.value.im)),
     });
 
-    // 4. Finalize note & labels
+    // 3. Finalize note, labels, and typed status
     if roots.is_empty() {
         if note.is_empty() || *note == "Raíz doble" || *note == "Raíces complejas" {
             *note = "Sin solución".to_string();
         }
+        return EquationStatus::NoSolution;
+    }
+
+    let any_complex = roots.iter().any(|r| r.is_complex);
+    let all_complex = roots.iter().all(|r| r.is_complex);
+    if any_complex {
+        *note = "Raíces complejas".to_string();
+    } else if *note == "Raíces complejas" {
+        note.clear();
+    }
+    assign_x_labels(roots);
+    if all_complex {
+        EquationStatus::ComplexOnly
     } else {
-        if roots.iter().any(|r| r.is_complex) {
-            *note = "Raíces complejas".to_string();
-        } else if *note == "Raíces complejas" {
-            note.clear();
-        }
-        assign_x_labels(roots);
+        EquationStatus::Solved
     }
 }

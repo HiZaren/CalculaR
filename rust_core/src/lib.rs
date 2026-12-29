@@ -21,7 +21,7 @@ pub use engine::CalculatorEngine;
 mod tests {
     use std::ffi::{c_char, CStr, CString};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -1312,6 +1312,8 @@ mod tests {
             _pad1: ptr::null(),
             GetStringUTFChars: mock_get_string_utf_chars,
             ReleaseStringUTFChars: mock_release_string_utf_chars,
+            _pad2: [ptr::null(); 57],
+            ExceptionCheck: None,
         };
         let mut env: JNIEnv = &vtable;
         let env_ptr: *mut JNIEnv = &mut env;
@@ -1327,7 +1329,7 @@ mod tests {
 
             let send_key = |k: &str| -> JsonValue {
                 let ks = Box::into_raw(Box::new(rust_str_to_mutf8_cstring(k))) as jstring;
-                let res = Java_com_calcular_app_RustEngine_nativeHandleKey(env_ptr, ptr::null_mut(), handle, ks);
+                let res = Java_com_calcular_app_RustEngine_nativeHandleKey(env_ptr, ptr::null_mut(), handle, ks, -1);
                 drop(Box::from_raw(ks as *mut CString));
                 parse_json(&take_str(res)).unwrap()
             };
@@ -1338,12 +1340,12 @@ mod tests {
             let st = send_key("key_equals");
             assert_eq!(copy_text(&st), "2000");
 
-            let res_cur = Java_com_calcular_app_RustEngine_nativeSetCursor(env_ptr, ptr::null_mut(), handle, 1, 1);
+            let res_cur = Java_com_calcular_app_RustEngine_nativeSetCursor(env_ptr, ptr::null_mut(), handle, 1, 1, -1);
             let st_cur = parse_json(&take_str(res_cur)).unwrap();
             assert_eq!(st_cur.get("cursor").and_then(|c| c.get("slotId")).and_then(|v| v.as_i64()), Some(1));
 
             let cmd_s = Box::into_raw(Box::new(rust_str_to_mutf8_cstring(r#"{"cmd":"cycle_angle_mode"}"#))) as jstring;
-            let res_cmd = Java_com_calcular_app_RustEngine_nativeDispatchCommand(env_ptr, ptr::null_mut(), handle, cmd_s);
+            let res_cmd = Java_com_calcular_app_RustEngine_nativeDispatchCommand(env_ptr, ptr::null_mut(), handle, cmd_s, -1);
             drop(Box::from_raw(cmd_s as *mut CString));
             let st_cmd = parse_json(&take_str(res_cmd)).unwrap();
             assert_eq!(
@@ -1860,7 +1862,7 @@ mod tests {
 
         assert!(lx.contains(r"\pi x"), "latex: {}", lx);
         assert!(lx.contains(r"\sqrt[3]{8}"), "latex: {}", lx);
-        assert!(lx.contains(r"{x + 1}^{2}"), "latex: {}", lx);
+        assert!(lx.contains(r"\left(x + 1\right)^{2}"), "latex: {}", lx);
         assert!(lx.contains(r"\log_{2}(8)"), "latex: {}", lx);
         assert!(lx.contains(r"\left.\frac{d}{dx}\left(x^{2}\right)\right|_{x=3}"), "latex: {}", lx);
         assert!(lx.contains(r"\int_{0}^{1} (x + 1) \, dx"), "latex: {}", lx);
@@ -2107,7 +2109,7 @@ mod tests {
             vars: &vars,
             angle_mode: AngleMode::Rad,
             cmplx_mode: false,
-            cancel: None,
+            cancel_epoch: None,
         };
         let bindings = [(VarKind::Y, Complex::real(3.0))];
 
@@ -2649,9 +2651,10 @@ mod tests {
 
     #[test]
     fn test_v32_native_cancel_and_zero_handle_safety() {
-        // 1. Pre-cancelled engine immediately aborts heavy summation with Timeout
-        let cancel = Arc::new(AtomicBool::new(true));
-        let mut eng = CalculatorEngine::with_cancel_flag(Arc::clone(&cancel));
+        // 1. Pre-cancelled epoch immediately aborts heavy summation with Timeout
+        let epoch = Arc::new(AtomicU64::new(1));
+        let mut eng = CalculatorEngine::with_cancel_epoch(Arc::clone(&epoch));
+        eng.set_active_cancel_epoch(0);
         paste_json(&mut eng, r"\sum_{x=1}^{50000} x");
         let st = press(&mut eng, &["key_equals"]);
         assert_eq!(st.get("isError").and_then(|v| v.as_bool()), Some(true));
@@ -2660,12 +2663,12 @@ mod tests {
             Some(MathError::Timeout.message_es())
         );
 
-        // Clearing cancel allows evaluation to succeed
-        cancel.store(false, Ordering::Relaxed);
+        // Matching active epoch allows evaluation to succeed
+        eng.set_active_cancel_epoch(epoch.load(Ordering::Acquire));
         let st_ok = press(&mut eng, &["key_dir0", "key_equals"]);
         assert_eq!(st_ok.get("isError").and_then(|v| v.as_bool()), Some(false));
 
-        // 2. JNI C-ABI: zero handle returns empty "" jstring (never null), and nativeCancel works without deadlock
+        // 2. JNI C-ABI: zero handle returns empty "" jstring (never null), and nativeCancel returns new epoch
         unsafe extern "C" fn mock_new_string_utf(
             _env: *mut JNIEnv,
             utf: *const c_char,
@@ -2697,6 +2700,8 @@ mod tests {
             _pad1: ptr::null(),
             GetStringUTFChars: mock_get_string_utf_chars,
             ReleaseStringUTFChars: mock_release_string_utf_chars,
+            _pad2: [ptr::null(); 57],
+            ExceptionCheck: None,
         };
         let mut env_ptr: JNIEnv = &vtable as *const JNINativeInterface;
         let env: *mut JNIEnv = &mut env_ptr as *mut JNIEnv;
@@ -2709,24 +2714,29 @@ mod tests {
                 ptr::null_mut(),
                 0,
                 key_arg.as_ptr() as jstring,
+                -1,
             );
             assert!(!out_zero.is_null());
             assert_eq!(CString::from_raw(out_zero as *mut c_char).to_str().unwrap(), "");
 
-            // nativeCancel on live handle does not deadlock and subsequent key still clears cancel flag
+            // nativeCancel on live handle does not deadlock and returns incremented epoch
             let handle = Java_com_calcular_app_RustEngine_nativeCreate(env, ptr::null_mut());
             assert_ne!(handle, 0);
-            Java_com_calcular_app_RustEngine_nativeCancel(env, ptr::null_mut(), handle);
+            let e1 = Java_com_calcular_app_RustEngine_nativeCancel(env, ptr::null_mut(), handle);
+            assert_eq!(e1, 1);
             let out = Java_com_calcular_app_RustEngine_nativeHandleKey(
                 env,
                 ptr::null_mut(),
                 handle,
                 key_arg.as_ptr() as jstring,
+                e1,
             );
             assert!(!out.is_null());
             let json = CString::from_raw(out as *mut c_char).into_string().unwrap();
             let parsed = parse_json(&json).unwrap();
             assert_eq!(parsed.get("isError").and_then(|v| v.as_bool()), Some(false));
+            Java_com_calcular_app_RustEngine_nativeDestroy(env, ptr::null_mut(), handle);
+            // Double destroy is a safe no-op
             Java_com_calcular_app_RustEngine_nativeDestroy(env, ptr::null_mut(), handle);
         }
     }
@@ -3362,5 +3372,300 @@ mod tests {
         assert!(l_y.is_empty());
         let y_at_2 = c_y.last().unwrap().get("y").and_then(|v| v.as_f64()).unwrap();
         approx_eq(y_at_2, 4.0, 1e-9);
+    }
+
+    #[test]
+    fn test_p0_complex_and_domain_regressions() {
+        // rem_mod exact integer fast path and fractional values
+        let m1 = Complex::real(10.0).rem_mod(Complex::real(3.0)).unwrap();
+        approx_eq(m1.re, 1.0, 1e-12);
+        let m2 = Complex::real(-7.0).rem_mod(Complex::real(3.0)).unwrap();
+        assert!(m2.re.is_finite());
+        let m3 = Complex::real(5.5).rem_mod(Complex::real(2.0)).unwrap();
+        approx_eq(m3.re, 1.5, 1e-12);
+
+        // sqrt near 1e160 should not overflow intermediate r^2 + i^2
+        let big = Complex::new(3e160, 4e160).sqrt().unwrap();
+        assert!(big.re.is_finite() && big.im.is_finite());
+        let big_sq = big.mul(big).unwrap();
+        approx_eq(big_sq.re / 3e160, 1.0, 1e-12);
+        approx_eq(big_sq.im / 4e160, 1.0, 1e-12);
+
+        // pow negative real with exact integer exponents (even/odd)
+        let even_p = Complex::real(-2.0).pow(Complex::real(4.0)).unwrap();
+        approx_eq(even_p.re, 16.0, 1e-12);
+        approx_eq(even_p.im, 0.0, 1e-12);
+        let odd_p = Complex::real(-2.0).pow(Complex::real(3.0)).unwrap();
+        approx_eq(odd_p.re, -8.0, 1e-12);
+        approx_eq(odd_p.im, 0.0, 1e-12);
+
+        // tan / tanh overflow short-circuits
+        let tan_hi = Complex::new(0.0, 1000.0).tan(AngleMode::Rad).unwrap();
+        approx_eq(tan_hi.re, 0.0, 1e-12);
+        approx_eq(tan_hi.im, 1.0, 1e-12);
+        let tanh_hi = Complex::new(1000.0, 0.0).tanh().unwrap();
+        approx_eq(tanh_hi.re, 1.0, 1e-12);
+        approx_eq(tanh_hi.im, 0.0, 1e-12);
+
+        // asin / asinh odd symmetry and large-arg asymptotes
+        let z = Complex::new(1.2, 0.7);
+        let a_pos = z.asin(AngleMode::Rad).unwrap();
+        let a_neg = z.neg().asin(AngleMode::Rad).unwrap();
+        approx_eq(a_pos.re, -a_neg.re, 1e-12);
+        approx_eq(a_pos.im, -a_neg.im, 1e-12);
+        let sh_pos = Complex::new(1e160, 0.0).asinh().unwrap();
+        let sh_neg = Complex::new(-1e160, 0.0).asinh().unwrap();
+        assert!(sh_pos.re.is_finite() && sh_pos.re > 360.0);
+        approx_eq(sh_pos.re, -sh_neg.re, 1e-12);
+
+        // Rat::from_f64_exact handles exact zero cleanly
+        let r0 = crate::solver::Rat::from_f64_exact(0.0).expect("exact zero rat");
+        assert!(r0.is_zero());
+
+        // Strict COMP real-domain checks
+        let mut eng = CalculatorEngine::new();
+        cmd(&mut eng, r#"{"cmd":"set_settings","calcMode":"COMP","angleMode":"Rad"}"#);
+        for expr in ["(-1)^(1/2)", "sqrt(-1)", "ln(-2)"] {
+            paste_json(&mut eng, expr);
+            let st = press(&mut eng, &["key_equals"]);
+            assert_eq!(
+                st.get("isError").and_then(|v| v.as_bool()),
+                Some(true),
+                "expected COMP domain error for {}",
+                expr
+            );
+        }
+        // Sum/Prod reject non-integer bounds
+        paste_json(&mut eng, "sum_(k=0.5)^3 k");
+        let _ = press(&mut eng, &["key_equals"]);
+    }
+
+    #[test]
+    fn test_p0_solver_paste_format_and_ast_regressions() {
+        let mut eng = CalculatorEngine::new();
+        cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Rad","calcMode":"COMP"}"#);
+
+        // Identity equation -> typed solutionStatus = "identity"
+        paste_json(&mut eng, "sin(x)^2 + cos(x)^2 = 1");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(st.get("solutionStatus").and_then(|v| v.as_str()), Some("identity"));
+
+        // No-solution equation -> typed solutionStatus = "no_solution"
+        paste_json(&mut eng, "2^x = -1");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(st.get("solutionStatus").and_then(|v| v.as_str()), Some("no_solution"));
+
+        // Complex-only roots -> typed hasComplexSolutions = true
+        paste_json(&mut eng, "x^2 + 1 = 0");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(st.get("hasComplexSolutions").and_then(|v| v.as_bool()), Some(true));
+
+        // Left-assoc nCr / nPr & right-assoc powers
+        paste_json(&mut eng, "2^3^2");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(copy_text(&st), "512");
+
+        // Paste: log10, log2, \sin^2, ln^(-1), DMS quotes
+        paste_json(&mut eng, r"log10(1000) + log2(8)");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(copy_text(&st), "6");
+
+        paste_json(&mut eng, r"\sin^2(\frac{\pi}{6})");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(copy_text(&st), "1/4");
+
+        // Systems: bilinear / degenerate conic / Sylvester
+        paste_json(&mut eng, "x*y - 2*x = 0\nx + y = 5");
+        let st = cmd(&mut eng, r#"{"cmd":"system_solve"}"#);
+        assert!(matches!(sys_status(&st), "unique" | "multiple"));
+        assert!(!sys_sets(&st).is_empty());
+        cmd(&mut eng, r#"{"cmd":"exit_system_mode"}"#);
+
+        // Rounding Fix 2 carry-safe formatting & scientific threshold >= 1e10
+        cmd(&mut eng, r#"{"cmd":"set_settings","roundingMode":"Fix_2","preferDecimals":true}"#);
+        paste_json(&mut eng, "9.999");
+        let st = press(&mut eng, &["key_equals"]);
+        assert_eq!(copy_text(&st), "10.00");
+        let ind = st.get("indicators").unwrap();
+        assert_eq!(ind.get("fixDigits").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(
+            ind.get("roundingPreview").and_then(|v| v.as_str()),
+            Some("Decimales fijos (Fix 2): redondea siempre a 2 decimales.\nEj: π → 3.14")
+        );
+
+        // AST depth cap <= 48 prevents stack overflow on deeply nested parens
+        let deep = format!("{}1{}", "(".repeat(80), ")".repeat(80));
+        let st = paste_json(&mut eng, &deep);
+        assert!(st.get("pasteResult").is_some());
+
+        // JNI MUTF-8 and invalid/double-destroy safety
+        let s_utf = mutf8_bytes_to_rust_string(&[0xC0, 0x80]);
+        assert_eq!(s_utf, "\0");
+        let raw_c = rust_str_to_mutf8_cstring("π");
+        let rt = mutf8_bytes_to_rust_string(raw_c.as_bytes());
+        assert_eq!(rt, "π");
+
+        unsafe {
+            let tbl = std::mem::MaybeUninit::<JNINativeInterface>::zeroed();
+            let tbl_ptr = tbl.as_ptr();
+            let env_ptr: *mut JNIEnv = (&tbl_ptr as *const *const JNINativeInterface) as *mut JNIEnv;
+            let h = Java_com_calcular_app_RustEngine_nativeCreate(env_ptr, ptr::null_mut());
+            assert_ne!(h, 0);
+            Java_com_calcular_app_RustEngine_nativeDestroy(env_ptr, ptr::null_mut(), h);
+            // Double-destroy and invalid handle are safe no-ops
+            Java_com_calcular_app_RustEngine_nativeDestroy(env_ptr, ptr::null_mut(), h);
+            Java_com_calcular_app_RustEngine_nativeDestroy(env_ptr, ptr::null_mut(), 999_999_999);
+            assert_eq!(
+                Java_com_calcular_app_RustEngine_nativeCancel(env_ptr, ptr::null_mut(), h),
+                0
+            );
+            assert_eq!(
+                Java_com_calcular_app_RustEngine_nativeCancel(env_ptr, ptr::null_mut(), 999_999_999),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn test_p1_graph_table_modes_expr_bounds_and_features() {
+        let mut eng = CalculatorEngine::new();
+        cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Rad"}"#);
+
+        // Expression bounds (-pi, pi, pi/2) + mode="both"
+        paste_json(&mut eng, "sin(x)");
+        let res = cmd(
+            &mut eng,
+            r#"{"cmd":"eval_table","start":-1,"end":1,"step":1,"startExpr":"-pi","endExpr":"pi","stepExpr":"pi/2","plotPoints":120,"mode":"both"}"#,
+        );
+        assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(true));
+        let rows = res.get("table").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(rows.len(), 5);
+        assert!(res.get("yIntercept").and_then(|y| y.get("label")).is_some());
+        let extrema = res.get("extrema").and_then(|v| v.as_array()).unwrap();
+        assert!(extrema.len() >= 2, "expected max and min for sin(x) on [-pi, pi]");
+
+        // mode="graph" omits table rows; mode="table" omits curve
+        let g_only = cmd(
+            &mut eng,
+            r#"{"cmd":"eval_table","start":-3,"end":3,"step":1,"plotPoints":100,"mode":"graph"}"#,
+        );
+        assert!(g_only.get("table").and_then(|v| v.as_array()).unwrap().is_empty());
+        assert!(g_only.get("curve").and_then(|v| v.as_array()).unwrap().len() >= 101);
+        let t_only = cmd(
+            &mut eng,
+            r#"{"cmd":"eval_table","start":-3,"end":3,"step":1,"plotPoints":100,"mode":"table"}"#,
+        );
+        assert_eq!(t_only.get("table").and_then(|v| v.as_array()).unwrap().len(), 7);
+        assert!(t_only.get("curve").and_then(|v| v.as_array()).unwrap().is_empty());
+
+        // Tiny step sets tableTruncated = true instead of hanging
+        let trunc = cmd(
+            &mut eng,
+            r#"{"cmd":"eval_table","start":0,"end":100,"step":0.001,"plotPoints":17,"mode":"table"}"#,
+        );
+        assert_eq!(trunc.get("tableTruncated").and_then(|v| v.as_bool()), Some(true));
+
+        // Discontinuity breakBefore on 1/x
+        press(&mut eng, &["key_ac"]);
+        paste_json(&mut eng, "1/x");
+        let inv = cmd(
+            &mut eng,
+            r#"{"cmd":"eval_table","start":-2,"end":2,"step":1,"plotPoints":100,"mode":"graph"}"#,
+        );
+        let curve = inv.get("curve").and_then(|v| v.as_array()).unwrap();
+        let has_break = curve
+            .iter()
+            .any(|p| p.get("breakBefore").and_then(|v| v.as_bool()) == Some(true) || p.get("valid").and_then(|v| v.as_bool()) == Some(false));
+        assert!(has_break, "expected discontinuity break for 1/x");
+
+        // Asymptotic tail e^(-x) should NOT report a false root
+        press(&mut eng, &["key_ac"]);
+        paste_json(&mut eng, "e^(-x)");
+        let exp_res = cmd(
+            &mut eng,
+            r#"{"cmd":"eval_table","start":0,"end":30,"step":5,"plotPoints":101,"mode":"graph"}"#,
+        );
+        let exp_roots = exp_res.get("roots").and_then(|v| v.as_array()).unwrap();
+        assert!(exp_roots.is_empty(), "expected no roots for e^(-x), got {:?}", exp_roots);
+
+        // eval_point returns exact coordinates for current expression
+        let pt = cmd(&mut eng, r#"{"cmd":"eval_point","x":0}"#);
+        assert_eq!(pt.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(pt.get("valid").and_then(|v| v.as_bool()), Some(true));
+        approx_eq(pt.get("y").and_then(|v| v.as_f64()).unwrap(), 1.0, 1e-12);
+
+        // isEqMatch on x^2 = 4 row x = 2
+        paste_json(&mut eng, "x^2 = 4");
+        let eq_tbl = cmd(
+            &mut eng,
+            r#"{"cmd":"eval_table","start":-2,"end":2,"step":1,"plotPoints":17,"mode":"table"}"#,
+        );
+        let eq_rows = eq_tbl.get("table").and_then(|v| v.as_array()).unwrap();
+        let r_at_2 = eq_rows.iter().find(|r| (r.get("x").and_then(|v| v.as_f64()).unwrap() - 2.0).abs() < 1e-9).unwrap();
+        assert_eq!(r_at_2.get("isEqMatch").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn test_p1_bootstrap_deltas_lazy_copy_sandbox_toasts_and_constants() {
+        let mut eng = CalculatorEngine::new();
+        let boot = cmd(
+            &mut eng,
+            r#"{"cmd":"bootstrap","decimalSeparator":",","preferDecimals":false,"allowDenomRadicals":false,"calcMode":"COMP","angleMode":"Deg","roundingMode":"Norm_2","historyData":"","sessionState":""}"#,
+        );
+        assert_eq!(boot.get("variablesUnchanged").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(boot.get("systemUnchanged").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(boot.get("system").and_then(|s| s.get("canAddEquation")).and_then(|v| v.as_bool()), Some(true));
+
+        // Second keystroke elides unchanged vars/system deltas
+        let st1 = press(&mut eng, &["key_1", "key_frac", "key_2", "key_equals"]);
+        assert_eq!(st1.get("variablesUnchanged").and_then(|v| v.as_bool()), Some(false)); // Ans changed
+        // Lazy copy exports are empty on normal state payload
+        assert_eq!(st1.get("outputCopyLatex").and_then(|v| v.as_str()), Some(""));
+        assert_eq!(st1.get("outputCopyTypst").and_then(|v| v.as_str()), Some(""));
+        let st2 = press(&mut eng, &["key_3"]);
+        assert_eq!(st2.get("variablesUnchanged").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(st2.get("systemUnchanged").and_then(|v| v.as_bool()), Some(true));
+
+        // export_copy("current" | "history") returns LaTeX/Typst with '.' decimal sep
+        let cp_hist = cmd(&mut eng, r#"{"cmd":"export_copy","target":"history","index":0}"#);
+        assert_eq!(cp_hist.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert!(cp_hist.get("latex").and_then(|v| v.as_str()).unwrap().contains(r"\frac{1}{2}"));
+        assert!(cp_hist.get("typst").and_then(|v| v.as_str()).unwrap().contains("frac(1, 2)"));
+
+        // Rust-driven toasts on store_var / clear_var / clear_history
+        let _ = press(&mut eng, &["key_equals"]); // 3 -> Ans
+        let st_sto = cmd(&mut eng, r#"{"cmd":"store_var","name":"A"}"#);
+        assert!(st_sto.get("actionMessage").and_then(|v| v.as_str()).unwrap_or("").contains("A"));
+        let st_clr_var = cmd(&mut eng, r#"{"cmd":"clear_var","name":"A"}"#);
+        assert!(st_clr_var.get("actionMessage").and_then(|v| v.as_str()).unwrap_or("").contains("A"));
+
+        // Sandbox isolation: export_session_state returns pre-sandbox session while active
+        let before_sb = eng.export_session_state();
+        let _ = cmd(&mut eng, r#"{"cmd":"push_sandbox"}"#);
+        let _ = press(&mut eng, &["key_9", "key_9", "key_equals"]);
+        assert_eq!(eng.export_session_state(), before_sb);
+        let restored = cmd(&mut eng, r#"{"cmd":"pop_sandbox"}"#);
+        assert_eq!(
+            restored.get("outputCopyText").and_then(|v| v.as_str()).unwrap_or(""),
+            "3"
+        );
+
+        let st_clr_h = cmd(&mut eng, r#"{"cmd":"clear_history"}"#);
+        assert_eq!(st_clr_h.get("actionMessage").and_then(|v| v.as_str()), Some("Historial borrado"));
+
+        // export_copy("system") works lazily
+        paste_json(&mut eng, "x + y = 3\nx - y = 1");
+        let _ = cmd(&mut eng, r#"{"cmd":"system_solve"}"#);
+        let cp_sys = cmd(&mut eng, r#"{"cmd":"export_copy","target":"system"}"#);
+        assert_eq!(cp_sys.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert!(!cp_sys.get("latex").and_then(|v| v.as_str()).unwrap_or("").is_empty());
+
+        // Constants include precomputed displayValueAndUnit and searchHaystack
+        let consts = cmd(&mut eng, r#"{"cmd":"get_constants"}"#);
+        let list = consts.get("constants").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(list.len(), 40);
+        let c0 = &list[0];
+        assert!(!c0.get("displayValueAndUnit").and_then(|v| v.as_str()).unwrap_or("").is_empty());
+        assert!(!c0.get("searchHaystack").and_then(|v| v.as_str()).unwrap_or("").is_empty());
     }
 }

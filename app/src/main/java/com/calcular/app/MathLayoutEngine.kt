@@ -542,7 +542,7 @@ class MathLayoutEngine(context: Context) {
         includeGhostRoom: Boolean
     ): SlotBox {
         val (baseAscent, baseDescent) = lineMetrics(textSize)
-        if (slot.nodes.isEmpty()) {
+        if (slot.nodes.isEmpty() || depth > 48) {
             return if (depth > 0) {
                 val boxW = max(dp(11f), textSize * 0.62f)
                 val boxAsc = textSize * 0.72f
@@ -1515,15 +1515,14 @@ class MathLayoutEngine(context: Context) {
     ) {
         val slotId = box.slot.slotId
         if (slotId >= 0 && box.depth > 0) {
-            val pad = dp(6f)
             rects.add(
                 SlotRect(
                     slotId = slotId,
                     rect = RectF(
-                        originX - pad,
-                        baselineY - box.ascent - pad,
-                        originX + box.width + pad,
-                        baselineY + box.descent + pad
+                        originX,
+                        baselineY - box.ascent,
+                        originX + box.width,
+                        baselineY + box.descent
                     ),
                     depth = box.depth
                 )
@@ -1692,8 +1691,10 @@ class MathLayoutEngine(context: Context) {
         baselineY: Float,
         activeSlotId: Int,
         cursorSlotId: Int,
-        cursorOffset: Int
+        cursorOffset: Int,
+        depth: Int = 0
     ) {
+        if (depth > 48) return
         if (box.isEmptyPlaceholder) {
             val isActive = activeSlotId >= 0 && activeSlotId == box.slot.slotId
             val inset = dp(1f)
@@ -1755,7 +1756,8 @@ class MathLayoutEngine(context: Context) {
                     activeSlotId = activeSlotId,
                     cursorSlotId = cursorSlotId,
                     cursorOffset = cursorOffset,
-                    highlightParen = isHighlighted
+                    highlightParen = isHighlighted,
+                    depth = depth
                 )
             }
 
@@ -1802,7 +1804,8 @@ class MathLayoutEngine(context: Context) {
         activeSlotId: Int,
         cursorSlotId: Int,
         cursorOffset: Int,
-        highlightParen: Boolean
+        highlightParen: Boolean,
+        depth: Int
     ) {
         when (box) {
             is TextBox -> {
@@ -1908,8 +1911,8 @@ class MathLayoutEngine(context: Context) {
                 val barCenterX = (barLeft + barRight) * 0.5f
                 val barY = baselineY - box.axisHeight
 
-                drawSlot(canvas, box.numBox, barCenterX - box.numBox.width * 0.5f, baselineY + box.numOffsetY, activeSlotId, cursorSlotId, cursorOffset)
-                drawSlot(canvas, box.denBox, barCenterX - box.denBox.width * 0.5f, baselineY + box.denOffsetY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.numBox, barCenterX - box.numBox.width * 0.5f, baselineY + box.numOffsetY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
+                drawSlot(canvas, box.denBox, barCenterX - box.denBox.width * 0.5f, baselineY + box.denOffsetY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
 
                 strokePaint.color = box.color
                 strokePaint.strokeWidth = box.barThickness
@@ -1919,7 +1922,7 @@ class MathLayoutEngine(context: Context) {
             is SqrtBox -> {
                 box.indexBox?.let { idx ->
                     val idxX = max(x, x + box.indexShiftX + box.hookWidth * 0.44f - idx.width)
-                    drawSlot(canvas, idx, idxX, baselineY + box.indexOffsetY, activeSlotId, cursorSlotId, cursorOffset)
+                    drawSlot(canvas, idx, idxX, baselineY + box.indexOffsetY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
                 }
 
                 val rx = x + box.indexShiftX
@@ -1940,12 +1943,12 @@ class MathLayoutEngine(context: Context) {
                 strokePaint.strokeWidth = box.strokeWidth
                 canvas.drawPath(scratchPath, strokePaint)
 
-                drawSlot(canvas, box.bodyBox, bodyX, baselineY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.bodyBox, bodyX, baselineY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
             }
 
             is PowBox -> {
-                drawSlot(canvas, box.baseBox, x, baselineY, activeSlotId, cursorSlotId, cursorOffset)
-                drawSlot(canvas, box.expBox, x + box.baseBox.width + box.gap, baselineY + box.expOffsetY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.baseBox, x, baselineY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
+                drawSlot(canvas, box.expBox, x + box.baseBox.width + box.gap, baselineY + box.expOffsetY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
             }
 
             is Pow10Box -> {
@@ -1959,7 +1962,7 @@ class MathLayoutEngine(context: Context) {
                 canvas.drawText("10", tenX, baselineY, textPaint)
 
                 val expX = tenX + box.tenWidth + box.expGap
-                drawSlot(canvas, box.expBox, expX, baselineY + box.expOffsetY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.expBox, expX, baselineY + box.expOffsetY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
             }
 
             is LogNBox -> {
@@ -1969,7 +1972,7 @@ class MathLayoutEngine(context: Context) {
                 canvas.drawText("log", logX, baselineY, textPaint)
 
                 val baseX = logX + box.logWidth
-                drawSlot(canvas, box.baseBox, baseX, baselineY + box.baseOffsetY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.baseBox, baseX, baselineY + box.baseOffsetY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
 
                 val lpX = baseX + box.baseBox.width + box.textSize * 0.04f
                 drawScaledParen(
@@ -1984,7 +1987,7 @@ class MathLayoutEngine(context: Context) {
                 )
 
                 val argX = lpX + box.parenW
-                drawSlot(canvas, box.argBox, argX, baselineY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.argBox, argX, baselineY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
 
                 drawScaledParen(
                     canvas,
@@ -2023,7 +2026,7 @@ class MathLayoutEngine(context: Context) {
                 drawScaledParen(canvas, true, lpX, box.parenW, topY, botY, strokeW, box.mainColor)
 
                 val exprX = lpX + box.parenW
-                drawSlot(canvas, box.exprBox, exprX, baselineY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.exprBox, exprX, baselineY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
 
                 val rpX = exprX + box.exprBox.width
                 drawScaledParen(canvas, false, rpX, box.parenW, topY, botY, strokeW, box.mainColor)
@@ -2043,7 +2046,7 @@ class MathLayoutEngine(context: Context) {
                 textPaint.color = box.opColor
                 canvas.drawText("=", xEqX + xW, atBaseY, textPaint)
 
-                drawSlot(canvas, box.atBox, xEqX + box.xEqWidth, atBaseY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.atBox, xEqX + box.xEqWidth, atBaseY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
             }
 
             is IntegBox -> {
@@ -2058,11 +2061,11 @@ class MathLayoutEngine(context: Context) {
                 )
 
                 val boundsX = x + box.symWidth + box.boundsGapX
-                drawSlot(canvas, box.upperBox, boundsX, baselineY + box.upperOffsetY, activeSlotId, cursorSlotId, cursorOffset)
-                drawSlot(canvas, box.lowerBox, boundsX, baselineY + box.lowerOffsetY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.upperBox, boundsX, baselineY + box.upperOffsetY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
+                drawSlot(canvas, box.lowerBox, boundsX, baselineY + box.lowerOffsetY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
 
                 val exprX = boundsX + box.boundsWidth + box.exprGapX
-                drawSlot(canvas, box.exprBox, exprX, baselineY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.exprBox, exprX, baselineY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
 
                 val dxX = exprX + box.exprBox.width + box.dxGapX
                 configureFont(box.textSize)
@@ -2086,7 +2089,7 @@ class MathLayoutEngine(context: Context) {
 
                 // Upper bound centered above Σ / Π
                 val upperX = x + (box.opColWidth - box.upperBox.width) * 0.5f
-                drawSlot(canvas, box.upperBox, upperX, baselineY + box.upperOffsetY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.upperBox, upperX, baselineY + box.upperOffsetY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
 
                 // Lower bound `x = <lower>` centered below Σ / Π
                 val lowerRowX = x + (box.opColWidth - box.lowerTotalWidth) * 0.5f
@@ -2099,11 +2102,11 @@ class MathLayoutEngine(context: Context) {
                 canvas.drawText("=", lowerRowX + box.xWidth, lowerBaseY, textPaint)
 
                 val lowerSlotX = lowerRowX + box.xEqWidth + box.xEqGap
-                drawSlot(canvas, box.lowerBox, lowerSlotX, lowerBaseY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.lowerBox, lowerSlotX, lowerBaseY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
 
                 // Expression to the right
                 val exprX = x + box.opColWidth + box.exprGapX
-                drawSlot(canvas, box.exprBox, exprX, baselineY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.exprBox, exprX, baselineY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
             }
 
             is AbsBox -> {
@@ -2116,7 +2119,7 @@ class MathLayoutEngine(context: Context) {
                 canvas.drawLine(leftBarX, topY, leftBarX, botY, strokePaint)
 
                 val bodyX = x + box.barSlotW
-                drawSlot(canvas, box.bodyBox, bodyX, baselineY, activeSlotId, cursorSlotId, cursorOffset)
+                drawSlot(canvas, box.bodyBox, bodyX, baselineY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
 
                 val rightBarX = bodyX + box.bodyBox.width + box.padInner + box.barStrokeW * 0.5f
                 strokePaint.color = box.color
@@ -2124,7 +2127,7 @@ class MathLayoutEngine(context: Context) {
                 canvas.drawLine(rightBarX, topY, rightBarX, botY, strokePaint)
             }
 
-            is SlotBox -> drawSlot(canvas, box, x, baselineY, activeSlotId, cursorSlotId, cursorOffset)
+            is SlotBox -> drawSlot(canvas, box, x, baselineY, activeSlotId, cursorSlotId, cursorOffset, depth + 1)
         }
     }
 

@@ -147,7 +147,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
         normalStrip.visibility = if (inSys) GONE else VISIBLE
         systemStrip.visibility = if (inSys) VISIBLE else GONE
         if (inSys) {
-            val canAdd = state.system.equations.size < 4
+            val canAdd = state.system.canAddEquation
             addEqPill.isEnabled = canAdd
             addEqPill.alpha = if (canAdd) 1f else 0.42f
         }
@@ -636,6 +636,7 @@ private class UtilityPillView(
         set(value) {
             if (field != value) {
                 field = value
+                updateContentDescription()
                 invalidate()
             }
         }
@@ -644,6 +645,7 @@ private class UtilityPillView(
         set(value) {
             if (field != value) {
                 field = value
+                updateContentDescription()
                 invalidate()
             }
         }
@@ -694,6 +696,31 @@ private class UtilityPillView(
     init {
         isClickable = true
         isFocusable = true
+        updateContentDescription()
+    }
+
+    private fun updateContentDescription() {
+        val base = if (isShiftMorphed && shiftLabel != null) {
+            "$shiftLabel $primaryLabel"
+        } else {
+            primaryLabel
+        }
+        contentDescription = when {
+            isToggledActive -> "$base, activo"
+            shiftLabel != null && !isShiftMorphed -> "$base. Pulsación larga o deslizar arriba: $shiftLabel"
+            else -> base
+        }
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        if (!isEnabled) return false
+        if (isShiftMorphed && shiftLabel != null && onLongPress != null) {
+            onLongPress.invoke()
+        } else {
+            onTap()
+        }
+        return true
     }
 
     fun applyTheme() {
@@ -785,7 +812,7 @@ private class UtilityPillView(
                     triggerGoldFlash()
                     onLongPress?.invoke()
                 } else if (shouldTap) {
-                    onTap()
+                    performClick()
                 }
                 return true
             }
@@ -902,6 +929,7 @@ class CalcKeyView(
             if (field != value) {
                 field = value
                 cancelPress()
+                updateContentDescription()
                 invalidate()
             }
         }
@@ -910,6 +938,7 @@ class CalcKeyView(
         set(value) {
             if (field != value) {
                 field = value
+                updateContentDescription()
                 invalidate()
             }
         }
@@ -918,6 +947,7 @@ class CalcKeyView(
         set(value) {
             if (field != value) {
                 field = value
+                updateContentDescription()
                 invalidate()
             }
         }
@@ -1002,6 +1032,69 @@ class CalcKeyView(
     init {
         isClickable = true
         isFocusable = true
+        updateContentDescription()
+    }
+
+    private fun glyphDescription(glyph: CustomGlyph): String = when (glyph) {
+        CustomGlyph.FRAC_BOX -> "Fracción"
+        CustomGlyph.SQRT_BOX -> "Raíz cuadrada"
+        CustomGlyph.CBRT_BOX -> "Raíz cúbica"
+        CustomGlyph.NTHROOT_BOX -> "Raíz enésima"
+        CustomGlyph.POW_BOX -> "Potencia"
+        CustomGlyph.EXP_BOX -> "Exponencial"
+        CustomGlyph.LOG_BASE_BOX -> "Logaritmo en base"
+        CustomGlyph.POW10_X -> "Por diez elevado a"
+        CustomGlyph.INTEGRAL_BOX -> "Integral definida"
+        CustomGlyph.SUM_BOX -> "Sumatorio"
+        CustomGlyph.PROD_BOX -> "Productorio"
+        CustomGlyph.NONE -> ""
+    }
+
+    private fun keyCodeFallbackLabel(code: String): String = when (code) {
+        "key_dir0" -> "Cursor arriba"
+        "key_dir1" -> "Cursor abajo"
+        "key_dir2" -> "Cursor derecha"
+        "key_dir3" -> "Cursor izquierda"
+        "key_del" -> "Borrar"
+        "key_ac" -> "Limpiar todo"
+        "key_undo" -> "Deshacer"
+        "key_shift" -> "Shift"
+        "key_equals" -> "Igual"
+        "key_ans" -> "Respuesta anterior"
+        "key_SD" -> "Alternar exacto y decimal"
+        "key_comma" -> "Separador decimal"
+        else -> code.removePrefix("key_")
+    }
+
+    private fun updateContentDescription() {
+        val cur = activeSpec
+        contentDescription = when {
+            stoModeActive && stoDisplayName != null -> "Guardar en $stoDisplayName"
+            cur.style == KeyStyle.EQUALS && isEquationMode -> "Resolver ecuación"
+            indicators.shift && cur.shiftCode != null -> {
+                val sl = cur.shiftLabel?.takeIf { it.isNotBlank() }
+                    ?: glyphDescription(cur.shiftGlyph).ifEmpty { keyCodeFallbackLabel(cur.shiftCode) }
+                sl
+            }
+            else -> {
+                val base = (dynamicPrimaryOverride ?: cur.primaryLabel)
+                    .takeIf { it.isNotBlank() }
+                    ?: glyphDescription(cur.primaryGlyph).ifEmpty { keyCodeFallbackLabel(cur.code) }
+                val sec = cur.shiftLabel?.takeIf { it.isNotBlank() && cur.shiftCode != null }
+                if (sec != null) "$base. Secundaria: $sec" else base
+            }
+        }
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        if (stoModeActive) {
+            if (stoDisplayName == null) return false
+            onStoStore?.invoke()
+            return true
+        }
+        onTrigger(activeSpec.code)
+        return true
     }
 
     fun applyTheme() {
@@ -1035,6 +1128,7 @@ class CalcKeyView(
     fun updateIndicators(newIndicators: Indicators) {
         if (indicators != newIndicators) {
             indicators = newIndicators
+            updateContentDescription()
             invalidate()
         }
     }
@@ -1092,7 +1186,7 @@ class CalcKeyView(
                 MotionEvent.ACTION_UP -> {
                     val fire = isKeyPressed
                     cancelPress()
-                    if (fire) onStoStore?.invoke()
+                    if (fire) performClick()
                     return true
                 }
                 MotionEvent.ACTION_CANCEL -> {
@@ -1170,7 +1264,7 @@ class CalcKeyView(
                         dispatchSecondary(secCode)
                     }
                 } else if (shouldFirePrimary) {
-                    onTrigger(cur.code)
+                    performClick()
                 }
                 return true
             }

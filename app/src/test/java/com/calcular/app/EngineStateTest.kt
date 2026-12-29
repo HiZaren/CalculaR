@@ -594,4 +594,113 @@ class EngineStateTest {
         assertTrue(populated.indicators.factOutput)
         assertEquals("17 es un número primo", populated.actionMessage)
     }
+
+    @Test
+    fun previousPreservedOnEmptyAndCorruptAndDeltaReuse() {
+        val base = EngineState.fromJson(
+            """
+            {
+              "variablesUnchanged": false,
+              "systemUnchanged": false,
+              "solutionStatus": "complex_only",
+              "hasComplexSolutions": true,
+              "indicators": {"roundingMode": "Fix_3", "fixDigits": 3, "roundingPreview": "3,142", "decimalSeparator": ","},
+              "variables": [{"name": "X", "displayLabel": "x", "isItalic": true, "defined": true, "displayValue": "7", "exactCopyText": "7", "decimalCopyText": "7"}],
+              "system": {"active": true, "activeEqIndex": 0, "useExact": true, "canAddEquation": false, "equations": [], "result": {"status": "none"}}
+            }
+            """.trimIndent()
+        )
+        assertEquals("complex_only", base.solutionStatus)
+        assertTrue(base.hasComplexSolutions)
+        assertEquals(3, base.indicators.fixDigits)
+        assertEquals("3,142", base.indicators.roundingPreview)
+        assertFalse(base.system.canAddEquation)
+        assertEquals("x", base.variables[0].displayLabel)
+        assertTrue(base.variables[0].isItalic)
+
+        val delta = EngineState.fromJson(
+            """{"variablesUnchanged": true, "systemUnchanged": true, "indicators": {}}""",
+            previous = base
+        )
+        assertEquals(base.variables, delta.variables)
+        assertEquals(base.system, delta.system)
+
+        val emptyWithPrev = EngineState.fromJson("", previous = base)
+        assertEquals(base, emptyWithPrev)
+
+        val corruptWithPrev = EngineState.fromJson("{broken", previous = base)
+        assertTrue(corruptWithPrev.isError)
+        assertEquals(base.variables, corruptWithPrev.variables)
+    }
+
+    @Test
+    fun tablePointCopyAndDepthCapParsing() {
+        val tbl = TableEvalResult.fromJson(
+            """
+            {
+              "ok": true,
+              "tableTruncated": true,
+              "suggestedYMin": -2.5,
+              "suggestedYMax": 2.5,
+              "yIntercept": {"x": 0.0, "y": 0.0, "label": "0"},
+              "extrema": [{"x": 1.57, "y": 1.0, "kind": "max", "label": "1"}],
+              "table": [
+                {"x": 0.0, "xStr": "0", "y": 0.0, "yStr": "0", "valid": true, "isEqMatch": true},
+                {"x": 1.0, "xStr": "1", "y": "NaN", "yStr": "Error", "valid": false, "isEqMatch": false}
+              ],
+              "curve": [
+                {"x": -1.0, "y": -1.0, "valid": true, "breakBefore": false},
+                {"x": 1.0, "y": 1.0, "valid": true, "breakBefore": true}
+              ]
+            }
+            """.trimIndent()
+        )
+        assertTrue(tbl.ok)
+        assertTrue(tbl.tableTruncated)
+        assertEquals(-2.5, tbl.suggestedYMin, 1e-9)
+        assertEquals(2.5, tbl.suggestedYMax, 1e-9)
+        assertEquals("0", tbl.yIntercept?.label)
+        assertEquals(1, tbl.extrema.size)
+        assertTrue(tbl.extrema[0].isMax)
+        assertTrue(tbl.table[0].isEqMatch)
+        assertFalse(tbl.table[1].valid)
+        assertTrue(tbl.curve[1].breakBefore)
+
+        val pt = PointEvalResult.fromJson("""{"ok":true,"x":2.0,"y":4.0,"valid":true,"xLabel":"2","yLabel":"4"}""")
+        assertTrue(pt.ok && pt.valid)
+        assertEquals(4.0, pt.y, 1e-9)
+        assertEquals("4", pt.yLabel)
+
+        val cp = CopyExportResult.fromJson("""{"ok":true,"plain":"1/2","latex":"\\frac{1}{2}","typst":"frac(1, 2)"}""")
+        assertTrue(cp.ok)
+        assertEquals("1/2", cp.plain)
+        assertEquals("\\frac{1}{2}", cp.latex)
+        assertEquals("frac(1, 2)", cp.typst)
+
+        val cItems = PhysicalConstantItem.fromJsonResponse(
+            """{"constants":[{"number":1,"symbol":"c₀","text":"c","sub":"0","italic":true,"asciiAlias":"c0","name":"Velocidad de la luz","valueStr":"299792458","unit":"m/s","displayValueAndUnit":"299792458 m/s","searchHaystack":"1 c0 velocidad de la luz m/s"}]}"""
+        )
+        assertEquals(1, cItems.size)
+        assertEquals("299792458 m/s", cItems[0].displayValueAndUnit)
+        assertEquals("1 c0 velocidad de la luz m/s", cItems[0].searchHaystack)
+
+        // Build deeply nested slot JSON (depth 60) and confirm SlotNode.fromJson caps depth safely
+        var nested = """{"slotId":60,"nodes":[{"kind":"text","text":"1","italic":false}]}"""
+        for (i in 59 downTo 0) {
+            nested = """{"slotId":$i,"nodes":[{"kind":"abs","body":$nested}]}"""
+        }
+        val parsedRoot = SlotNode.fromJson(org.json.JSONObject(nested))
+        var depth = 0
+        var cur: SlotNode? = parsedRoot
+        while (cur != null && cur.nodes.isNotEmpty()) {
+            val n = cur.nodes[0]
+            if (n is MathNode.Abs) {
+                depth += 1
+                cur = n.body
+            } else {
+                break
+            }
+        }
+        assertTrue("expected depth cap <= 48, got $depth", depth <= 48)
+    }
 }

@@ -742,6 +742,9 @@ impl Document {
             return;
         }
         self.clamp_cursor();
+        if self.cursor.path.len() + max_nodes_depth(&nodes) > MAX_AST_DEPTH {
+            return;
+        }
         let offset = self.cursor.offset;
         let count = nodes.len();
         if let Some(slot) = slot_in_mut(&mut self.root, &self.cursor.path) {
@@ -772,6 +775,9 @@ impl Document {
     /// Inserts a container node and places cursor inside child slot `enter_child` at `enter_offset`.
     pub fn insert_container(&mut self, node: Node, enter_child: usize, enter_offset: usize) {
         self.clamp_cursor();
+        if self.cursor.path.len() + node_subtree_depth(&node) > MAX_AST_DEPTH {
+            return;
+        }
         let offset = self.cursor.offset;
         if let Some(slot) = slot_in_mut(&mut self.root, &self.cursor.path) {
             slot.nodes.insert(offset, node);
@@ -796,6 +802,14 @@ impl Document {
         let path = self.cursor.path.clone();
         if let Some(slot) = self.slot_at_mut(&path) {
             let start = find_left_block_start(&slot.nodes, offset);
+            let added = if start < offset {
+                1 + max_nodes_depth(&slot.nodes[start..offset])
+            } else {
+                1
+            };
+            if path.len() + added > MAX_AST_DEPTH {
+                return;
+            }
             if start < offset {
                 let grabbed: Vec<Node> = slot.nodes.drain(start..offset).collect();
                 slot.nodes.insert(
@@ -841,13 +855,22 @@ impl Document {
         if let Some(slot) = self.slot_at_mut(&path) {
             let start = find_left_atom_start(&slot.nodes, offset);
             let has_block = start < offset;
+            let is_prefilled = prefill_exp.is_some();
+            let exp_nodes = prefill_exp.unwrap_or_default();
+            let base_depth = if has_block {
+                max_nodes_depth(&slot.nodes[start..offset])
+            } else {
+                0
+            };
+            let exp_depth = max_nodes_depth(&exp_nodes);
+            if path.len() + 1 + base_depth.max(exp_depth) > MAX_AST_DEPTH {
+                return;
+            }
             let base_nodes = if has_block {
                 slot.nodes.drain(start..offset).collect()
             } else {
                 Vec::new()
             };
-            let is_prefilled = prefill_exp.is_some();
-            let exp_nodes = prefill_exp.unwrap_or_default();
             let insert_pos = if has_block { start } else { offset };
             slot.nodes.insert(
                 insert_pos,
@@ -1269,6 +1292,30 @@ impl Document {
     }
 }
 
+pub const MAX_AST_DEPTH: usize = 48;
+
+fn slot_subtree_depth(slot: &Slot) -> usize {
+    max_nodes_depth(&slot.nodes)
+}
+
+fn max_nodes_depth(nodes: &[Node]) -> usize {
+    nodes.iter().map(node_subtree_depth).max().unwrap_or(0)
+}
+
+fn node_subtree_depth(node: &Node) -> usize {
+    let cnt = node.child_count();
+    if cnt == 0 {
+        return 0;
+    }
+    let mut max_child = 0usize;
+    for i in 0..cnt {
+        if let Some(c) = node.child(i) {
+            max_child = max_child.max(slot_subtree_depth(c));
+        }
+    }
+    1 + max_child
+}
+
 fn slot_in_mut<'a>(root: &'a mut Slot, path: &[PathStep]) -> Option<&'a mut Slot> {
     let mut cur = root;
     for step in path {
@@ -1298,7 +1345,11 @@ fn find_left_block_start(nodes: &[Node], offset: usize) -> usize {
                     break;
                 }
             }
-            Node::Op(_) | Node::Eq | Node::Sto(_) => {
+            Node::Eq | Node::Sto(_) => {
+                // Never cross an equation `=` or store `→` boundary even with unmatched `)`
+                break;
+            }
+            Node::Op(_) => {
                 if paren_depth > 0 {
                     i -= 1;
                 } else {
@@ -1321,8 +1372,13 @@ fn find_left_atom_start(nodes: &[Node], offset: usize) -> usize {
         return 0;
     }
     let mut i = offset;
-    // Include any trailing postfix factorial(s)
-    while i > 0 && matches!(nodes[i - 1], Node::Factorial) {
+    // Include any trailing postfix modifiers (`!`, `%`, `°`, `×10^...`)
+    while i > 0
+        && matches!(
+            nodes[i - 1],
+            Node::Factorial | Node::Const(ConstKind::Percent) | Node::Degree | Node::Pow10 { .. }
+        )
+    {
         i -= 1;
     }
     if i == 0 {
@@ -1340,6 +1396,9 @@ fn find_left_atom_start(nodes: &[Node], offset: usize) -> usize {
             i -= 1;
             while i > 0 && depth > 0 {
                 match &nodes[i - 1] {
+                    Node::Eq | Node::Sto(_) => {
+                        return offset;
+                    }
                     Node::RParen => {
                         depth += 1;
                         i -= 1;

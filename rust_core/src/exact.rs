@@ -680,6 +680,13 @@ impl ExactVal {
         matches!(self, ExactVal::Quad(z) if z.is_zero())
     }
 
+    pub fn is_real(&self) -> bool {
+        match self {
+            ExactVal::Quad(z) => z.im.is_zero(),
+            ExactVal::PiMul { im, .. } => im.is_zero(),
+        }
+    }
+
     pub fn is_pure_real_rat(&self) -> Option<Rat> {
         match self {
             ExactVal::Quad(z) if z.im.is_zero() && z.re.b.is_zero() => Some(z.re.a),
@@ -926,7 +933,8 @@ fn sin_cos_from_turns(turns: Rat) -> Option<(QuadRat, QuadRat)> {
     if turns.den <= 0 || 24 % turns.den != 0 {
         return None;
     }
-    let k = (turns.num * (24 / turns.den)).rem_euclid(24) as i32;
+    let rem = turns.num.rem_euclid(turns.den);
+    let k = (rem * (24 / turns.den)) as i32;
     let half = Rat::new(1, 2)?;
     let s2 = QuadRat::new(Rat::ZERO, half, 2)?;
     let s3 = QuadRat::new(Rat::ZERO, half, 3)?;
@@ -958,7 +966,8 @@ fn tan_from_turns(turns: Rat) -> Option<QuadRat> {
     if turns.den <= 0 || 24 % turns.den != 0 {
         return None;
     }
-    let k = (turns.num * (24 / turns.den)).rem_euclid(12) as i32;
+    let rem = turns.num.rem_euclid(turns.den);
+    let k = (rem * (24 / turns.den)).rem_euclid(12) as i32;
     match k {
         0 => Some(QuadRat::ZERO),
         1 => QuadRat::new(Rat::from_i128(2), Rat::from_i128(-1), 3), // 2 - √3
@@ -1075,7 +1084,7 @@ pub fn eval_exact_root(root: &Slot, env: &EvalEnv<'_>) -> Option<ExactVal> {
     if !val.is_displayable() {
         return None;
     }
-    if !env.cmplx_mode && val.to_complex().clean_tiny().im != 0.0 {
+    if !env.cmplx_mode && !val.is_real() {
         return None;
     }
     Some(val)
@@ -1253,6 +1262,13 @@ fn eval_exact_expr(
             }
             None
         }
+        Expr::Sqrt(body_expr) => {
+            let body = eval_exact_expr(body_expr, env, bindings, depth + 1)?;
+            let ExactVal::Quad(z) = body else {
+                return None;
+            };
+            Some(ExactVal::Quad(z.sqrt_exact(env.cmplx_mode)?))
+        }
         Expr::NthRoot(idx_expr, body_expr) => {
             let idx = eval_exact_expr(idx_expr, env, bindings, depth + 1)?.is_pure_real_rat()?;
             if idx.den != 1 {
@@ -1348,7 +1364,10 @@ fn eval_exact_expr(
             let is_sum = matches!(expr, Expr::Sum(_, _, _));
             let lo = eval_i64_int(lo_expr, env, bindings, depth + 1)?;
             let hi = eval_i64_int(hi_expr, env, bindings, depth + 1)?;
-            if hi < lo || (hi - lo) >= 200 {
+            if hi < lo {
+                return Some(if is_sum { ExactVal::zero() } else { ExactVal::one() });
+            }
+            if hi.checked_sub(lo).is_none_or(|d| d >= 200) {
                 return None;
             }
             let mut acc = if is_sum { ExactVal::zero() } else { ExactVal::one() };
@@ -2099,7 +2118,11 @@ pub fn factorizable_i64(val: Complex) -> Option<i64> {
         return None;
     }
     let rounded = clean.re.round();
-    if (clean.re - rounded).abs() > 1e-12 * rounded.abs().max(1.0) {
+    if rounded.abs() > 1e11 {
+        if clean.re.fract() != 0.0 {
+            return None;
+        }
+    } else if (clean.re - rounded).abs() > (1e-12 * rounded.abs().max(1.0)).min(1e-6) {
         return None;
     }
     let abs = rounded.abs();

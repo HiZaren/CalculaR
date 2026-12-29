@@ -138,18 +138,31 @@ impl Complex {
         if a.im != 0.0 || b.im != 0.0 || b.re == 0.0 {
             return Err(MathError::Calc);
         }
+        const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+        if a.re.abs() <= MAX_EXACT_INT
+            && b.re.abs() <= MAX_EXACT_INT
+            && a.re.fract() == 0.0
+            && b.re.fract() == 0.0
+        {
+            let mut r = a.re % b.re;
+            if r != 0.0 && (r < 0.0) != (b.re < 0.0) {
+                r += b.re;
+            }
+            return check_finite(Self::real(r));
+        }
         let q = a.re / b.re;
         if !q.is_finite() {
             return Err(MathError::Calc);
         }
-        let q_round = q.round();
-        if (q - q_round).abs() <= 1e-12 * q.abs().max(1.0) {
-            return Ok(Self::ZERO);
+        let mut r = a.re % b.re;
+        if r != 0.0 && (r < 0.0) != (b.re < 0.0) {
+            r += b.re;
         }
-        let mut r = a.re - b.re * q.floor();
-        let scale = b.re.abs().max(a.re.abs());
-        if r.abs() <= 1e-12 * scale || (r - b.re).abs() <= 1e-12 * b.re.abs() {
-            r = 0.0;
+        if q.abs() < 1e10 {
+            let tol = (1e-12 * b.re.abs() * q.abs().max(1.0)).min(1e-6 * b.re.abs());
+            if r.abs() <= tol || (r - b.re).abs() <= tol {
+                r = 0.0;
+            }
         }
         check_finite(Self::real(r))
     }
@@ -373,10 +386,19 @@ impl Complex {
                 return check_finite(Self::new(0.0, (-self.re).sqrt()));
             }
         }
-        let r = self.abs();
-        let re = ((r + self.re) * 0.5).max(0.0).sqrt();
-        let im_mag = ((r - self.re) * 0.5).max(0.0).sqrt();
-        let im = if self.im < 0.0 { -im_mag } else { im_mag };
+        let max_comp = self.re.abs().max(self.im.abs());
+        let (re_s, im_s, scale_out) = if max_comp > 1e150 {
+            (self.re * 0.25, self.im * 0.25, 2.0)
+        } else {
+            (self.re, self.im, 1.0)
+        };
+        let r = re_s.hypot(im_s);
+        let t = (0.5 * (r + re_s.abs())).sqrt();
+        let (re, im) = if re_s >= 0.0 {
+            (t * scale_out, (im_s / (2.0 * t)) * scale_out)
+        } else {
+            ((im_s.abs() / (2.0 * t)) * scale_out, im_s.signum() * t * scale_out)
+        };
         check_finite(Self::new(re, im))
     }
 
@@ -395,9 +417,14 @@ impl Complex {
                 return check_finite(Self::real(self.re.powf(exp.re)));
             }
             // Negative real base with exact integer exponent stays purely real
-            if is_exact_int(exp.re) && exp.re.abs() <= 2_147_483_647.0 {
-                let n = exp.re as i32;
-                return check_finite(Self::real(self.re.powi(n)));
+            if is_exact_int(exp.re) && exp.re.abs() <= 9_007_199_254_740_992.0 {
+                if exp.re.abs() <= 2_147_483_647.0 {
+                    let n = exp.re as i32;
+                    return check_finite(Self::real(self.re.powi(n)));
+                }
+                let mag = self.re.abs().powf(exp.re);
+                let signed = if (exp.re as i64) & 1 == 0 { mag } else { -mag };
+                return check_finite(Self::real(signed));
             }
         }
         // Integer exponent for complex base via binary exponentiation avoids tiny trig errors
@@ -517,6 +544,14 @@ impl Complex {
                 }
             }
         }
+        let im_rad = match angle {
+            AngleMode::Deg => self.im * (PI / 180.0),
+            AngleMode::Gra => self.im * (PI / 200.0),
+            AngleMode::Rad => self.im,
+        };
+        if im_rad.abs() > 20.0 {
+            return Ok(Self::new(0.0, im_rad.signum()));
+        }
         let s = self.sin(angle)?;
         let c = self.cos(angle)?;
         s.div(c)
@@ -525,13 +560,26 @@ impl Complex {
     pub fn asin(self, angle: AngleMode) -> Result<Self, MathError> {
         let rad = if self.im == 0.0 && self.re.abs() <= 1.0 {
             Self::real(self.re.asin())
+        } else if self.im > 0.0 || (self.im == 0.0 && self.re < 0.0) {
+            return Ok(from_radians(self.neg().asin(AngleMode::Rad)?.neg(), angle));
         } else {
-            // -i * ln(i*z + sqrt(1 - z^2))
-            let iz = Self::new(-self.im, self.re);
-            let one_minus_z2 = Self::ONE.sub(self.mul(self)?)?;
-            let root = one_minus_z2.sqrt()?;
-            let l = iz.add(root)?.ln()?;
-            Self::new(l.im, -l.re)
+            let max_comp = self.re.abs().max(self.im.abs());
+            if max_comp > 1e150 {
+                // Asymptote for im < 0 || (im == 0 && re >= 0):
+                // iz + sqrt(1 - z^2) ≈ 2 * iz = (2 * |im|, 2 * re)
+                let scale = max_comp;
+                let h = (self.re / scale).hypot(self.im / scale);
+                let ln_mag = std::f64::consts::LN_2 + h.ln() + scale.ln();
+                let arg = self.re.atan2(-self.im);
+                Self::new(arg, -ln_mag)
+            } else {
+                // -i * ln(i*z + sqrt(1 - z^2))
+                let iz = Self::new(-self.im, self.re);
+                let one_minus_z2 = Self::ONE.sub(self.mul(self)?)?;
+                let root = one_minus_z2.sqrt()?;
+                let l = iz.add(root)?.ln()?;
+                Self::new(l.im, -l.re)
+            }
         };
         check_finite(from_radians(rad, angle))
     }
@@ -586,6 +634,9 @@ impl Complex {
         if self.im == 0.0 {
             return check_finite(Self::real(self.re.tanh()));
         }
+        if self.re.abs() > 20.0 {
+            return Ok(Self::real(self.re.signum()));
+        }
         let s = self.sinh()?;
         let c = self.cosh()?;
         s.div(c)
@@ -594,6 +645,17 @@ impl Complex {
     pub fn asinh(self) -> Result<Self, MathError> {
         if self.im == 0.0 {
             return check_finite(Self::real(self.re.asinh()));
+        }
+        if self.re < 0.0 || (self.re == 0.0 && self.im < 0.0) {
+            return Ok(self.neg().asinh()?.neg());
+        }
+        let max_comp = self.re.abs().max(self.im.abs());
+        if max_comp > 1e150 {
+            let scale = max_comp;
+            let h = (self.re / scale).hypot(self.im / scale);
+            let ln_mag = std::f64::consts::LN_2 + h.ln() + scale.ln();
+            let arg = self.im.atan2(self.re);
+            return check_finite(Self::new(ln_mag, arg));
         }
         // ln(z + sqrt(z^2 + 1))
         let inner = self.mul(self)?.add(Self::ONE)?.sqrt()?;
@@ -814,8 +876,8 @@ fn nth_root_pos_int(k: u32, input: Complex) -> Result<Complex, MathError> {
     if k == 1 {
         return Ok(input);
     }
-    if k == 2 && input.im == 0.0 && input.re >= 0.0 {
-        return check_finite(Complex::real(input.re.sqrt()));
+    if k == 2 {
+        return input.sqrt();
     }
     let r = input.abs().powf(1.0 / (k as f64));
     let theta = input.arg();
@@ -826,10 +888,10 @@ fn nth_root_pos_int(k: u32, input: Complex) -> Result<Complex, MathError> {
         let (s, c) = angle.sin_cos();
         let mut re = r * c;
         let mut im = r * s;
-        if im.abs() <= 1e-13 * r.max(1.0) {
+        if im.abs() <= 1e-13 * r {
             im = 0.0;
         }
-        if re.abs() <= 1e-13 * r.max(1.0) {
+        if re.abs() <= 1e-13 * r {
             re = 0.0;
         }
         let cand = Complex::new(re, im);

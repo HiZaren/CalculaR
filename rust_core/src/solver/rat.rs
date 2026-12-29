@@ -132,12 +132,12 @@ impl Rat {
         if !x.is_finite() {
             return None;
         }
-        if x.abs() < 1e-14 {
+        if x == 0.0 {
             return Some(Self::ZERO);
         }
         let abs = x.abs();
         let rounded = x.round();
-        if abs <= 1e12 && (x - rounded).abs() <= 1e-12 * abs.max(1.0) {
+        if rounded != 0.0 && abs <= 1e12 && (x - rounded).abs() <= 1e-12 * abs {
             return Some(Self::from_i128(rounded as i128));
         }
         if !(1e-9..=1e9).contains(&abs) {
@@ -145,7 +145,7 @@ impl Rat {
         }
 
         let neg = x < 0.0;
-        let tol = 1e-12 * abs.max(1.0);
+        let tol = 1e-12 * abs;
         let mut rem_x = abs;
         let mut p_prev2: i128 = 0;
         let mut p_prev1: i128 = 1;
@@ -453,7 +453,7 @@ impl PolyRat {
             }
             let (_, r) = a.div_rem(&b)?;
             a = b;
-            b = r;
+            b = if r.is_zero() { r } else { r.make_monic()? };
         }
         a.make_monic()
     }
@@ -775,22 +775,34 @@ impl SymbolicRoot {
             val.get(key)?.as_str()?.parse::<i128>().ok()
         };
         match k {
-            "q" => Some(SymbolicRoot::Rational {
-                p: parse_i128("p")?,
-                q: parse_i128("q")?,
-            }),
-            "qr" => Some(SymbolicRoot::QuadReal {
-                p: parse_i128("p")?,
-                k: parse_i128("m")?,
-                r: parse_i128("r")?,
-                q: parse_i128("q")?,
-            }),
-            "qc" => Some(SymbolicRoot::QuadComplex {
-                p: parse_i128("p")?,
-                k: parse_i128("m")?,
-                r: parse_i128("r")?,
-                q: parse_i128("q")?,
-            }),
+            "q" => {
+                let p = parse_i128("p")?;
+                let q = parse_i128("q")?;
+                if q <= 0 {
+                    return None;
+                }
+                Some(SymbolicRoot::Rational { p, q })
+            }
+            "qr" => {
+                let p = parse_i128("p")?;
+                let k = parse_i128("m")?;
+                let r = parse_i128("r")?;
+                let q = parse_i128("q")?;
+                if q <= 0 || k == 0 || r <= 1 {
+                    return None;
+                }
+                Some(SymbolicRoot::QuadReal { p, k, r, q })
+            }
+            "qc" => {
+                let p = parse_i128("p")?;
+                let k = parse_i128("m")?;
+                let r = parse_i128("r")?;
+                let q = parse_i128("q")?;
+                if q <= 0 || k == 0 || r < 1 {
+                    return None;
+                }
+                Some(SymbolicRoot::QuadComplex { p, k, r, q })
+            }
             _ => None,
         }
     }

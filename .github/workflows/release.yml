@@ -51,6 +51,10 @@ jobs:
         env:
           KEYSTORE_B64: ${{ secrets.CALCULAR_KEYSTORE_BASE64 }}
         run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "Falta secret CALCULAR_KEYSTORE_BASE64"
+            exit 1
+          fi
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "CALCULAR_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
 
@@ -63,10 +67,14 @@ jobs:
 
       - name: Verificar firma y renombrar APK
         run: |
-          APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
+          APK=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | sort | head -n1)
+          [ -n "$APK" ] || { echo "No se encontró ningún APK"; exit 1; }
           case "$APK" in *unsigned*) echo "APK sin firmar"; exit 1;; esac
-          "$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs "$APK" | head -n3
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -n1)
+          [ -n "$APKSIGNER" ] || { echo "No se encontró apksigner"; exit 1; }
+          "$APKSIGNER" verify --print-certs "$APK" | sed -n '1,3p'
           VERSION="${GITHUB_REF_NAME:-dev}"
+          VERSION="${VERSION//\//-}"
           cp "$APK" "CalculaR-${VERSION}.apk"
           sha256sum "CalculaR-${VERSION}.apk" > "CalculaR-${VERSION}.apk.sha256"
 
@@ -91,7 +99,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CalculaR-apk
-          path: CalculaR-*.apk
+          path: |
+            CalculaR-*.apk
+            CalculaR-*.apk.sha256
 
       - name: Borrar keystore
         if: always()

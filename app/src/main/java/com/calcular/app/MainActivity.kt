@@ -11,6 +11,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.net.Uri
@@ -22,6 +23,7 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.FrameLayout
@@ -110,13 +112,10 @@ class MainActivity : Activity() {
 
     private var currentState: EngineState = EngineState()
     private var lastPersistedHistory: String = ""
+    private var lastPersistedSession: String = ""
     private var lastPersistedIndicators: Indicators? = null
     private var lastConstantsSeparator: String = ""
-    private var tutorialSnapshotSession: String = ""
-    private var tutorialSnapshotHistory: String = ""
-    private var tutorialSnapshotAngle: String = "Deg"
-    private var tutorialSnapshotCalcMode: String = "COMP"
-    private var tutorialSnapshotPreferDecimals: Boolean = false
+    private var legacyImeListener: ViewTreeObserver.OnGlobalLayoutListener? = null
 
     private val startTutorialRunnable = Runnable {
         if (!isFinishing && !isDestroyed) {
@@ -238,7 +237,8 @@ class MainActivity : Activity() {
     private fun persistSessionStateIfIdle() {
         if (engine.isBusy) return
         val session = engine.exportSessionState()
-        if (session.isNotEmpty()) {
+        if (session.isNotEmpty() && session != lastPersistedSession) {
+            lastPersistedSession = session
             prefs.edit().putString(KEY_SESSION_STATE, session).apply()
         }
     }
@@ -319,8 +319,7 @@ class MainActivity : Activity() {
         mathResultView = MathResultView(this).apply {
             onCopyResult = { text -> copyToClipboard(text) }
             onLongPressCopy = { plain, latex, typst ->
-                dismissPasteBubble()
-                copyFormatOverlay.show(plain, latex, typst)
+                showCopyOverlay(plain, latex, typst, target = "current")
             }
             onToggleSd = {
                 dispatchStateAction { engine.toggleSd() }
@@ -334,18 +333,15 @@ class MainActivity : Activity() {
             visibility = View.GONE
             onCopyText = { text -> copyToClipboard(text) }
             onLongPressCopy = { plain, latex, typst ->
-                dismissPasteBubble()
-                copyFormatOverlay.show(plain, latex, typst)
+                showCopyOverlay(plain, latex, typst, target = "current")
             }
             onUseAsAns = { idx ->
                 dispatchStateAction { engine.useSolutionAsAns(idx) }
-                showToast("Guardado en Ans")
             }
             onStoreSolutionToVar = { idx, label ->
                 dismissPasteBubble()
                 storeVarOverlay.show(label, currentState.variables) { v ->
                     dispatchStateAction { engine.storeSolutionVar(idx, v) }
-                    showToast("Guardado en ${formatVarLabel(v)}")
                 }
             }
             onToggleSd = { dispatchStateAction { engine.toggleSd() } }
@@ -417,13 +413,11 @@ class MainActivity : Activity() {
             }
             onUseAsAns = { setIndex, varIndex ->
                 dispatchStateAction { engine.useSystemSolutionAsAns(setIndex, varIndex) }
-                showToast("Guardado en Ans")
             }
             onStoreSolutionToVar = { setIndex, varIndex, label ->
                 dismissPasteBubble()
                 storeVarOverlay.show(label, currentState.variables) { v ->
                     dispatchStateAction { engine.storeSystemSolutionVar(setIndex, varIndex, v) }
-                    showToast("Guardado en ${formatVarLabel(v)}")
                 }
             }
             onLongPressPaste = { rawX, rawY ->
@@ -432,8 +426,7 @@ class MainActivity : Activity() {
             }
             onCopyText = { text -> copyToClipboard(text) }
             onLongPressCopy = { plain, latex, typst ->
-                dismissPasteBubble()
-                copyFormatOverlay.show(plain, latex, typst)
+                showCopyOverlay(plain, latex, typst, target = "system")
             }
         }
         displayBodyHost.addView(
@@ -545,11 +538,11 @@ class MainActivity : Activity() {
             onStoreToVar = { varName ->
                 setStoMode(false)
                 dispatchStateAction { engine.storeVar(varName) }
-                showToast("Guardado en ${formatVarLabel(varName)}")
             }
             onOpenConstants = {
                 funcPopupBar.close()
                 dismissPasteBubble()
+                refreshPhysicalConstants(currentState.indicators.decimalSeparator)
                 constantsSheet.open()
             }
             onToggleFunc = {
@@ -618,13 +611,64 @@ class MainActivity : Activity() {
 
         // 4. Interactive Graph & Table Sheet
         graphTableSheet = GraphTableSheetView(this).apply {
-            onRequestEval = { start, end, step, plotPoints ->
+            onRequestGraph = { start, end, plotPoints ->
                 engine.runAsync(
-                    cancelPrevious = false,
-                    work = { engine.evalTable(start, end, step, plotPoints) },
+                    cancelPrevious = true,
+                    work = {
+                        val step = ((end - start) / 10.0).coerceAtLeast(1e-12)
+                        engine.evalTable(
+                            start = start,
+                            end = end,
+                            step = step,
+                            plotPoints = plotPoints,
+                            mode = "graph"
+                        )
+                    },
                     onResult = { res ->
                         if (graphTableSheet.isOpen) {
-                            graphTableSheet.updateResult(res)
+                            graphTableSheet.updateGraphResult(res)
+                        }
+                    },
+                    onError = { msg ->
+                        if (graphTableSheet.isOpen) {
+                            graphTableSheet.showError(msg)
+                        }
+                    }
+                )
+            }
+            onRequestTable = { start, end, step, startExpr, endExpr, stepExpr ->
+                engine.runAsync(
+                    cancelPrevious = true,
+                    work = {
+                        engine.evalTable(
+                            start = start,
+                            end = end,
+                            step = step,
+                            plotPoints = 17,
+                            mode = "table",
+                            startExpr = startExpr,
+                            endExpr = endExpr,
+                            stepExpr = stepExpr
+                        )
+                    },
+                    onResult = { res ->
+                        if (graphTableSheet.isOpen) {
+                            graphTableSheet.updateTableResult(res)
+                        }
+                    },
+                    onError = { msg ->
+                        if (graphTableSheet.isOpen) {
+                            graphTableSheet.showError(msg)
+                        }
+                    }
+                )
+            }
+            onRequestPoint = { x, callback ->
+                engine.runTraceAsync(
+                    work = { engine.evalPoint(x) },
+                    onResult = { pt ->
+                        if (graphTableSheet.isOpen) {
+                            callback(pt)
                         }
                     }
                 )
@@ -646,17 +690,9 @@ class MainActivity : Activity() {
             }
             onStoreVar = { name ->
                 dispatchStateAction { engine.storeVar(name) }
-                val label = if (name == "X") "x" else if (name == "Y") "y" else name
-                showToast("Guardado en $label")
             }
             onClearVar = { name ->
                 dispatchStateAction { engine.clearVar(name) }
-                val msg = if (name == "X") "x restablecida como incógnita" else "Variable $name borrada"
-                showToast(msg)
-            }
-            onMemOp = { op ->
-                dispatchStateAction { engine.memOp(op) }
-                showToast(if (op == "add") "Sumado a M (M+)" else "Restado de M (M−)")
             }
         }
         rootFrame.addView(
@@ -687,13 +723,11 @@ class MainActivity : Activity() {
                 dispatchStateAction { engine.selectHistory(idx, enterEdit = false) }
             }
             onCopyText = { text -> copyToClipboard(text) }
-            onLongPressCopy = { plain, latex, typst ->
-                dismissPasteBubble()
-                copyFormatOverlay.show(plain, latex, typst)
+            onLongPressCopy = { index, plain, latex, typst ->
+                showCopyOverlay(plain, latex, typst, target = "history", historyIndex = index)
             }
             onClearHistory = {
                 dispatchStateAction { engine.clearHistory() }
-                showToast("Historial borrado")
             }
             onInsertHistoryResult = { idx, setIdx, solIdx ->
                 dispatchStateAction { engine.insertHistoryResult(idx, setIdx, solIdx) }
@@ -876,6 +910,12 @@ class MainActivity : Activity() {
 
     private fun applyOrientationLayout(landscape: Boolean, inSystems: Boolean, force: Boolean = false) {
         if (!force && landscape == isLandscapeLayout && inSystems == showingSystemLayout) return
+        if (::funcPopupBar.isInitialized) {
+            funcPopupBar.close()
+        }
+        if (::pasteBubble.isInitialized) {
+            dismissPasteBubble()
+        }
         isLandscapeLayout = landscape
         showingSystemLayout = inSystems
 
@@ -904,6 +944,10 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, if (inSystems) 0.57f else 0.65f)
         }
         keypadView.layoutParams = keypadLp
+
+        if (::tutorialOverlay.isInitialized && tutorialOverlay.isOpen) {
+            tutorialOverlay.refreshSpotlight(animateCutout = false)
+        }
     }
 
     private fun applyCurrentTheme() {
@@ -1128,18 +1172,10 @@ class MainActivity : Activity() {
         storeVarOverlay.close()
         copyFormatOverlay.close()
 
-        tutorialSnapshotAngle = currentState.indicators.angleMode
-        tutorialSnapshotCalcMode = if (currentState.indicators.cmplx) "CMPLX" else "COMP"
-        tutorialSnapshotPreferDecimals = currentState.indicators.preferDecimals
-        tutorialSnapshotHistory = lastPersistedHistory
-        tutorialSnapshotSession = if (!engine.isBusy) {
-            engine.exportSessionState()
-        } else {
-            ""
-        }
+        engine.invalidatePendingStateOps()
+        engine.pushSandbox()
 
         if (currentState.system.active) {
-            engine.invalidatePendingStateOps()
             applyState(engine.exitSystemMode(), persist = false)
         }
         tutorialOverlay.start()
@@ -1149,32 +1185,24 @@ class MainActivity : Activity() {
         funcPopupBar.close()
         keypadView.setStoMode(false)
         engine.invalidatePendingStateOps()
-        var restored = engine.setSettings(
-            preferDecimals = tutorialSnapshotPreferDecimals,
-            angleMode = tutorialSnapshotAngle,
-            calcMode = tutorialSnapshotCalcMode
-        )
-        restored = if (tutorialSnapshotHistory.isEmpty()) {
-            engine.clearHistory()
-        } else {
-            engine.importHistory(tutorialSnapshotHistory)
-        }
-        if (tutorialSnapshotSession.isNotEmpty()) {
-            restored = engine.importSessionState(tutorialSnapshotSession)
-        }
-        tutorialSnapshotSession = ""
-        tutorialSnapshotHistory = ""
-        tutorialSnapshotAngle = "Deg"
-        tutorialSnapshotCalcMode = "COMP"
-        tutorialSnapshotPreferDecimals = false
+        val restored = engine.popSandbox()
         applyState(restored, persist = false)
     }
 
     private fun performPasteFromClipboard() {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        val clipText = try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        } catch (_: Exception) {
+            showToast("No se pudo leer el portapapeles")
+            return
+        }
         if (clipText.isNullOrBlank()) {
             showToast("Portapapeles vacío")
+            return
+        }
+        if (clipText.length > 8000) {
+            showToast("Texto demasiado largo para pegar")
             return
         }
         dispatchHeavyStateAction(
@@ -1437,32 +1465,24 @@ class MainActivity : Activity() {
         val savedAngle = prefs.getString(KEY_ANGLE_MODE, "Deg") ?: "Deg"
         val savedCalcMode = prefs.getString(KEY_CALC_MODE, "COMP") ?: "COMP"
         val savedRounding = prefs.getString(KEY_ROUNDING_MODE, "Norm_2") ?: "Norm_2"
+        val savedHistory = prefs.getString(KEY_HISTORY, "") ?: ""
+        val savedSession = savedInstanceState?.getString(STATE_SESSION_BUNDLE)
+            ?: prefs.getString(KEY_SESSION_STATE, "")
+            ?: ""
 
-        var state = engine.setSettings(
+        val state = engine.bootstrap(
             decimalSeparator = savedSep,
             preferDecimals = savedPreferDec,
             allowDenomRadicals = savedAllowDenomRad,
             calcMode = savedCalcMode,
             angleMode = savedAngle,
             roundingMode = savedRounding,
-            compactUpdates = true
+            historyData = savedHistory,
+            sessionState = savedSession
         )
 
-        val savedHistory = prefs.getString(KEY_HISTORY, "") ?: ""
-        if (savedHistory.isNotEmpty()) {
-            lastPersistedHistory = savedHistory
-            state = engine.importHistory(savedHistory)
-        }
-
-        val savedSession = savedInstanceState?.getString(STATE_SESSION_BUNDLE)
-            ?: prefs.getString(KEY_SESSION_STATE, "")
-            ?: ""
-        if (savedSession.isNotEmpty()) {
-            state = engine.importSessionState(savedSession)
-        }
-
-        refreshPhysicalConstants(state.indicators.decimalSeparator)
-
+        lastPersistedHistory = savedHistory
+        lastPersistedSession = savedSession
         lastPersistedIndicators = state.indicators
         applyState(state, persist = false)
     }
@@ -1477,8 +1497,8 @@ class MainActivity : Activity() {
         currentState = state
         val ind = state.indicators
 
-        // Refresh Rust CODATA constants if decimal separator changed
-        if (ind.decimalSeparator != lastConstantsSeparator) {
+        // Refresh Rust CODATA constants only when Constants sheet is open and separator changed
+        if (constantsSheet.isOpen && ind.decimalSeparator != lastConstantsSeparator) {
             refreshPhysicalConstants(ind.decimalSeparator)
         }
 
@@ -1593,6 +1613,33 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun showCopyOverlay(
+        plain: String,
+        latex: String,
+        typst: String,
+        target: String,
+        historyIndex: Int = -1
+    ) {
+        dismissPasteBubble()
+        if (latex.isEmpty() && typst.isEmpty()) {
+            engine.runTraceAsync(
+                work = { engine.exportCopy(target, historyIndex) },
+                onResult = { res ->
+                    if (!isFinishing && !isDestroyed) {
+                        val p = plain.ifEmpty { res.plain }
+                        val l = res.latex.ifEmpty { p }
+                        val t = res.typst.ifEmpty { p }
+                        if (p.isNotEmpty() || l.isNotEmpty() || t.isNotEmpty()) {
+                            copyFormatOverlay.show(p, l, t)
+                        }
+                    }
+                }
+            )
+        } else {
+            copyFormatOverlay.show(plain, latex.ifEmpty { plain }, typst.ifEmpty { plain })
+        }
+    }
+
     private fun copyToClipboard(text: String, labelPrefix: String? = null) {
         if (text.isEmpty()) return
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -1601,12 +1648,6 @@ class MainActivity : Activity() {
         val preview = if (singleLine.length > 26) singleLine.take(26) + "…" else singleLine
         val msg = if (labelPrefix != null) "Copiado ($labelPrefix): $preview" else "Copiado: $preview"
         showToast(msg)
-    }
-
-    private fun formatVarLabel(name: String): String = when (name) {
-        "X" -> "x"
-        "Y" -> "y"
-        else -> name
     }
 
     private fun showToast(message: String) {
@@ -1677,12 +1718,12 @@ class MainActivity : Activity() {
                 val sheetImeBottom = maxOf(bars.bottom, ime.bottom)
 
                 mainContent.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                historySheet.applyBottomInset(bars.bottom)
-                settingsSheet.applyBottomInset(bars.bottom)
-                variablesSheet.applyBottomInset(bars.bottom)
-                constantsSheet.applyBottomInset(sheetImeBottom)
-                graphTableSheet.applyBottomInset(sheetImeBottom)
-                tutorialOverlay.applyInsets(bars.top, bars.bottom)
+                historySheet.applyInsets(bars.left, bars.right, bars.bottom)
+                settingsSheet.applyInsets(bars.left, bars.right, bars.bottom)
+                variablesSheet.applyInsets(bars.left, bars.right, bars.bottom)
+                constantsSheet.applyInsets(bars.left, bars.right, sheetImeBottom)
+                graphTableSheet.applyInsets(bars.left, bars.right, sheetImeBottom)
+                tutorialOverlay.applyInsets(bars.top, bars.bottom, bars.left, bars.right)
 
                 (toastView.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
                     lp.bottomMargin = bars.bottom + dpInt(24f)
@@ -1694,6 +1735,17 @@ class MainActivity : Activity() {
         } else {
             window.statusBarColor = Theme.BG
             window.navigationBarColor = Theme.BG
+            val visibleRect = Rect()
+            val listener = ViewTreeObserver.OnGlobalLayoutListener {
+                rootFrame.getWindowVisibleDisplayFrame(visibleRect)
+                val totalH = rootFrame.rootView.height
+                val keypadH = totalH - visibleRect.bottom
+                val imeHeight = if (totalH > 0 && keypadH > totalH * 0.15f) keypadH else 0
+                constantsSheet.applyBottomInset(imeHeight)
+                graphTableSheet.applyBottomInset(imeHeight)
+            }
+            legacyImeListener = listener
+            rootFrame.viewTreeObserver.addOnGlobalLayoutListener(listener)
         }
     }
 
@@ -1721,6 +1773,12 @@ class MainActivity : Activity() {
         rootFrame.removeCallbacks(startTutorialRunnable)
         rootFrame.removeCallbacks(loadingSpinnerRunnable)
         toastView.removeCallbacks(hideToastRunnable)
+        legacyImeListener?.let { listener ->
+            if (rootFrame.viewTreeObserver.isAlive) {
+                rootFrame.viewTreeObserver.removeOnGlobalLayoutListener(listener)
+            }
+        }
+        legacyImeListener = null
         engine.destroy()
         super.onDestroy()
     }

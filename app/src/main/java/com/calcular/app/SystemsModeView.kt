@@ -156,8 +156,9 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
                 onToggleSd?.invoke()
             }
         }
-        resultHeader.addView(resultBadge, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        resultHeader.addView(View(context), LayoutParams(0, 1, 1f))
+        resultHeader.addView(resultBadge, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+            rightMargin = dpInt(6f)
+        })
         resultHeader.addView(sdChip, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         addView(resultHeader, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dpInt(4f)
@@ -199,6 +200,8 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
         lastRenderedResult = null
         lastSystemState?.let { updateState(it) }
     }
+
+    private var lastActiveEqIndex: Int = -1
 
     fun updateState(sys: SystemModeState) {
         lastSystemState = sys
@@ -255,6 +258,21 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
             holder.mathView.updateSlot(item.slot, eqCursor)
 
             holder.removeBtn.visibility = if (canRemove) VISIBLE else GONE
+        }
+
+        if (sys.activeEqIndex != lastActiveEqIndex) {
+            lastActiveEqIndex = sys.activeEqIndex
+            val activeHolder = rowHolders.getOrNull(sys.activeEqIndex)
+            if (activeHolder != null) {
+                eqScroll.post {
+                    if (activeHolder.card.width > 0 && activeHolder.card.height > 0) {
+                        activeHolder.card.requestRectangleOnScreen(
+                            android.graphics.Rect(0, 0, activeHolder.card.width, activeHolder.card.height),
+                            false
+                        )
+                    }
+                }
+            }
         }
 
         val hasResult = sys.result.status != "none"
@@ -460,7 +478,7 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
     }
 
     private fun attachBannerLongPress(banner: View, plain: String, latex: String, typst: String) {
-        if (latex.isEmpty() && typst.isEmpty()) return
+        if (plain.isEmpty() && latex.isEmpty() && typst.isEmpty()) return
         banner.isClickable = true
         banner.isLongClickable = true
         banner.setOnLongClickListener {
@@ -487,8 +505,8 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
     ): View {
         val slot = if (showExact && sol.exactSlot.nodes.isNotEmpty()) sol.exactSlot else sol.decimalSlot
         val plain = sol.plain(showExact)
-        val latex = fullLatex.ifEmpty { sol.latex(showExact) }
-        val typst = fullTypst.ifEmpty { sol.typst(showExact) }
+        val latex = fullLatex
+        val typst = fullTypst
 
         val row = LinearLayout(context).apply {
             orientation = HORIZONTAL

@@ -150,7 +150,13 @@ class MathDisplayView(context: Context) : View(context) {
     private val autoScrollRunnable = object : Runnable {
         override fun run() {
             if (dragMode == DragMode.HANDLE_DRAG && abs(autoScrollVelocityX) > 0.1f) {
-                scrollOffsetX = clampScrollX(scrollOffsetX + autoScrollVelocityX)
+                val prev = scrollOffsetX
+                val next = clampScrollX(prev + autoScrollVelocityX)
+                scrollOffsetX = next
+                if (abs(next - prev) < 0.05f) {
+                    autoScrollVelocityX = 0f
+                    return
+                }
                 scrubAtTouch(lastTouchX, lastTouchY, withThumbOffset = true)
                 invalidate()
                 postOnAnimation(this)
@@ -281,6 +287,11 @@ class MathDisplayView(context: Context) : View(context) {
         cursor = state.cursor
         isError = state.isError
         errorMessage = state.errorMessage
+        contentDescription = when {
+            isError -> "Error: $errorMessage"
+            currentSlot.nodes.isEmpty() -> "Expresión vacía"
+            else -> "Expresión matemática"
+        }
 
         if (errorChanged) {
             cachedErrorMaxW = -1f
@@ -296,6 +307,7 @@ class MathDisplayView(context: Context) : View(context) {
         cursor = cursorState
         isError = false
         errorMessage = ""
+        contentDescription = if (currentSlot.nodes.isEmpty()) "Expresión vacía" else "Expresión matemática"
 
         recomputeLayout(ensureCursorVisible = cursorChanged || dragMode == DragMode.NONE)
         updateBlinkState(resetSolid = cursorChanged)
@@ -475,6 +487,7 @@ class MathDisplayView(context: Context) : View(context) {
             cursorOffset = cursorOffset
         )
 
+        handleVisible = false
         if (cursor.visible) {
             val caret = res.findCaret(cursor.slotId, cursor.offset)
             if (caret != null) {
@@ -493,7 +506,9 @@ class MathDisplayView(context: Context) : View(context) {
                     canvas.drawRoundRect(caretRect, barW * 0.5f, barW * 0.5f, caretPaint)
                 }
 
-                drawTeardropHandle(canvas, cx, botY + dp(2f), dragging = dragMode == DragMode.HANDLE_DRAG)
+                if (cx in -dp(4f)..(w + dp(4f)) && botY in -dp(4f)..(h + dp(4f))) {
+                    drawTeardropHandle(canvas, cx, botY + dp(2f), dragging = dragMode == DragMode.HANDLE_DRAG)
+                }
             }
         }
         canvas.restore()
@@ -629,7 +644,8 @@ class MathDisplayView(context: Context) : View(context) {
     private fun drawTeardropHandle(canvas: Canvas, tipX: Float, tipY: Float, dragging: Boolean) {
         val scale = if (dragging) 1.22f else 1.0f
         val r = dp(if (compactMode) 6.0f else 7.0f) * scale
-        val clampedTipY = min(tipY, height - r * 2.15f - dp(2f))
+        val maxTipY = max(dp(2f), height - r * 2.15f - dp(2f))
+        val clampedTipY = tipY.coerceIn(dp(2f), maxTipY)
         val centerY = clampedTipY + r * 1.15f
 
         handleScreenX = tipX
@@ -811,8 +827,8 @@ class MathDisplayView(context: Context) : View(context) {
         val edgeZone = dp(30f)
         val maxSpeed = dp(7.5f)
         val newVel = when {
-            screenX < edgeZone && scrollOffsetX > 0f -> -maxSpeed * ((edgeZone - screenX) / edgeZone)
-            screenX > width - edgeZone && scrollOffsetX < maxScrollX() -> maxSpeed * ((screenX - (width - edgeZone)) / edgeZone)
+            screenX < edgeZone && scrollOffsetX > 0f -> -maxSpeed * ((edgeZone - screenX) / edgeZone).coerceIn(0f, 1f)
+            screenX > width - edgeZone && scrollOffsetX < maxScrollX() -> maxSpeed * ((screenX - (width - edgeZone)) / edgeZone).coerceIn(0f, 1f)
             else -> 0f
         }
         val wasScrolling = abs(autoScrollVelocityX) > 0.1f
@@ -893,8 +909,8 @@ class MathResultView(context: Context) : View(context) {
             invalidate()
             onLongPressCopy?.invoke(
                 outputCopyText,
-                outputCopyLatex.ifEmpty { outputCopyText },
-                outputCopyTypst.ifEmpty { outputCopyText }
+                outputCopyLatex,
+                outputCopyTypst
             )
         }
     }
@@ -963,8 +979,8 @@ class MathResultView(context: Context) : View(context) {
             showingPreview = false
             activeSlot = state.outputSlot
             outputCopyText = state.outputCopyText
-            outputCopyLatex = state.outputCopyLatex.ifEmpty { state.outputCopyText }
-            outputCopyTypst = state.outputCopyTypst.ifEmpty { state.outputCopyText }
+            outputCopyLatex = state.outputCopyLatex
+            outputCopyTypst = state.outputCopyTypst
             isFractionOutput = state.isFractionOutput
             isPolarOutput = state.indicators.polarOutput
             isFactOutput = state.indicators.factOutput
@@ -978,6 +994,11 @@ class MathResultView(context: Context) : View(context) {
             isFractionOutput = false
             isPolarOutput = false
             isFactOutput = false
+        }
+        contentDescription = when {
+            showingFinalResult && outputCopyText.isNotEmpty() -> "Resultado: $outputCopyText"
+            showingPreview -> "Vista previa del resultado"
+            else -> "Sin resultado"
         }
         scrollXOffset = 0f
         recomputeLayout()
@@ -1270,6 +1291,8 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
     private var hasActiveContent: Boolean = false
     private var lastSolutions: List<SolutionItem> = emptyList()
     private var lastNote: String = ""
+    private var lastSolutionStatus: String = "none"
+    private var lastHasComplex: Boolean = false
     private var lastIsExact: Boolean = true
     private var lastPreferDecimals: Boolean = false
     private var lastAllowDenomRadicals: Boolean = false
@@ -1337,6 +1360,8 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
             hasActiveContent = false
             lastSolutions = emptyList()
             lastNote = ""
+            lastSolutionStatus = "none"
+            lastHasComplex = false
             lastOutputLatex = ""
             lastOutputTypst = ""
             rowsContainer.removeAllViews()
@@ -1347,6 +1372,8 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
         val changed = !hasActiveContent ||
             state.solutions != lastSolutions ||
             state.solutionNote != lastNote ||
+            state.solutionStatus != lastSolutionStatus ||
+            state.hasComplexSolutions != lastHasComplex ||
             showExact != lastIsExact ||
             state.indicators.preferDecimals != lastPreferDecimals ||
             state.indicators.allowDenomRadicals != lastAllowDenomRadicals ||
@@ -1358,6 +1385,8 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
         hasActiveContent = true
         lastSolutions = state.solutions
         lastNote = state.solutionNote
+        lastSolutionStatus = state.solutionStatus
+        lastHasComplex = state.hasComplexSolutions
         lastIsExact = showExact
         lastPreferDecimals = state.indicators.preferDecimals
         lastAllowDenomRadicals = state.indicators.allowDenomRadicals
@@ -1374,9 +1403,8 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
         val fullLatex = lastOutputLatex
         val fullTypst = lastOutputTypst
 
-        val hasComplex = solutions.any { it.isComplex } ||
-            note.contains("complej", ignoreCase = true)
-        val isNoSolution = note.contains("Sin solución", ignoreCase = true)
+        val hasComplex = lastHasComplex
+        val isNoSolution = lastSolutionStatus == "no_solution"
 
         if (note.isNotEmpty()) {
             noteBadge.text = note
@@ -1434,7 +1462,7 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
                     strokeWidthPx = dpInt(1f),
                     strokeColor = if (isNoSolution) Theme.ERROR_BORDER else Theme.CARD_BORDER
                 )
-                if (fullLatex.isNotEmpty() || fullTypst.isNotEmpty()) {
+                if (note.isNotEmpty() || fullLatex.isNotEmpty() || fullTypst.isNotEmpty()) {
                     isClickable = true
                     isLongClickable = true
                     setOnLongClickListener {
@@ -1471,8 +1499,8 @@ class EquationSolutionsView(context: Context) : LinearLayout(context) {
     ): View {
         val slotToShow = if (showExact && sol.exactSlot.nodes.isNotEmpty()) sol.exactSlot else sol.decimalSlot
         val copyText = sol.plain(showExact)
-        val copyLatex = fullLatex.ifEmpty { sol.latex(showExact) }
-        val copyTypst = fullTypst.ifEmpty { sol.typst(showExact) }
+        val copyLatex = fullLatex
+        val copyTypst = fullTypst
 
         val row = LinearLayout(context).apply {
             orientation = HORIZONTAL
@@ -1630,6 +1658,7 @@ class MiniMathView(
 
     fun setSlot(newSlot: SlotNode) {
         slot = newSlot
+        contentDescription = if (newSlot.nodes.isEmpty()) "Expresión vacía" else "Expresión matemática"
         layoutResult = getEngine().layout(slot, baseTextSizePx, currentTextColor, rightAlign = rightAlign, recordTargets = false)
         requestLayout()
         invalidate()

@@ -26,6 +26,7 @@ class RustEngine {
 
     private val lock = Any()
     private val cancelLock = Any()
+    @Volatile
     private var lastState: EngineState? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -34,6 +35,9 @@ class RustEngine {
     }
     private val stateGeneration = AtomicLong(0L)
     private val tableGeneration = AtomicLong(0L)
+    private val traceGeneration = AtomicLong(0L)
+    private val currentEpoch = AtomicLong(0L)
+    private val activeOpEpoch = ThreadLocal<Long>()
     private val inFlightOps = AtomicInteger(0)
 
     val isBusy: Boolean
@@ -45,18 +49,19 @@ class RustEngine {
         }
     }
 
-    external fun nativeCreate(): Long
-    external fun nativeDestroy(handle: Long)
-    external fun nativeCancel(handle: Long)
-    external fun nativeHandleKey(handle: Long, keyCode: String): String
-    external fun nativeSetCursor(handle: Long, slotId: Int, offset: Int): String
-    external fun nativeDispatchCommand(handle: Long, cmdJson: String): String
+    private external fun nativeCreate(): Long
+    private external fun nativeDestroy(handle: Long)
+    private external fun nativeCancel(handle: Long): Long
+    private external fun nativeHandleKey(handle: Long, keyCode: String, expectedEpoch: Long): String
+    private external fun nativeSetCursor(handle: Long, slotId: Int, offset: Int, expectedEpoch: Long): String
+    private external fun nativeDispatchCommand(handle: Long, cmdJson: String, expectedEpoch: Long): String
 
     fun init() {
         synchronized(lock) {
             if (destroyed) return
             if (handle == 0L) {
                 handle = nativeCreate()
+                currentEpoch.set(0L)
             }
         }
     }
@@ -65,7 +70,10 @@ class RustEngine {
         synchronized(cancelLock) {
             val h = handle
             if (h != 0L && !destroyed) {
-                nativeCancel(h)
+                val ep = nativeCancel(h)
+                if (ep > 0L) {
+                    currentEpoch.accumulateAndGet(ep) { prev, next -> maxOf(prev, next) }
+                }
             }
         }
     }
@@ -79,24 +87,21 @@ class RustEngine {
         destroyed = true
         stateGeneration.incrementAndGet()
         tableGeneration.incrementAndGet()
-        synchronized(cancelLock) {
+        traceGeneration.incrementAndGet()
+        executor.shutdown()
+        mainHandler.removeCallbacksAndMessages(null)
+        val oldHandle = synchronized(cancelLock) {
             val h = handle
+            handle = 0L
             if (h != 0L) {
                 nativeCancel(h)
             }
+            h
         }
-        executor.shutdown()
-        mainHandler.removeCallbacksAndMessages(null)
-        synchronized(lock) {
-            synchronized(cancelLock) {
-                val h = handle
-                if (h != 0L) {
-                    handle = 0L
-                    nativeDestroy(h)
-                }
-            }
-            lastState = null
+        if (oldHandle != 0L) {
+            nativeDestroy(oldHandle)
         }
+        lastState = null
     }
 
     /**
@@ -106,22 +111,37 @@ class RustEngine {
     fun dispatchAsync(
         cancelPrevious: Boolean = true,
         work: () -> EngineState,
-        onResult: (EngineState) -> Unit
+        onResult: (EngineState) -> Unit,
+        onError: ((String) -> Unit)? = null
     ): Long {
         if (destroyed) return -1L
         if (cancelPrevious) {
             cancelCurrentEval()
         }
+        val opEpoch = currentEpoch.get()
         val gen = stateGeneration.incrementAndGet()
         inFlightOps.incrementAndGet()
-        try {
+        return try {
             executor.execute {
+                val prevEpoch = activeOpEpoch.get()
+                activeOpEpoch.set(opEpoch)
+                var errorMsg: String? = null
                 val result = try {
                     if (destroyed || stateGeneration.get() != gen) null else work()
+                } catch (e: Exception) {
+                    errorMsg = e.message ?: "Error interno del motor"
+                    null
                 } finally {
+                    if (prevEpoch != null) activeOpEpoch.set(prevEpoch) else activeOpEpoch.remove()
                     inFlightOps.decrementAndGet()
                 }
-                if (result != null && !destroyed && stateGeneration.get() == gen) {
+                if (errorMsg != null && !destroyed && stateGeneration.get() == gen) {
+                    mainHandler.post {
+                        if (!destroyed && stateGeneration.get() == gen) {
+                            onError?.invoke(errorMsg!!)
+                        }
+                    }
+                } else if (result != null && !destroyed && stateGeneration.get() == gen) {
                     mainHandler.post {
                         if (!destroyed && stateGeneration.get() == gen) {
                             onResult(result)
@@ -129,10 +149,11 @@ class RustEngine {
                     }
                 }
             }
+            gen
         } catch (_: Exception) {
             inFlightOps.decrementAndGet()
+            -1L
         }
-        return gen
     }
 
     /**
@@ -142,22 +163,37 @@ class RustEngine {
     fun <T> runAsync(
         cancelPrevious: Boolean = false,
         work: () -> T,
-        onResult: (T) -> Unit
+        onResult: (T) -> Unit,
+        onError: ((String) -> Unit)? = null
     ): Long {
         if (destroyed) return -1L
         if (cancelPrevious) {
             cancelCurrentEval()
         }
+        val opEpoch = currentEpoch.get()
         val gen = tableGeneration.incrementAndGet()
         inFlightOps.incrementAndGet()
-        try {
+        return try {
             executor.execute {
+                val prevEpoch = activeOpEpoch.get()
+                activeOpEpoch.set(opEpoch)
+                var errorMsg: String? = null
                 val result = try {
                     if (destroyed || tableGeneration.get() != gen) null else work()
+                } catch (e: Exception) {
+                    errorMsg = e.message ?: "Error interno del motor"
+                    null
                 } finally {
+                    if (prevEpoch != null) activeOpEpoch.set(prevEpoch) else activeOpEpoch.remove()
                     inFlightOps.decrementAndGet()
                 }
-                if (result != null && !destroyed && tableGeneration.get() == gen) {
+                if (errorMsg != null && !destroyed && tableGeneration.get() == gen) {
+                    mainHandler.post {
+                        if (!destroyed && tableGeneration.get() == gen) {
+                            onError?.invoke(errorMsg!!)
+                        }
+                    }
+                } else if (result != null && !destroyed && tableGeneration.get() == gen) {
                     mainHandler.post {
                         if (!destroyed && tableGeneration.get() == gen) {
                             onResult(result)
@@ -165,18 +201,63 @@ class RustEngine {
                     }
                 }
             }
+            gen
         } catch (_: Exception) {
             inFlightOps.decrementAndGet()
+            -1L
         }
-        return gen
     }
 
-    fun handleKey(keyCode: String): EngineState = runStateOp { h ->
-        nativeHandleKey(h, keyCode)
+    /**
+     * Executes a lightweight trace evaluation (`evalPoint`) on its own generation counter
+     * so dragging the trace crosshair never cancels a full graph/table render.
+     */
+    fun <T> runTraceAsync(
+        work: () -> T,
+        onResult: (T) -> Unit,
+        onError: ((String) -> Unit)? = null
+    ): Long {
+        if (destroyed) return -1L
+        val gen = traceGeneration.incrementAndGet()
+        inFlightOps.incrementAndGet()
+        return try {
+            executor.execute {
+                var errorMsg: String? = null
+                val result = try {
+                    if (destroyed || traceGeneration.get() != gen) null else work()
+                } catch (e: Exception) {
+                    errorMsg = e.message ?: "Error interno del motor"
+                    null
+                } finally {
+                    inFlightOps.decrementAndGet()
+                }
+                if (errorMsg != null && !destroyed && traceGeneration.get() == gen) {
+                    mainHandler.post {
+                        if (!destroyed && traceGeneration.get() == gen) {
+                            onError?.invoke(errorMsg!!)
+                        }
+                    }
+                } else if (result != null && !destroyed && traceGeneration.get() == gen) {
+                    mainHandler.post {
+                        if (!destroyed && traceGeneration.get() == gen) {
+                            onResult(result)
+                        }
+                    }
+                }
+            }
+            gen
+        } catch (_: Exception) {
+            inFlightOps.decrementAndGet()
+            -1L
+        }
     }
 
-    fun setCursor(slotId: Int, offset: Int): EngineState = runStateOp { h ->
-        nativeSetCursor(h, slotId, offset)
+    fun handleKey(keyCode: String): EngineState = runStateOp { h, ep ->
+        nativeHandleKey(h, keyCode, ep)
+    }
+
+    fun setCursor(slotId: Int, offset: Int): EngineState = runStateOp { h, ep ->
+        nativeSetCursor(h, slotId, offset, ep)
     }
 
     fun setSettings(
@@ -351,30 +432,103 @@ class RustEngine {
         return dispatchStateCmd(obj.toString())
     }
 
+    fun bootstrap(
+        decimalSeparator: String,
+        preferDecimals: Boolean,
+        allowDenomRadicals: Boolean,
+        calcMode: String,
+        angleMode: String,
+        roundingMode: String,
+        historyData: String,
+        sessionState: String
+    ): EngineState {
+        val obj = JSONObject()
+            .put("cmd", "bootstrap")
+            .put("decimalSeparator", decimalSeparator)
+            .put("preferDecimals", preferDecimals)
+            .put("allowDenomRadicals", allowDenomRadicals)
+            .put("calcMode", calcMode)
+            .put("angleMode", angleMode)
+            .put("roundingMode", roundingMode)
+            .put("historyData", historyData)
+            .put("sessionState", sessionState)
+        return dispatchStateCmd(obj.toString())
+    }
+
+    fun exportCopy(target: String, index: Int = -1): CopyExportResult = synchronized(lock) {
+        val h = ensureInitLocked() ?: return CopyExportResult()
+        val ep = activeOpEpoch.get() ?: currentEpoch.get()
+        val obj = JSONObject()
+            .put("cmd", "export_copy")
+            .put("target", target)
+        if (index >= 0) {
+            obj.put("index", index)
+        }
+        CopyExportResult.fromJson(nativeDispatchCommand(h, obj.toString(), ep))
+    }
+
+    fun pushSandbox(): EngineState =
+        dispatchStateCmd("""{"cmd":"push_sandbox"}""")
+
+    fun popSandbox(): EngineState =
+        dispatchStateCmd("""{"cmd":"pop_sandbox"}""")
+
     fun getConstants(): List<PhysicalConstantItem> = synchronized(lock) {
         val h = ensureInitLocked() ?: return emptyList()
-        PhysicalConstantItem.fromJsonResponse(nativeDispatchCommand(h, """{"cmd":"get_constants"}"""))
+        val ep = activeOpEpoch.get() ?: currentEpoch.get()
+        PhysicalConstantItem.fromJsonResponse(nativeDispatchCommand(h, """{"cmd":"get_constants"}""", ep))
+    }
+
+    fun evalPoint(x: Double): PointEvalResult = synchronized(lock) {
+        if (!x.isFinite()) {
+            return PointEvalResult(ok = false, error = "Coordenada x inválida")
+        }
+        val h = ensureInitLocked() ?: return PointEvalResult(ok = false, error = "Motor no disponible")
+        val ep = activeOpEpoch.get() ?: currentEpoch.get()
+        val obj = JSONObject()
+            .put("cmd", "eval_point")
+            .put("x", x)
+        PointEvalResult.fromJson(nativeDispatchCommand(h, obj.toString(), ep))
     }
 
     fun evalTable(
         start: Double,
         end: Double,
         step: Double,
-        plotPoints: Int = 240
+        plotPoints: Int = 301,
+        mode: String = "both",
+        startExpr: String? = null,
+        endExpr: String? = null,
+        stepExpr: String? = null
     ): TableEvalResult = synchronized(lock) {
+        val hasStartExpr = !startExpr.isNullOrBlank()
+        val hasEndExpr = !endExpr.isNullOrBlank()
+        val hasStepExpr = !stepExpr.isNullOrBlank()
+        if ((!hasStartExpr && !start.isFinite()) ||
+            (!hasEndExpr && !end.isFinite()) ||
+            (!hasStepExpr && !step.isFinite())
+        ) {
+            return TableEvalResult(ok = false, error = "Rango inválido")
+        }
         val h = ensureInitLocked() ?: return TableEvalResult(ok = false, error = "Motor no disponible")
+        val ep = activeOpEpoch.get() ?: currentEpoch.get()
         val obj = JSONObject()
             .put("cmd", "eval_table")
-            .put("start", start)
-            .put("end", end)
-            .put("step", step)
+            .put("mode", mode)
+            .put("start", if (start.isFinite()) start else -5.0)
+            .put("end", if (end.isFinite()) end else 5.0)
+            .put("step", if (step.isFinite()) step else 1.0)
             .put("plotPoints", plotPoints)
-        TableEvalResult.fromJson(nativeDispatchCommand(h, obj.toString()))
+        if (hasStartExpr) obj.put("startExpr", startExpr)
+        if (hasEndExpr) obj.put("endExpr", endExpr)
+        if (hasStepExpr) obj.put("stepExpr", stepExpr)
+        TableEvalResult.fromJson(nativeDispatchCommand(h, obj.toString(), ep))
     }
 
     fun exportSessionState(): String = synchronized(lock) {
         val h = ensureInitLocked() ?: return ""
-        val raw = nativeDispatchCommand(h, """{"cmd":"export_session_state"}""")
+        val ep = activeOpEpoch.get() ?: currentEpoch.get()
+        val raw = nativeDispatchCommand(h, """{"cmd":"export_session_state"}""", ep)
         if (raw.isEmpty()) return ""
         try {
             JSONObject(raw).optString("sessionState", "")
@@ -390,15 +544,21 @@ class RustEngine {
         return dispatchStateCmd(obj.toString())
     }
 
-    private fun dispatchStateCmd(cmdJson: String): EngineState = runStateOp { h ->
-        nativeDispatchCommand(h, cmdJson)
+    private fun dispatchStateCmd(cmdJson: String): EngineState = runStateOp { h, ep ->
+        nativeDispatchCommand(h, cmdJson, ep)
     }
 
-    private inline fun runStateOp(call: (Long) -> String): EngineState = synchronized(lock) {
+    private inline fun runStateOp(call: (Long, Long) -> String): EngineState = synchronized(lock) {
         val h = ensureInitLocked() ?: return lastState ?: EngineState()
-        val raw = call(h)
+        val ep = activeOpEpoch.get() ?: currentEpoch.get()
+        val raw = call(h, ep)
+        if (raw.isEmpty()) {
+            return lastState ?: EngineState()
+        }
         val parsed = EngineState.fromJson(raw, lastState)
-        lastState = parsed
+        if (!(parsed.isError && parsed.errorMessage == "Error al leer el estado")) {
+            lastState = parsed
+        }
         parsed
     }
 
@@ -406,6 +566,7 @@ class RustEngine {
         if (destroyed) return null
         if (handle == 0L) {
             handle = nativeCreate()
+            currentEpoch.set(0L)
         }
         return if (handle == 0L) null else handle
     }

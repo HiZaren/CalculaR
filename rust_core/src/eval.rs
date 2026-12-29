@@ -5,7 +5,7 @@
 //! G7-K15 quadrature, `Σ` summation, and `Π` product) evaluates directly on the AST
 //! with cancellation support and evaluation step budgets.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ast::{ConstKind, FuncKind, Node, OpKind, Slot, StoKind, VarKind};
 use crate::complex::{AngleMode, Complex, MathError};
@@ -160,14 +160,14 @@ pub struct EvalEnv<'a> {
     pub vars: &'a UserVars,
     pub angle_mode: AngleMode,
     pub cmplx_mode: bool,
-    pub cancel: Option<&'a AtomicBool>,
+    pub cancel_epoch: Option<(&'a AtomicU64, u64)>,
 }
 
 impl<'a> EvalEnv<'a> {
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.cancel
-            .map(|flag| flag.load(Ordering::Relaxed))
+        self.cancel_epoch
+            .map(|(epoch, expected)| epoch.load(Ordering::Relaxed) != expected)
             .unwrap_or(false)
     }
 
@@ -177,7 +177,7 @@ impl<'a> EvalEnv<'a> {
             vars: self.vars,
             angle_mode: self.angle_mode,
             cmplx_mode: cmplx,
-            cancel: self.cancel,
+            cancel_epoch: self.cancel_epoch,
         }
     }
 }
@@ -198,6 +198,7 @@ pub enum Expr {
     Npr(Box<Expr>, Box<Expr>),
     Polar(Box<Expr>, Box<Expr>),
     Pow(Box<Expr>, Box<Expr>),
+    Sqrt(Box<Expr>),
     NthRoot(Box<Expr>, Box<Expr>),
     LogN(Box<Expr>, Box<Expr>),
     Abs(Box<Expr>),
@@ -460,10 +461,7 @@ fn tokenize(nodes: &[Node], depth: usize) -> Result<Vec<Token>, MathError> {
             }
             Node::Sqrt { body } => {
                 let b = compile_slot(body, depth + 1)?;
-                out.push(Token::Atom(Expr::NthRoot(
-                    Box::new(Expr::Num(Complex::real(2.0))),
-                    Box::new(b),
-                )));
+                out.push(Token::Atom(Expr::Sqrt(Box::new(b))));
                 i += 1;
             }
             Node::NthRoot { index, body } => {
@@ -581,13 +579,26 @@ impl Parser {
         self.parse_comb()
     }
 
-    /// Combinatorics (`nCr`, `nPr`) binds tighter than `×`/`÷`/`mod` so
-    /// `5 nCr 2 ÷ 10 nCr 2 = (5 nCr 2) ÷ (10 nCr 2) = 2/9`.
+    fn parse_unary_polar(&mut self) -> Result<Expr, MathError> {
+        if let Some(Token::Op(OpKind::Plus)) = self.peek().copied_op() {
+            self.pos += 1;
+            return self.parse_unary_polar();
+        }
+        if let Some(Token::Op(OpKind::Minus)) = self.peek().copied_op() {
+            self.pos += 1;
+            let inner = self.parse_unary_polar()?;
+            return Ok(Expr::Neg(Box::new(inner)));
+        }
+        self.parse_polar()
+    }
+
+    /// Combinatorics (`nCr`, `nPr`) binds tighter than `×`/`÷`/`mod` and is left-associative
+    /// so `5 nCr 2 ÷ 10 nCr 2 = 2/9` and `5 nCr 3 nCr 2 = (5 nCr 3) nCr 2 = 45`.
     fn parse_comb(&mut self) -> Result<Expr, MathError> {
         let mut lhs = self.parse_polar()?;
         while let Some(Token::Op(op @ (OpKind::Ncr | OpKind::Npr))) = self.peek().copied_op() {
             self.pos += 1;
-            let rhs = self.parse_unary()?;
+            let rhs = self.parse_unary_polar()?;
             lhs = match op {
                 OpKind::Ncr => Expr::Ncr(Box::new(lhs), Box::new(rhs)),
                 OpKind::Npr => Expr::Npr(Box::new(lhs), Box::new(rhs)),
@@ -913,16 +924,41 @@ fn eval_expr_inner(
                     }
                 }
             }
-            bv.pow(ev)
+            let res = bv.pow(ev)?;
+            if !env.cmplx_mode && res.im != 0.0 {
+                return Err(MathError::Calc);
+            }
+            Ok(res)
         }
-        Expr::NthRoot(n, x) => Complex::nth_root_complex(
-            eval_expr_inner(n, env, bindings, budget)?,
-            eval_expr_inner(x, env, bindings, budget)?,
-        ),
-        Expr::LogN(b, a) => Complex::log_base(
-            eval_expr_inner(b, env, bindings, budget)?,
-            eval_expr_inner(a, env, bindings, budget)?,
-        ),
+        Expr::Sqrt(x) => {
+            let res = eval_expr_inner(x, env, bindings, budget)?.sqrt()?;
+            if !env.cmplx_mode && res.im != 0.0 {
+                return Err(MathError::Calc);
+            }
+            Ok(res)
+        }
+        Expr::NthRoot(n, x) => {
+            let res = Complex::nth_root_complex(
+                eval_expr_inner(n, env, bindings, budget)?,
+                eval_expr_inner(x, env, bindings, budget)?,
+            )?;
+            if !env.cmplx_mode && res.im != 0.0 {
+                return Err(MathError::Calc);
+            }
+            Ok(res)
+        }
+        Expr::LogN(b, a) => {
+            let bv = eval_expr_inner(b, env, bindings, budget)?;
+            let av = eval_expr_inner(a, env, bindings, budget)?;
+            if !env.cmplx_mode && (bv.im != 0.0 || av.im != 0.0 || bv.re <= 0.0 || av.re <= 0.0) {
+                return Err(MathError::Calc);
+            }
+            let res = Complex::log_base(bv, av)?;
+            if !env.cmplx_mode && res.im != 0.0 {
+                return Err(MathError::Calc);
+            }
+            Ok(res)
+        }
         Expr::Abs(inner) => {
             let z = eval_expr_inner(inner, env, bindings, budget)?;
             let m = z.abs();
@@ -935,7 +971,7 @@ fn eval_expr_inner(
         Expr::Factorial(x) => eval_expr_inner(x, env, bindings, budget)?.factorial(),
         Expr::Func(f, arg) => {
             let v = eval_expr_inner(arg, env, bindings, budget)?;
-            match f {
+            let res = match f {
                 FuncKind::Sin => v.sin(env.angle_mode),
                 FuncKind::Cos => v.cos(env.angle_mode),
                 FuncKind::Tan => v.tan(env.angle_mode),
@@ -954,7 +990,22 @@ fn eval_expr_inner(
                 FuncKind::Conj => Ok(v.conj()),
                 FuncKind::RealPart => Ok(Complex::real(v.clean_tiny().re)),
                 FuncKind::ImagPart => Ok(Complex::real(v.clean_tiny().im)),
+            }?;
+            if !env.cmplx_mode
+                && matches!(
+                    f,
+                    FuncKind::Ln
+                        | FuncKind::Log
+                        | FuncKind::Asin
+                        | FuncKind::Acos
+                        | FuncKind::Acosh
+                        | FuncKind::Atanh
+                )
+                && res.im != 0.0
+            {
+                return Err(MathError::Calc);
             }
+            Ok(res)
         }
         Expr::Deriv(body, at_expr) => eval_deriv(body, at_expr, env, bindings, budget),
         Expr::Integ(body, lower_expr, upper_expr) => {
@@ -1007,7 +1058,7 @@ fn consume_budget(env: &EvalEnv<'_>, budget: &mut usize) -> Result<(), MathError
     Ok(())
 }
 
-/// 4-point Richardson central difference with 2-point fallback near domain edges.
+/// 4-point Richardson central difference with 2-point and one-sided 3-point fallbacks near domain edges.
 fn eval_deriv(
     body: &Expr,
     at_expr: &Expr,
@@ -1021,16 +1072,24 @@ fn eval_deriv(
         return Err(MathError::Calc);
     }
     let a = at_val.re;
-    let h = 1e-4 * a.abs().max(1.0);
+    let h = if a.abs() > 0.0 && a.abs() < 1.0 {
+        (1e-4 * a.abs()).max(1e-8)
+    } else {
+        1e-4 * a.abs().max(1.0)
+    };
     let mut local = [(VarKind::X, Complex::ZERO); 8];
 
     let mut eval_at = |x: f64| -> Result<Complex, MathError> {
         consume_budget(env, budget)?;
         let len = make_x_bindings(bindings, Complex::real(x), &mut local);
-        eval_expr_inner(body, env, &local[..len], budget)
+        let v = eval_expr_inner(body, env, &local[..len], budget)?;
+        if !env.cmplx_mode && v.im != 0.0 {
+            return Err(MathError::Calc);
+        }
+        Ok(v)
     };
 
-    let r4 = (|| -> Result<(Complex, f64), MathError> {
+    let r4 = (|| -> Result<(Complex, f64, f64), MathError> {
         let fp2 = eval_at(a + 2.0 * h)?;
         let fp1 = eval_at(a + h)?;
         let fm1 = eval_at(a - h)?;
@@ -1038,32 +1097,67 @@ fn eval_deriv(
         let max_y = fp2.abs().max(fp1.abs()).max(fm1.abs()).max(fm2.abs());
         let re = (-fp2.re + 8.0 * fp1.re - 8.0 * fm1.re + fm2.re) / (12.0 * h);
         let im = (-fp2.im + 8.0 * fp1.im - 8.0 * fm1.im + fm2.im) / (12.0 * h);
-        Ok((Complex::new(re, im), max_y))
+        Ok((Complex::new(re, im), max_y, h))
     })();
 
-    let (mut res, max_y) = match r4 {
+    let (mut res, max_y, h_used) = match r4 {
         Ok(v) if v.0.is_finite() => v,
         Err(MathError::Timeout) => return Err(MathError::Timeout),
         _ => {
-            let h2 = 1e-6 * a.abs().max(1.0);
-            let fp = eval_at(a + h2)?;
-            let fm = eval_at(a - h2)?;
-            let max_y = fp.abs().max(fm.abs());
-            let re = (fp.re - fm.re) / (2.0 * h2);
-            let im = (fp.im - fm.im) / (2.0 * h2);
-            (Complex::new(re, im), max_y)
+            let h2 = if a.abs() > 0.0 && a.abs() < 1.0 {
+                (1e-6 * a.abs()).max(1e-9)
+            } else {
+                1e-6 * a.abs().max(1.0)
+            };
+            let r2 = (|| -> Result<(Complex, f64, f64), MathError> {
+                let fp = eval_at(a + h2)?;
+                let fm = eval_at(a - h2)?;
+                let max_y = fp.abs().max(fm.abs());
+                let re = (fp.re - fm.re) / (2.0 * h2);
+                let im = (fp.im - fm.im) / (2.0 * h2);
+                Ok((Complex::new(re, im), max_y, h2))
+            })();
+            match r2 {
+                Ok(v) if v.0.is_finite() => v,
+                Err(MathError::Timeout) => return Err(MathError::Timeout),
+                _ => {
+                    let h3 = (1e-5 * a.abs().max(1e-4)).max(1e-9);
+                    let f0 = eval_at(a)?;
+                    let fwd = (|| -> Result<(Complex, f64, f64), MathError> {
+                        let f1 = eval_at(a + h3)?;
+                        let f2 = eval_at(a + 2.0 * h3)?;
+                        let max_y = f0.abs().max(f1.abs()).max(f2.abs());
+                        let re = (-3.0 * f0.re + 4.0 * f1.re - f2.re) / (2.0 * h3);
+                        let im = (-3.0 * f0.im + 4.0 * f1.im - f2.im) / (2.0 * h3);
+                        Ok((Complex::new(re, im), max_y, h3))
+                    })();
+                    match fwd {
+                        Ok(v) if v.0.is_finite() => v,
+                        Err(MathError::Timeout) => return Err(MathError::Timeout),
+                        _ => {
+                            let f1 = eval_at(a - h3)?;
+                            let f2 = eval_at(a - 2.0 * h3)?;
+                            let max_y = f0.abs().max(f1.abs()).max(f2.abs());
+                            let re = (3.0 * f0.re - 4.0 * f1.re + f2.re) / (2.0 * h3);
+                            let im = (3.0 * f0.im - 4.0 * f1.im + f2.im) / (2.0 * h3);
+                            (Complex::new(re, im), max_y, h3)
+                        }
+                    }
+                }
+            }
         }
     };
 
     if !res.is_finite() {
         return Err(MathError::Calc);
     }
-    // Snap near-zero cancellation noise (e.g. d/dx(cos(x)) at x=0)
-    if max_y > 0.0 {
-        if res.re.abs() < 1e-11 * max_y {
+    // Snap near-zero cancellation noise using derivative-scaled units [f]/[x]
+    if max_y > 0.0 && h_used > 0.0 {
+        let noise = 100.0 * f64::EPSILON * (max_y / h_used);
+        if res.re.abs() < noise {
             res.re = 0.0;
         }
-        if res.im.abs() < 1e-11 * max_y {
+        if res.im.abs() < noise {
             res.im = 0.0;
         }
     }
@@ -1319,6 +1413,11 @@ fn eval_sum_or_prod(
         return Err(MathError::Calc);
     }
     if lo_val.re.abs() > 1e15 || hi_val.re.abs() > 1e15 {
+        return Err(MathError::Calc);
+    }
+    if (lo_val.re - lo_val.re.round()).abs() > 1e-9
+        || (hi_val.re - hi_val.re.round()).abs() > 1e-9
+    {
         return Err(MathError::Calc);
     }
     let lo = lo_val.re.round() as i64;

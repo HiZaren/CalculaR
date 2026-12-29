@@ -988,6 +988,13 @@ class VectorIconButton(
     init {
         isClickable = true
         isFocusable = true
+        contentDescription = when (iconKind) {
+            IconKind.HISTORY -> "Historial"
+            IconKind.SETTINGS -> "Ajustes"
+            IconKind.COPY -> "Copiar"
+            IconKind.PASTE -> "Pegar"
+            IconKind.CLOSE -> "Cerrar"
+        }
     }
 
     fun applyTheme(tint: Int = Theme.TEXT_SECONDARY) {

@@ -74,6 +74,8 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
     private val completedSteps = HashSet<Int>()
     private var topInsetPx = 0
     private var bottomInsetPx = 0
+    private var leftInsetPx = 0
+    private var rightInsetPx = 0
 
     private val autoAdvanceRunnable = Runnable {
         if (isOpen && completedSteps.contains(currentStep) && currentStep < steps.lastIndex) {
@@ -88,7 +90,7 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
 
         scrimView = SpotlightScrimView(context) { stepIdx ->
             val step = steps.getOrNull(stepIdx)
-            step != null && step.interactive
+            step != null && step.interactive && !completedSteps.contains(stepIdx)
         }
         addView(scrimView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
@@ -297,9 +299,11 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
         }
     }
 
-    fun applyInsets(topPx: Int, bottomPx: Int) {
+    fun applyInsets(topPx: Int, bottomPx: Int, leftPx: Int = 0, rightPx: Int = 0) {
         topInsetPx = topPx
         bottomInsetPx = bottomPx
+        leftInsetPx = leftPx
+        rightInsetPx = rightPx
         if (isOpen) {
             updateSpotlightAndCard(animateCutout = false)
         }
@@ -318,6 +322,9 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
     fun start() {
         if (steps.isEmpty()) return
         removeCallbacks(autoAdvanceRunnable)
+        animate().cancel()
+        card.animate().cancel()
+        scrimView.resetDrawRect()
         currentStep = 0
         completedSteps.clear()
         isOpen = true
@@ -354,14 +361,24 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
 
     fun finish(skipped: Boolean) {
         if (!isOpen) return
-        removeCallbacks(autoAdvanceRunnable)
-        steps.getOrNull(currentStep)?.onExit?.invoke()
         isOpen = false
+        removeCallbacks(autoAdvanceRunnable)
+        animate().cancel()
+        card.animate().cancel()
         scrimView.stopAnimations()
+        steps.getOrNull(currentStep)?.onExit?.invoke()
         animate().alpha(0f).setDuration(160L).withEndAction {
             if (!isOpen) visibility = GONE
         }.start()
         onFinished?.invoke(skipped)
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(autoAdvanceRunnable)
+        animate().cancel()
+        card.animate().cancel()
+        scrimView.stopAnimations()
+        super.onDetachedFromWindow()
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
@@ -419,40 +436,90 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
         val touchRect = step.touchRectProvider?.invoke() ?: rect
 
         scrimView.setSpotlight(rect, cueRect, touchRect, dp(step.cornerRadiusDp), animateCutout)
-        positionCardForSpotlight(rect)
+        positionCardForSpotlight(rect, animate = animateCutout)
     }
 
     private fun positionCardForCurrentSpotlight() {
         val rect = scrimView.getTargetRect()
-        positionCardForSpotlight(rect)
+        positionCardForSpotlight(rect, animate = true)
     }
 
-    private fun positionCardForSpotlight(spot: RectF) {
+    private fun positionCardForSpotlight(spot: RectF, animate: Boolean = true) {
         if (width <= 0 || height <= 0) return
-        val wSpec = MeasureSpec.makeMeasureSpec((width - dpInt(32f)).coerceAtLeast(100), MeasureSpec.EXACTLY)
+        val gap = dp(16f)
+        val minX = leftInsetPx + dp(16f)
+        val maxRight = width - rightInsetPx - dp(16f)
+        val availW = (maxRight - minX).toInt().coerceAtLeast(100)
+        val minY = topInsetPx + dp(12f)
+        val maxBottom = height - bottomInsetPx - dp(12f)
+
+        var targetW = availW.coerceAtMost(dpInt(480f))
+        var wSpec = MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY)
         val hSpec = MeasureSpec.makeMeasureSpec(height, MeasureSpec.AT_MOST)
         card.measure(wSpec, hSpec)
-        val cardH = card.measuredHeight.toFloat()
-
-        val gap = dp(16f)
-        val minY = topInsetPx + dp(12f)
-        val maxY = (height - bottomInsetPx - cardH - dp(12f)).coerceAtLeast(minY)
+        var cardH = card.measuredHeight.toFloat()
 
         val spaceAbove = spot.top - gap - minY
-        val spaceBelow = (height - bottomInsetPx - dp(12f)) - (spot.bottom + gap)
-        val desiredY = if (spaceAbove >= cardH || (spaceAbove >= spaceBelow && spot.centerY() > height * 0.42f)) {
-            spot.top - gap - cardH
+        val spaceBelow = maxBottom - (spot.bottom + gap)
+
+        val (finalX, finalY) = if (width > height && spaceAbove < cardH && spaceBelow < cardH) {
+            val spaceLeft = spot.left - gap - minX
+            val spaceRight = maxRight - (spot.right + gap)
+            val widerSide = maxOf(spaceLeft, spaceRight)
+            if (widerSide >= dp(240f)) {
+                targetW = minOf(widerSide.toInt(), dpInt(360f)).coerceAtLeast(100)
+                wSpec = MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY)
+                card.measure(wSpec, hSpec)
+                cardH = card.measuredHeight.toFloat()
+                val maxY = (maxBottom - cardH).coerceAtLeast(minY)
+                val sideX = if (spaceRight >= spaceLeft) {
+                    spot.right + gap
+                } else {
+                    spot.left - gap - targetW
+                }.coerceIn(minX, (maxRight - targetW).coerceAtLeast(minX))
+                val sideY = (spot.centerY() - cardH * 0.5f).coerceIn(minY, maxY)
+                Pair(sideX, sideY)
+            } else {
+                val maxY = (maxBottom - cardH).coerceAtLeast(minY)
+                val desiredY = if (spaceAbove >= spaceBelow && spot.centerY() > height * 0.42f) {
+                    spot.top - gap - cardH
+                } else {
+                    spot.bottom + gap
+                }
+                val centeredX = minX + (availW - targetW) * 0.5f
+                Pair(centeredX, desiredY.coerceIn(minY, maxY))
+            }
         } else {
-            spot.bottom + gap
+            val maxY = (maxBottom - cardH).coerceAtLeast(minY)
+            val desiredY = if (spaceAbove >= cardH || (spaceAbove >= spaceBelow && spot.centerY() > height * 0.42f)) {
+                spot.top - gap - cardH
+            } else {
+                spot.bottom + gap
+            }
+            val centeredX = minX + (availW - targetW) * 0.5f
+            Pair(centeredX, desiredY.coerceIn(minY, maxY))
         }
 
-        val finalY = desiredY.coerceIn(minY, maxY)
+        val lp = card.layoutParams as? LayoutParams
+        if (lp != null && (lp.width != targetW || lp.leftMargin != 0 || lp.rightMargin != 0)) {
+            lp.width = targetW
+            lp.leftMargin = 0
+            lp.rightMargin = 0
+            card.layoutParams = lp
+        }
+
         card.animate().cancel()
-        card.animate()
-            .y(finalY)
-            .setDuration(200L)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
+        if (!animate) {
+            card.x = finalX
+            card.y = finalY
+        } else {
+            card.animate()
+                .x(finalX)
+                .y(finalY)
+                .setDuration(200L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        }
     }
 
     /**
@@ -460,7 +527,7 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
      */
     companion object {
         fun rectOf(view: View, relativeTo: View): RectF? {
-            if (view.width <= 0 || view.height <= 0 || view.visibility != VISIBLE) return null
+            if (!view.isShown || view.width <= 0 || view.height <= 0 || view.visibility != VISIBLE) return null
             val vLoc = IntArray(2)
             val rLoc = IntArray(2)
             view.getLocationInWindow(vLoc)
@@ -543,6 +610,12 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
         }
 
         fun getTargetRect(): RectF = RectF(targetRect)
+
+        fun resetDrawRect() {
+            rectAnimator?.cancel()
+            drawRect.setEmpty()
+            invalidate()
+        }
 
         fun setGestureCue(cue: GestureCue) {
             if (gestureCue != cue) {
