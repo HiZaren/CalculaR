@@ -120,11 +120,21 @@ impl JsonWriter {
         let _ = write!(self.buf, "{}", n);
     }
 
+    pub fn push_i128(&mut self, n: i128) {
+        use std::fmt::Write;
+        let _ = write!(self.buf, "{}", n);
+    }
+
     pub fn push_f64(&mut self, n: f64) {
         use std::fmt::Write;
         if n.is_finite() {
             let v = if n == 0.0 { 0.0 } else { n };
-            let _ = write!(self.buf, "{}", v);
+            let abs = v.abs();
+            if abs != 0.0 && !(1e-6..1e15).contains(&abs) {
+                let _ = write!(self.buf, "{:e}", v);
+            } else {
+                let _ = write!(self.buf, "{}", v);
+            }
         } else {
             self.buf.push_str("null");
         }
@@ -133,27 +143,45 @@ impl JsonWriter {
     pub fn push_str(&mut self, s: &str) {
         use std::fmt::Write;
         self.buf.push('"');
-        for ch in s.chars() {
-            match ch {
-                '"' => self.buf.push_str("\\\""),
-                '\\' => self.buf.push_str("\\\\"),
-                '\u{08}' => self.buf.push_str("\\b"),
-                '\u{0C}' => self.buf.push_str("\\f"),
-                '\n' => self.buf.push_str("\\n"),
-                '\r' => self.buf.push_str("\\r"),
-                '\t' => self.buf.push_str("\\t"),
-                c if (c as u32) < 0x20 => {
-                    let _ = write!(self.buf, "\\u{:04x}", c as u32);
-                }
-                c if (c as u32) > 0xFFFF => {
-                    let mut units = [0u16; 2];
-                    let encoded = c.encode_utf16(&mut units);
-                    for u in encoded {
-                        let _ = write!(self.buf, "\\u{:04x}", u);
+        let bytes = s.as_bytes();
+        let mut start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if (0x20..0xF0).contains(&b) && b != b'"' && b != b'\\' {
+                i += 1;
+                continue;
+            }
+            if i > start {
+                self.buf.push_str(&s[start..i]);
+            }
+            if b < 0x80 {
+                match b {
+                    b'"' => self.buf.push_str("\\\""),
+                    b'\\' => self.buf.push_str("\\\\"),
+                    0x08 => self.buf.push_str("\\b"),
+                    0x0C => self.buf.push_str("\\f"),
+                    b'\n' => self.buf.push_str("\\n"),
+                    b'\r' => self.buf.push_str("\\r"),
+                    b'\t' => self.buf.push_str("\\t"),
+                    _ => {
+                        let _ = write!(self.buf, "\\u{:04x}", b);
                     }
                 }
-                c => self.buf.push(c),
+                i += 1;
+            } else {
+                // Non-BMP UTF-8 lead byte (>= 0xF0): encode as UTF-16 surrogate pair
+                let ch = s[i..].chars().next().unwrap();
+                let mut units = [0u16; 2];
+                for u in ch.encode_utf16(&mut units) {
+                    let _ = write!(self.buf, "\\u{:04x}", u);
+                }
+                i += ch.len_utf8();
             }
+            start = i;
+        }
+        if start < bytes.len() {
+            self.buf.push_str(&s[start..]);
         }
         self.buf.push('"');
     }

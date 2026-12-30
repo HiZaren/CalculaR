@@ -2608,9 +2608,9 @@ mod tests {
 
         // Exit system mode -> vars A=42, X=7, M=5 and nested doc restored intact
         cmd(&mut eng2, r#"{"cmd":"exit_system_mode"}"#);
-        approx_eq(eng2.vars.a.re, 42.0, 1e-12);
-        approx_eq(eng2.vars.x.re, 7.0, 1e-12);
-        approx_eq(eng2.vars.m.re, 5.0, 1e-12);
+        approx_eq(eng2.vars.get(VarKind::A).re, 42.0, 1e-12);
+        approx_eq(eng2.vars.get(VarKind::X).re, 7.0, 1e-12);
+        approx_eq(eng2.vars.get(VarKind::M).re, 5.0, 1e-12);
         assert!(eng2.vars.is_defined(VarKind::A));
         assert!(eng2.vars.is_defined(VarKind::X));
         // Finish typing denominator "3" -> 1/(2+3) = 1/5
@@ -3667,5 +3667,78 @@ mod tests {
         let c0 = &list[0];
         assert!(!c0.get("displayValueAndUnit").and_then(|v| v.as_str()).unwrap_or("").is_empty());
         assert!(!c0.get("searchHaystack").and_then(|v| v.as_str()).unwrap_or("").is_empty());
+    }
+
+    #[test]
+    fn p2_p3_regressions() {
+        // 1. JsonWriter::push_f64 scientific notation bounds & bulk push_str escaping
+        let mut jw = crate::json::JsonWriter::new();
+        jw.push_raw("{\"big\":");
+        jw.push_f64(1e308);
+        jw.push_raw(",\"tiny\":");
+        jw.push_f64(1e-20);
+        jw.push_raw(",\"norm\":");
+        jw.push_f64(42.5);
+        jw.push_raw(",\"zero\":");
+        jw.push_f64(0.0);
+        jw.push_raw(",\"esc\":");
+        jw.push_str("a\"b\\c\nd😀");
+        jw.push_char('}');
+        let js = jw.into_string();
+        assert!(js.contains("1e308"), "got {js}");
+        assert!(js.contains("1e-20"), "got {js}");
+        assert!(js.contains("\"norm\":42.5"), "got {js}");
+        assert!(js.contains("\"zero\":0"), "got {js}");
+        let parsed = crate::json::parse_json(&js).unwrap();
+        assert_eq!(parsed.get("esc").and_then(|v| v.as_str()), Some("a\"b\\c\nd😀"));
+
+        // 2. MUTF-8 fast-path ASCII/BMP (π) and surrogate-pair (😀) encoding
+        let mut buf = Vec::new();
+        crate::jni_bridge::encode_mutf8_into("ok", &mut buf);
+        assert_eq!(buf, b"ok\0");
+        crate::jni_bridge::encode_mutf8_into("π", &mut buf);
+        assert_eq!(buf, [0xCF, 0x80, 0x00]);
+        crate::jni_bridge::encode_mutf8_into("a\0b", &mut buf);
+        assert_eq!(buf, [b'a', 0xC0, 0x80, b'b', 0x00]);
+        crate::jni_bridge::encode_mutf8_into("😀", &mut buf);
+        assert_eq!(buf, [0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, 0x00]);
+
+        // 3. Single-pass paste::preprocess parity (Unicode ops, superscripts, Greek, LaTeX, DMS)
+        let mut eng = CalculatorEngine::new();
+        cmd(&mut eng, r#"{"cmd":"set_settings","angleMode":"Rad"}"#);
+        paste_json(&mut eng, "\\mathrm{sin}\\left(π\\right)+2³×3−4÷2");
+        let st_p = press(&mut eng, &["key_equals"]);
+        assert_eq!(st_p.get("outputCopyText").and_then(|v| v.as_str()), Some("22"));
+        paste_json(&mut eng, "5 op(\"nCr\") 2 + \\lvert -3 \\rvert");
+        let st_p2 = press(&mut eng, &["key_equals"]);
+        assert_eq!(st_p2.get("outputCopyText").and_then(|v| v.as_str()), Some("13"));
+        paste_json(&mut eng, "<sup>3</sup>√{27}+\\text{ }1");
+        let st_p3 = press(&mut eng, &["key_equals"]);
+        assert_eq!(st_p3.get("outputCopyText").and_then(|v| v.as_str()), Some("4"));
+
+        // 4. ExactVal::abs_exact & factorize_i64 large prime early check
+        let pi_neg = crate::exact::ExactVal::pi_mul(crate::solver::Rat::from_i128(-3), crate::solver::Rat::ZERO);
+        let pi_abs = pi_neg.abs_exact().unwrap();
+        assert_eq!(
+            crate::exact::format_exact_val(&pi_abs, false).unwrap().copy_text,
+            "3π"
+        );
+        let (pf, is_p) = crate::exact::factorize_i64(1_000_000_007).unwrap();
+        assert!(is_p);
+        assert_eq!(pf, vec![(1_000_000_007, 1)]);
+
+        // 5. UserVars array indexing
+        let mut vars = crate::eval::UserVars::default();
+        vars.set_raw(VarKind::M, crate::complex::Complex::real(7.5));
+        assert_eq!(vars.get(VarKind::M).re, 7.5);
+        assert!(vars.has_nonzero_mem());
+        vars.set_exact(VarKind::A, crate::complex::Complex::real(3.0), None);
+        assert_eq!(vars.get(VarKind::A).re, 3.0);
+        assert!(vars.is_defined(VarKind::A));
+        vars.clear(VarKind::M);
+        vars.clear(VarKind::A);
+        assert_eq!(vars.get(VarKind::M).re, 0.0);
+        assert!(!vars.has_nonzero_mem());
+        assert!(!vars.is_defined(VarKind::A));
     }
 }

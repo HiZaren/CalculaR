@@ -353,6 +353,15 @@ pub struct Slot {
     pub nodes: Vec<Node>,
 }
 
+pub fn nodes_any(nodes: &[Node], pred: &mut impl FnMut(&Node) -> bool) -> bool {
+    nodes.iter().any(|node| {
+        if pred(node) {
+            return true;
+        }
+        (0..node.child_count()).any(|i| node.child(i).is_some_and(|s| nodes_any(&s.nodes, pred)))
+    })
+}
+
 impl Slot {
     pub fn empty() -> Self {
         Self { nodes: Vec::new() }

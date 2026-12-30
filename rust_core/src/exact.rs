@@ -51,10 +51,6 @@ impl QuadRat {
         }
     }
 
-    pub fn from_i128(n: i128) -> Self {
-        Self::from_rat(Rat::from_i128(n))
-    }
-
     pub fn new(a: Rat, b: Rat, r: i128) -> Option<Self> {
         if r <= 0 {
             return None;
@@ -463,10 +459,6 @@ impl ExactComplex {
         self.re.is_zero() && self.im.is_zero()
     }
 
-    pub fn is_real(self) -> bool {
-        self.im.is_zero()
-    }
-
     pub fn is_rational(self) -> bool {
         self.re.is_rational() && self.im.is_rational()
     }
@@ -694,6 +686,22 @@ impl ExactVal {
         }
     }
 
+    pub fn abs_exact(&self) -> Option<Self> {
+        match self {
+            ExactVal::Quad(z) => Some(ExactVal::from_quad(z.abs_exact()?)),
+            ExactVal::PiMul { re, im } if im.is_zero() => {
+                Some(ExactVal::pi_mul(Rat::new(re.num.checked_abs()?, re.den)?, Rat::ZERO))
+            }
+            ExactVal::PiMul { re, im } if re.is_zero() => {
+                Some(ExactVal::pi_mul(Rat::new(im.num.checked_abs()?, im.den)?, Rat::ZERO))
+            }
+            ExactVal::PiMul { re, im } => {
+                let norm_sq = re.checked_mul(*re)?.checked_add(im.checked_mul(*im)?)?;
+                Some(ExactVal::pi_mul(rat_exact_sqrt(norm_sq)?, Rat::ZERO))
+            }
+        }
+    }
+
     pub fn is_pure_real_quad(&self) -> Option<QuadRat> {
         match self {
             ExactVal::Quad(z) if z.im.is_zero() => Some(z.re),
@@ -851,12 +859,18 @@ impl ExactVal {
     }
 }
 
+fn push_i128_quoted(w: &mut JsonWriter, n: i128) {
+    w.push_char('"');
+    w.push_i128(n);
+    w.push_char('"');
+}
+
 fn write_rat_compact(w: &mut JsonWriter, key: &str, r: Rat, first: &mut bool) {
     w.push_key(key, first);
     w.arr(|w| {
-        w.push_str(&r.num.to_string());
+        push_i128_quoted(w, r.num);
         w.push_char(',');
-        w.push_str(&r.den.to_string());
+        push_i128_quoted(w, r.den);
     });
 }
 
@@ -873,15 +887,15 @@ fn read_rat_compact(val: &JsonValue) -> Option<Rat> {
 fn write_quad_compact(w: &mut JsonWriter, key: &str, q: QuadRat, first: &mut bool) {
     w.push_key(key, first);
     w.arr(|w| {
-        w.push_str(&q.a.num.to_string());
+        push_i128_quoted(w, q.a.num);
         w.push_char(',');
-        w.push_str(&q.a.den.to_string());
+        push_i128_quoted(w, q.a.den);
         w.push_char(',');
-        w.push_str(&q.b.num.to_string());
+        push_i128_quoted(w, q.b.num);
         w.push_char(',');
-        w.push_str(&q.b.den.to_string());
+        push_i128_quoted(w, q.b.den);
         w.push_char(',');
-        w.push_str(&q.r.to_string());
+        push_i128_quoted(w, q.r);
     });
 }
 
@@ -1293,20 +1307,7 @@ fn eval_exact_expr(
         }
         Expr::Abs(inner) => {
             let ev = eval_exact_expr(inner, env, bindings, depth + 1)?;
-            match ev {
-                ExactVal::Quad(z) => Some(ExactVal::from_quad(z.abs_exact()?)),
-                ExactVal::PiMul { re, im } if im.is_zero() => {
-                    Some(ExactVal::pi_mul(Rat::new(re.num.checked_abs()?, re.den)?, Rat::ZERO))
-                }
-                ExactVal::PiMul { re, im } if re.is_zero() => {
-                    Some(ExactVal::pi_mul(Rat::new(im.num.checked_abs()?, im.den)?, Rat::ZERO))
-                }
-                ExactVal::PiMul { re, im } => {
-                    let norm_sq = re.checked_mul(re)?.checked_add(im.checked_mul(im)?)?;
-                    let mag = rat_exact_sqrt(norm_sq)?;
-                    Some(ExactVal::pi_mul(mag, Rat::ZERO))
-                }
-            }
+            ev.abs_exact()
         }
         Expr::Func(f, arg) => {
             let av = eval_exact_expr(arg, env, bindings, depth + 1)?;
@@ -1373,17 +1374,18 @@ fn eval_exact_expr(
             let mut acc = if is_sum { ExactVal::zero() } else { ExactVal::one() };
             let mut local_bindings: Vec<(VarKind, ExactVal)> =
                 Vec::with_capacity(bindings.len() + 1);
+            for (bv, val) in bindings {
+                if *bv != VarKind::X {
+                    local_bindings.push((*bv, val.clone()));
+                }
+            }
+            let x_slot = local_bindings.len();
+            local_bindings.push((VarKind::X, ExactVal::zero()));
             for k in lo..=hi {
                 if env.is_cancelled() {
                     return None;
                 }
-                local_bindings.clear();
-                for (bv, val) in bindings {
-                    if *bv != VarKind::X {
-                        local_bindings.push((*bv, val.clone()));
-                    }
-                }
-                local_bindings.push((VarKind::X, ExactVal::from_rat(Rat::from_i128(k as i128))));
+                local_bindings[x_slot].1 = ExactVal::from_rat(Rat::from_i128(k as i128));
                 let term = eval_exact_expr(body, env, &local_bindings, depth + 1)?;
                 acc = if is_sum {
                     acc.checked_add(&term)?
@@ -1721,7 +1723,6 @@ fn format_pi_coeff_abs(r: Rat, with_i: bool) -> Option<(Vec<OutputNode>, String)
 
 pub fn format_exact_val(
     val: &ExactVal,
-    _allow_newline: bool,
     allow_denom_radicals: bool,
 ) -> Option<FormattedOutput> {
     if !val.is_displayable() {
@@ -1805,27 +1806,15 @@ pub fn format_polar_exact(
     if val.is_zero() {
         return None;
     }
-    let r_val = match val {
-        ExactVal::Quad(z) => ExactVal::from_quad(z.abs_exact()?),
-        ExactVal::PiMul { re, im } if im.is_zero() => {
-            ExactVal::pi_mul(Rat::new(re.num.checked_abs()?, re.den)?, Rat::ZERO)
-        }
-        ExactVal::PiMul { re, im } if re.is_zero() => {
-            ExactVal::pi_mul(Rat::new(im.num.checked_abs()?, im.den)?, Rat::ZERO)
-        }
-        ExactVal::PiMul { re, im } => {
-            let norm_sq = re.checked_mul(*re)?.checked_add(im.checked_mul(*im)?)?;
-            ExactVal::pi_mul(rat_exact_sqrt(norm_sq)?, Rat::ZERO)
-        }
-    };
+    let r_val = val.abs_exact()?;
     let turns = arg_turns_exact(val)?;
     let theta_val = turns_to_angle_val(turns, angle_mode)?;
     if !r_val.is_displayable() || !theta_val.is_displayable() {
         return None;
     }
 
-    let r_fmt = format_exact_val(&r_val, false, allow_denom_radicals)?;
-    let t_fmt = format_exact_val(&theta_val, false, allow_denom_radicals)?;
+    let r_fmt = format_exact_val(&r_val, allow_denom_radicals)?;
+    let t_fmt = format_exact_val(&theta_val, allow_denom_radicals)?;
     let unit_str = match angle_mode {
         AngleMode::Deg => "°",
         AngleMode::Rad => " rad",
@@ -2046,63 +2035,52 @@ fn push_pi_term_nodes(out: &mut Vec<Node>, r: Rat, with_i: bool) {
 }
 
 pub fn plain_number_to_ast_nodes(text: &str) -> (Vec<Node>, bool) {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(text.len());
     let mut needs_parens = false;
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        rest = &rest[ch.len_utf8()..];
+        match ch {
             '-' | '−' => {
                 out.push(Node::Op(OpKind::Minus));
                 needs_parens = true;
-                i += 1;
             }
             '+' => {
                 out.push(Node::Op(OpKind::Plus));
                 needs_parens = true;
-                i += 1;
             }
-            '.' | ',' => {
-                out.push(Node::DecimalPoint);
-                i += 1;
-            }
-            'i' => {
-                out.push(Node::Var(VarKind::ImagI));
-                i += 1;
-            }
+            '.' | ',' => out.push(Node::DecimalPoint),
+            'i' => out.push(Node::Var(VarKind::ImagI)),
             '×' => {
-                // Handle ×10^exp
-                if i + 3 < chars.len() && chars[i + 1] == '1' && chars[i + 2] == '0' && chars[i + 3] == '^' {
-                    i += 4;
+                if let Some(mut exp_rest) = rest.strip_prefix("10^") {
                     let mut exp_nodes = Vec::new();
-                    if i < chars.len() && (chars[i] == '-' || chars[i] == '−') {
+                    if let Some(after_neg) =
+                        exp_rest.strip_prefix('-').or_else(|| exp_rest.strip_prefix('−'))
+                    {
                         exp_nodes.push(Node::Op(OpKind::Minus));
-                        i += 1;
+                        exp_rest = after_neg;
                     }
-                    while i < chars.len() && chars[i].is_ascii_digit() {
-                        exp_nodes.push(Node::Digit(chars[i]));
-                        i += 1;
+                    let digit_len = exp_rest
+                        .bytes()
+                        .take_while(|b| b.is_ascii_digit())
+                        .count();
+                    for b in &exp_rest.as_bytes()[..digit_len] {
+                        exp_nodes.push(Node::Digit(*b as char));
                     }
+                    rest = &exp_rest[digit_len..];
                     out.push(Node::Pow10 {
                         exp: Slot::from_nodes(exp_nodes),
                     });
                 } else {
                     out.push(Node::Op(OpKind::Mul));
-                    i += 1;
                 }
             }
             '/' => {
                 out.push(Node::Op(OpKind::Div));
                 needs_parens = true;
-                i += 1;
             }
-            c if c.is_ascii_digit() => {
-                out.push(Node::Digit(c));
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
+            c if c.is_ascii_digit() => out.push(Node::Digit(c)),
+            _ => {}
         }
     }
     (out, needs_parens)
@@ -2149,6 +2127,24 @@ pub fn factorize_i64(n: i64) -> Option<(Vec<(u64, u32)>, bool)> {
     }
 
     let mut d = 5u64;
+    while d <= 1_000 && d.saturating_mul(d) <= rem {
+        while rem.is_multiple_of(d) {
+            raw.push(d);
+            rem /= d;
+        }
+        let d2 = d + 2;
+        while rem.is_multiple_of(d2) {
+            raw.push(d2);
+            rem /= d2;
+        }
+        d += 6;
+    }
+
+    if rem > 1 && is_prime_u64(rem) {
+        raw.push(rem);
+        rem = 1;
+    }
+
     while d <= 100_000 && d.saturating_mul(d) <= rem {
         while rem.is_multiple_of(d) {
             raw.push(d);

@@ -158,20 +158,20 @@ export PATH="$TOOLCHAIN_BIN:$PATH"
 
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ARM64_LINKER"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$LLVM_AR"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe"
 export CC_aarch64_linux_android="$ARM64_LINKER"
 export AR_aarch64_linux_android="$LLVM_AR"
 
 export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$ARMV7_LINKER"
 export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR="$LLVM_AR"
-export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS="-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe"
 export CC_armv7_linux_androideabi="$ARMV7_LINKER"
 export AR_armv7_linux_androideabi="$LLVM_AR"
 
 if [[ "$BUILD_X86_64" == "1" ]]; then
     export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$X86_64_LINKER"
     export CARGO_TARGET_X86_64_LINUX_ANDROID_AR="$LLVM_AR"
-    export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+    export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe"
     export CC_x86_64_linux_android="$X86_64_LINKER"
     export AR_x86_64_linux_android="$LLVM_AR"
 fi

@@ -22,7 +22,7 @@ import kotlin.math.min
 
 /**
  * CalculaR v3.2 Touch-First, Ultra-Clean Scientific Keypad:
- * - Slim Touch Utility Strip (normal: Sistemas | Variables | Constantes | f(x) | ENG | [i])
+ * - Slim Touch Utility Strip (normal: Sistemas | Variables | Constantes | f(x) | ENG)
  *   switching seamlessly to System Utility Strip (x | y | z | w | + Ec.)
  * - Spacious 3×5 Scientific Pad (Σ□/Π□, dedicated pure `x` key, dedicated `=` eq. key)
  * - Extra-Tall 4×5 Numeric & Operator Pad with dynamic `=` / `Resolver` hero button
@@ -63,6 +63,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
     private var currentIndicators = Indicators()
 
     private val density = context.resources.displayMetrics.density
+    private val paintPool = KeypadPaintPool(density)
     private fun dpInt(v: Float): Int = (v * density).toInt()
 
     init {
@@ -125,6 +126,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
     }
 
     fun applyTheme() {
+        paintPool.applyTheme()
         for (p in allPills) {
             p.applyTheme()
         }
@@ -191,6 +193,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
         systemsPill = registerPill(
             UtilityPillView(
                 context = context,
+                paintPool = paintPool,
                 primaryLabel = "Sistemas",
                 onTap = { onOpenSystems?.invoke() }
             )
@@ -198,6 +201,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
         variablesPill = registerPill(
             UtilityPillView(
                 context = context,
+                paintPool = paintPool,
                 primaryLabel = "Variables",
                 shiftLabel = "STO",
                 onTap = {
@@ -213,6 +217,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
         val constantsPill = registerPill(
             UtilityPillView(
                 context = context,
+                paintPool = paintPool,
                 primaryLabel = "Constantes",
                 onTap = { onOpenConstants?.invoke() }
             )
@@ -220,6 +225,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
         funcPill = registerPill(
             UtilityPillView(
                 context = context,
+                paintPool = paintPool,
                 primaryLabel = "f(x)",
                 onTap = { onToggleFunc?.invoke() }
             )
@@ -227,6 +233,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
         engPill = registerPill(
             UtilityPillView(
                 context = context,
+                paintPool = paintPool,
                 primaryLabel = "ENG",
                 shiftLabel = "←",
                 onTap = {
@@ -256,6 +263,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
         val xPill = registerPill(
             UtilityPillView(
                 context = context,
+                paintPool = paintPool,
                 primaryLabel = "x",
                 isPurpleVarAccent = true,
                 onTap = { onKeyPress?.invoke("key_uservar_X") }
@@ -264,6 +272,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
         val yPill = registerPill(
             UtilityPillView(
                 context = context,
+                paintPool = paintPool,
                 primaryLabel = "y",
                 isPurpleVarAccent = true,
                 onTap = { onKeyPress?.invoke("key_uservar_Y") }
@@ -272,6 +281,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
         val zPill = registerPill(
             UtilityPillView(
                 context = context,
+                paintPool = paintPool,
                 primaryLabel = "z",
                 isPurpleVarAccent = true,
                 onTap = { onKeyPress?.invoke("key_uservar_Z") }
@@ -280,6 +290,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
         val wPill = registerPill(
             UtilityPillView(
                 context = context,
+                paintPool = paintPool,
                 primaryLabel = "w",
                 isPurpleVarAccent = true,
                 onTap = { onKeyPress?.invoke("key_uservar_W") }
@@ -288,6 +299,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
         addEqPill = registerPill(
             UtilityPillView(
                 context = context,
+                paintPool = paintPool,
                 primaryLabel = "+ Ec.",
                 isPurpleVarAccent = true,
                 onTap = { onAddSystemEq?.invoke() }
@@ -572,6 +584,7 @@ class KeypadView(context: Context) : LinearLayout(context) {
         val stoLabel = stoTargets[spec.code]
         val key = CalcKeyView(
             context = context,
+            paintPool = paintPool,
             spec = spec,
             stoDisplayName = stoLabel,
             onTrigger = { code -> onKeyPress?.invoke(code) },
@@ -587,16 +600,54 @@ class KeypadView(context: Context) : LinearLayout(context) {
         return key
     }
 
-    private fun weightedKeyParams(marginStart: Int = 0, marginEnd: Int = 0): LayoutParams {
+    private fun weightedKeyParams(marginEnd: Int = 0): LayoutParams {
         return LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
-            leftMargin = marginStart
             rightMargin = marginEnd
         }
     }
 }
 
+class KeypadPaintPool(density: Float) {
+    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = density
+    }
+    val topSheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = density
+        color = if (Theme.IS_LIGHT) 0x55FFFFFF else 0x16FFFFFF
+    }
+    val pressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Theme.KEY_PRESS_OVERLAY
+    }
+    val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Theme.SHIFT_FLASH_OVERLAY
+    }
+    val mainTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+    val hintTextPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    val glyphStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    val glyphFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    val rectF = RectF()
+    val scratchRect = RectF()
+    val scratchPath = Path()
+    val fm = Paint.FontMetrics()
+
+    fun applyTheme() {
+        pressPaint.color = Theme.KEY_PRESS_OVERLAY
+        flashPaint.color = Theme.SHIFT_FLASH_OVERLAY
+        topSheenPaint.color = if (Theme.IS_LIGHT) 0x55FFFFFF else 0x16FFFFFF
+    }
+}
+
 enum class KeyStyle {
-    VAR_X, EQ_SIGN, CMPLX, SCI, NUM, NUM_SCI, NUM_ANS, OP, ACTION, EQUALS
+    VAR_X, CMPLX, SCI, NUM, NUM_SCI, NUM_ANS, OP, ACTION, EQUALS
 }
 
 enum class CustomGlyph {
@@ -608,7 +659,6 @@ data class KeySpec(
     val style: KeyStyle,
     val primaryLabel: String,
     val primaryGlyph: CustomGlyph = CustomGlyph.NONE,
-    val subtitle: String? = null,
     val shiftCode: String? = null,
     val shiftLabel: String? = null,
     val shiftGlyph: CustomGlyph = CustomGlyph.NONE,
@@ -624,13 +674,14 @@ data class KeySpec(
  */
 private class UtilityPillView(
     context: Context,
+    private val paintPool: KeypadPaintPool,
     private val primaryLabel: String,
     private val shiftLabel: String? = null,
-    private val isComplexAccent: Boolean = false,
     private val isPurpleVarAccent: Boolean = false,
     private val onTap: () -> Unit,
     private val onLongPress: (() -> Unit)? = null
 ) : View(context) {
+    private val morphedLabel: String = if (shiftLabel != null) "$shiftLabel $primaryLabel" else primaryLabel
 
     var isToggledActive: Boolean = false
         set(value) {
@@ -661,28 +712,13 @@ private class UtilityPillView(
     private val density = context.resources.displayMetrics.density
     private fun dp(v: Float): Float = v * density
 
-    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = dp(1f)
-    }
-    private val pressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Theme.KEY_PRESS_OVERLAY
-    }
-    private val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Theme.SHIFT_FLASH_OVERLAY
-    }
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.CENTER
-    }
-    private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.RIGHT
-        typeface = AppFonts.sansBold
-        color = Theme.SHIFT_GOLD
-    }
-    private val rectF = RectF()
+    private val bgPaint get() = paintPool.bgPaint
+    private val rimPaint get() = paintPool.rimPaint
+    private val pressPaint get() = paintPool.pressPaint
+    private val flashPaint get() = paintPool.flashPaint
+    private val textPaint get() = paintPool.mainTextPaint
+    private val hintPaint get() = paintPool.hintTextPaint
+    private val rectF get() = paintPool.rectF
 
     private val longPressRunnable = Runnable {
         if (isKeyPressed && !isSwipedUp && onLongPress != null) {
@@ -700,11 +736,7 @@ private class UtilityPillView(
     }
 
     private fun updateContentDescription() {
-        val base = if (isShiftMorphed && shiftLabel != null) {
-            "$shiftLabel $primaryLabel"
-        } else {
-            primaryLabel
-        }
+        val base = if (isShiftMorphed && shiftLabel != null) morphedLabel else primaryLabel
         contentDescription = when {
             isToggledActive -> "$base, activo"
             shiftLabel != null && !isShiftMorphed -> "$base. Pulsación larga o deslizar arriba: $shiftLabel"
@@ -724,9 +756,6 @@ private class UtilityPillView(
     }
 
     fun applyTheme() {
-        pressPaint.color = Theme.KEY_PRESS_OVERLAY
-        flashPaint.color = Theme.SHIFT_FLASH_OVERLAY
-        hintPaint.color = Theme.SHIFT_GOLD
         invalidate()
     }
 
@@ -845,14 +874,25 @@ private class UtilityPillView(
         val radius = h * 0.48f
 
         val morphGold = (isShiftMorphed || isSwipedUp) && shiftLabel != null
-        val (fill, rim, fg) = when {
-            isComplexAccent -> Triple(Theme.CMPLX_BG, Theme.CMPLX_BORDER, Theme.CMPLX_CYAN)
-            isPurpleVarAccent -> Triple(Theme.X_KEY_BG, Theme.X_KEY_RIM, Theme.X_KEY_TEXT)
-            morphGold -> Triple(Theme.SHIFT_BG, Theme.SHIFT_GOLD, Theme.SHIFT_GOLD)
-            isToggledActive -> Triple(Theme.UTIL_PILL_ACTIVE_BG, Theme.UTIL_PILL_ACTIVE_RIM, Theme.ACCENT_PURPLE)
-            else -> Triple(Theme.UTIL_PILL_BG, Theme.UTIL_PILL_RIM, Theme.UTIL_PILL_TEXT)
+        val fill: Int
+        val rim: Int
+        val fg: Int
+        when {
+            isPurpleVarAccent -> {
+                fill = Theme.X_KEY_BG; rim = Theme.X_KEY_RIM; fg = Theme.X_KEY_TEXT
+            }
+            morphGold -> {
+                fill = Theme.SHIFT_BG; rim = Theme.SHIFT_GOLD; fg = Theme.SHIFT_GOLD
+            }
+            isToggledActive -> {
+                fill = Theme.UTIL_PILL_ACTIVE_BG; rim = Theme.UTIL_PILL_ACTIVE_RIM; fg = Theme.ACCENT_PURPLE
+            }
+            else -> {
+                fill = Theme.UTIL_PILL_BG; rim = Theme.UTIL_PILL_RIM; fg = Theme.UTIL_PILL_TEXT
+            }
         }
 
+        bgPaint.shader = null
         bgPaint.color = fill
         canvas.drawRoundRect(rectF, radius, radius, bgPaint)
 
@@ -869,7 +909,7 @@ private class UtilityPillView(
         rimPaint.color = if (isSwipedUp || flashAlpha > 0.1f) Theme.SHIFT_GOLD else rim
         rimPaint.strokeWidth = when {
             isSwipedUp -> dp(1.4f)
-            morphGold || isToggledActive || isComplexAccent || isPurpleVarAccent || flashAlpha > 0.1f -> dp(1.15f)
+            morphGold || isToggledActive || isPurpleVarAccent || flashAlpha > 0.1f -> dp(1.15f)
             else -> dp(0.85f)
         }
         canvas.drawRoundRect(rectF, radius, radius, rimPaint)
@@ -879,31 +919,33 @@ private class UtilityPillView(
             canvas.drawRoundRect(rectF, radius, radius, pressPaint)
         }
 
-        val label = if (morphGold) "$shiftLabel $primaryLabel" else primaryLabel
-        val baseSize = when {
-            isComplexAccent -> min(dp(15f), h * 0.50f)
-            isPurpleVarAccent && label.length == 1 -> min(dp(14.5f), h * 0.48f)
-            else -> min(dp(11.8f), h * 0.37f)
-        }
+        val label = if (morphGold) morphedLabel else primaryLabel
+        val isSingleVar = isPurpleVarAccent && label.length == 1
+        val baseSize = if (isSingleVar) min(dp(14.5f), h * 0.48f) else min(dp(11.8f), h * 0.37f)
+        textPaint.textAlign = Paint.Align.CENTER
         textPaint.textSize = baseSize
-        textPaint.typeface = if (isComplexAccent || (isPurpleVarAccent && label.length == 1)) AppFonts.monoItalic else AppFonts.sansSemiBold
+        textPaint.typeface = if (isSingleVar) AppFonts.monoItalic else AppFonts.sansSemiBold
         textPaint.color = fg
+        textPaint.alpha = 255
 
         val maxW = w - dp(12f)
         val tw = textPaint.measureText(label)
         if (tw > maxW && maxW > 0f) {
             textPaint.textSize = baseSize * (maxW / tw)
         }
-        val fm = textPaint.fontMetrics
+        val fm = paintPool.fm
+        textPaint.getFontMetrics(fm)
         val baseline = h * 0.5f - (fm.ascent + fm.descent) * 0.5f
         canvas.drawText(label, w * 0.5f, baseline, textPaint)
 
         if (!morphGold && shiftLabel != null) {
+            hintPaint.textAlign = Paint.Align.RIGHT
+            hintPaint.typeface = AppFonts.sansBold
             hintPaint.color = Theme.SHIFT_GOLD
             hintPaint.textSize = min(dp(8.5f), h * 0.25f)
             hintPaint.alpha = 200
-            val hfm = hintPaint.fontMetrics
-            val hy = h * 0.28f - (hfm.ascent + hfm.descent) * 0.5f
+            hintPaint.getFontMetrics(fm)
+            val hy = h * 0.28f - (fm.ascent + fm.descent) * 0.5f
             canvas.drawText(shiftLabel, w - dp(6f), hy, hintPaint)
         }
     }
@@ -917,12 +959,14 @@ private class UtilityPillView(
  */
 class CalcKeyView(
     context: Context,
+    private val paintPool: KeypadPaintPool,
     val spec: KeySpec,
     private val stoDisplayName: String? = null,
     private val onTrigger: (String) -> Unit,
     private val onSecondaryTriggered: ((String) -> Unit)? = null,
     private val onStoStore: (() -> Unit)? = null
 ) : View(context) {
+    private val stoTargetLabel: String? = stoDisplayName?.let { "→$it" }
 
     var stoModeActive: Boolean = false
         set(value) {
@@ -965,42 +1009,18 @@ class CalcKeyView(
     private val density = context.resources.displayMetrics.density
     private fun dp(v: Float): Float = v * density
 
-    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = dp(1.0f)
-    }
-    private val topSheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = dp(1.0f)
-        color = if (Theme.IS_LIGHT) 0x55FFFFFF else 0x16FFFFFF
-    }
-    private val pressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Theme.KEY_PRESS_OVERLAY
-    }
-    private val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Theme.SHIFT_FLASH_OVERLAY
-    }
-    private val mainTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.CENTER
-        typeface = AppFonts.sansSemiBold
-    }
-    private val hintTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = AppFonts.sansSemiBold
-    }
-    private val glyphStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
-    private val glyphFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
-    private val rectF = RectF()
-    private val scratchRect = RectF()
-    private val scratchPath = Path()
+    private val bgPaint get() = paintPool.bgPaint
+    private val rimPaint get() = paintPool.rimPaint
+    private val topSheenPaint get() = paintPool.topSheenPaint
+    private val pressPaint get() = paintPool.pressPaint
+    private val flashPaint get() = paintPool.flashPaint
+    private val mainTextPaint get() = paintPool.mainTextPaint
+    private val hintTextPaint get() = paintPool.hintTextPaint
+    private val glyphStrokePaint get() = paintPool.glyphStrokePaint
+    private val glyphFillPaint get() = paintPool.glyphFillPaint
+    private val rectF get() = paintPool.rectF
+    private val scratchRect get() = paintPool.scratchRect
+    private val scratchPath get() = paintPool.scratchPath
     private var equalsGradient: LinearGradient? = null
     private var resolverGradient: LinearGradient? = null
 
@@ -1098,9 +1118,6 @@ class CalcKeyView(
     }
 
     fun applyTheme() {
-        pressPaint.color = Theme.KEY_PRESS_OVERLAY
-        flashPaint.color = Theme.SHIFT_FLASH_OVERLAY
-        topSheenPaint.color = if (Theme.IS_LIGHT) 0x55FFFFFF else 0x16FFFFFF
         rebuildGradients(width, height)
         invalidate()
     }
@@ -1126,8 +1143,16 @@ class CalcKeyView(
     }
 
     fun updateIndicators(newIndicators: Indicators) {
-        if (indicators != newIndicators) {
-            indicators = newIndicators
+        val cur = activeSpec
+        val cmplxAffects = spec.cmplxOverride != null && newIndicators.cmplx != indicators.cmplx
+        val shiftAffects = newIndicators.shift != indicators.shift && (
+            cur.shiftCode != null ||
+            cur.shiftLabel != null ||
+            cur.shiftGlyph != CustomGlyph.NONE ||
+            (cur.code != "key_equals" && cur.code != "key_ac" && cur.code != "key_del")
+        )
+        indicators = newIndicators
+        if (cmplxAffects || shiftAffects) {
             updateContentDescription()
             invalidate()
         }
@@ -1295,12 +1320,13 @@ class CalcKeyView(
 
         val cur = activeSpec
         val radius = when (cur.style) {
-            KeyStyle.VAR_X, KeyStyle.EQ_SIGN, KeyStyle.CMPLX, KeyStyle.SCI -> dp(12.5f)
+            KeyStyle.VAR_X, KeyStyle.CMPLX, KeyStyle.SCI -> dp(12.5f)
             else -> dp(14f)
         }
         rectF.set(dp(0.6f), dp(0.6f), w - dp(0.6f), h - dp(0.6f))
 
-        if (stoModeActive && stoDisplayName != null) {
+        val stoLabel = stoTargetLabel
+        if (stoModeActive && stoLabel != null) {
             bgPaint.shader = null
             bgPaint.color = Theme.SHIFT_BG
             canvas.drawRoundRect(rectF, radius, radius, bgPaint)
@@ -1311,13 +1337,15 @@ class CalcKeyView(
                 pressPaint.color = Theme.KEY_PRESS_OVERLAY
                 canvas.drawRoundRect(rectF, radius, radius, pressPaint)
             }
+            mainTextPaint.textAlign = Paint.Align.CENTER
             mainTextPaint.color = Theme.SHIFT_GOLD
             mainTextPaint.alpha = 255
             mainTextPaint.typeface = AppFonts.monoBold
             mainTextPaint.textSize = min(dp(18f), h * 0.36f)
-            val fm = mainTextPaint.fontMetrics
+            val fm = paintPool.fm
+            mainTextPaint.getFontMetrics(fm)
             val baseline = h * 0.51f - (fm.ascent + fm.descent) * 0.5f
-            canvas.drawText("→$stoDisplayName", w * 0.5f, baseline, mainTextPaint)
+            canvas.drawText(stoLabel, w * 0.5f, baseline, mainTextPaint)
             return
         }
 
@@ -1340,21 +1368,22 @@ class CalcKeyView(
             }
         } else {
             bgPaint.shader = null
-            val (fillColor, rimColor) = when {
-                isSwipedUp -> Pair(Theme.SHIFT_BG, Theme.SHIFT_GOLD)
-                morphShift -> Pair(Theme.SHIFT_BG, Theme.SHIFT_BORDER)
+            val fillColor: Int
+            val rimColor: Int
+            when {
+                isSwipedUp -> { fillColor = Theme.SHIFT_BG; rimColor = Theme.SHIFT_GOLD }
+                morphShift -> { fillColor = Theme.SHIFT_BG; rimColor = Theme.SHIFT_BORDER }
                 else -> when (cur.style) {
-                    KeyStyle.VAR_X -> Pair(Theme.SCI_KEY, Theme.SCI_KEY_RIM)
-                    KeyStyle.EQ_SIGN -> Pair(Theme.EQ_KEY_BG, Theme.EQ_KEY_RIM)
-                    KeyStyle.CMPLX -> Pair(Theme.CMPLX_BG, Theme.CMPLX_BORDER)
-                    KeyStyle.SCI -> Pair(
-                        Theme.SCI_KEY,
-                        if (cur.isCmplxShiftHint) Theme.CMPLX_BORDER else Theme.SCI_KEY_RIM
-                    )
-                    KeyStyle.NUM, KeyStyle.NUM_SCI, KeyStyle.NUM_ANS -> Pair(Theme.NUM_KEY, Theme.NUM_KEY_RIM)
-                    KeyStyle.OP -> Pair(Theme.OP_KEY, Theme.OP_KEY_RIM)
-                    KeyStyle.ACTION -> Pair(Theme.ACTION_KEY, Theme.ACTION_KEY_RIM)
-                    KeyStyle.EQUALS -> Pair(Theme.EQUALS_END, Color.TRANSPARENT)
+                    KeyStyle.VAR_X -> { fillColor = Theme.SCI_KEY; rimColor = Theme.SCI_KEY_RIM }
+                    KeyStyle.CMPLX -> { fillColor = Theme.CMPLX_BG; rimColor = Theme.CMPLX_BORDER }
+                    KeyStyle.SCI -> {
+                        fillColor = Theme.SCI_KEY
+                        rimColor = if (cur.isCmplxShiftHint) Theme.CMPLX_BORDER else Theme.SCI_KEY_RIM
+                    }
+                    KeyStyle.NUM, KeyStyle.NUM_SCI, KeyStyle.NUM_ANS -> { fillColor = Theme.NUM_KEY; rimColor = Theme.NUM_KEY_RIM }
+                    KeyStyle.OP -> { fillColor = Theme.OP_KEY; rimColor = Theme.OP_KEY_RIM }
+                    KeyStyle.ACTION -> { fillColor = Theme.ACTION_KEY; rimColor = Theme.ACTION_KEY_RIM }
+                    KeyStyle.EQUALS -> { fillColor = Theme.EQUALS_END; rimColor = Color.TRANSPARENT }
                 }
             }
             bgPaint.color = fillColor
@@ -1416,15 +1445,10 @@ class CalcKeyView(
             }
         } else {
             val hasShiftHint = drawShiftHint(canvas, cur, w, h, contentAlpha)
-            val centerY = when {
-                cur.subtitle != null -> h * 0.43f
-                hasShiftHint -> h * 0.61f
-                else -> h * 0.51f
-            }
+            val centerY = if (hasShiftHint) h * 0.61f else h * 0.51f
             val mainColor = when (cur.style) {
                 KeyStyle.EQUALS -> Color.WHITE
                 KeyStyle.VAR_X -> Theme.TEXT_PRIMARY
-                KeyStyle.EQ_SIGN -> Theme.EQ_KEY_TEXT
                 KeyStyle.CMPLX -> Theme.CMPLX_CYAN
                 KeyStyle.ACTION -> Theme.ACTION_TEXT
                 KeyStyle.OP -> Theme.OP_KEY_TEXT
@@ -1439,7 +1463,7 @@ class CalcKeyView(
             } else {
                 val label = dynamicPrimaryOverride ?: cur.primaryLabel
                 val isLarge = cur.style == KeyStyle.NUM || cur.style == KeyStyle.OP ||
-                    cur.style == KeyStyle.EQUALS || cur.style == KeyStyle.VAR_X || cur.style == KeyStyle.EQ_SIGN
+                    cur.style == KeyStyle.EQUALS || cur.style == KeyStyle.VAR_X
                 val isCompact = label.length >= 4
                 drawMainLabel(
                     canvas = canvas,
@@ -1454,26 +1478,25 @@ class CalcKeyView(
                     isCompact = isCompact
                 )
             }
-
-            cur.subtitle?.let { sub ->
-                drawBottomSubtitle(canvas, w, h, sub, contentAlpha)
-            }
         }
     }
 
     private fun drawTopMutedSubLabel(canvas: Canvas, w: Float, h: Float, label: String) {
         if (label.isEmpty() || label == "□/□") return
+        hintTextPaint.typeface = AppFonts.sansSemiBold
         hintTextPaint.textSize = min(dp(9.6f), h * 0.19f)
         hintTextPaint.color = Theme.TEXT_MUTED
         hintTextPaint.alpha = 185
         hintTextPaint.textAlign = Paint.Align.CENTER
-        val fm = hintTextPaint.fontMetrics
+        val fm = paintPool.fm
+        hintTextPaint.getFontMetrics(fm)
         val y = h * 0.24f - (fm.ascent + fm.descent) * 0.5f
         canvas.drawText(label, w * 0.5f, y, hintTextPaint)
     }
 
     private fun drawShiftHint(canvas: Canvas, cur: KeySpec, w: Float, h: Float, contentAlpha: Int): Boolean {
         val hint = cur.shiftLabel ?: return false
+        hintTextPaint.typeface = AppFonts.sansSemiBold
         hintTextPaint.textSize = min(dp(9.8f), h * 0.20f)
         hintTextPaint.color = when {
             cur.isCmplxShiftHint -> Theme.CMPLX_CYAN
@@ -1482,20 +1505,11 @@ class CalcKeyView(
         }
         hintTextPaint.alpha = if (cur.style == KeyStyle.EQUALS) 245 else (contentAlpha * 0.85f).toInt()
         hintTextPaint.textAlign = Paint.Align.CENTER
-        val fm = hintTextPaint.fontMetrics
+        val fm = paintPool.fm
+        hintTextPaint.getFontMetrics(fm)
         val y = h * 0.23f - (fm.ascent + fm.descent) * 0.5f
         canvas.drawText(hint, w * 0.5f, y, hintTextPaint)
         return true
-    }
-
-    private fun drawBottomSubtitle(canvas: Canvas, w: Float, h: Float, subtitle: String, contentAlpha: Int) {
-        hintTextPaint.textSize = min(dp(9.5f), h * 0.19f)
-        hintTextPaint.color = Theme.TEXT_MUTED
-        hintTextPaint.alpha = (contentAlpha * 0.88f).toInt()
-        hintTextPaint.textAlign = Paint.Align.CENTER
-        val fm = hintTextPaint.fontMetrics
-        val y = h * 0.78f - (fm.ascent + fm.descent) * 0.5f
-        canvas.drawText(subtitle, w * 0.5f, y, hintTextPaint)
     }
 
     private fun drawMainLabel(
@@ -1516,18 +1530,17 @@ class CalcKeyView(
             isResolver -> min(dp(14.5f), h * 0.27f)
             cur.style == KeyStyle.EQUALS -> min(dp(25f), h * 0.46f)
             cur.style == KeyStyle.VAR_X || isCmplxI -> min(dp(22.5f), h * 0.44f)
-            cur.style == KeyStyle.EQ_SIGN -> min(dp(22f), h * 0.43f)
             cur.style == KeyStyle.OP -> min(dp(23.5f), h * 0.44f)
             isLarge -> min(dp(21.5f), h * 0.41f)
             isCompact -> min(dp(14f), h * 0.29f)
             else -> min(dp(16f), h * 0.34f)
         }
+        mainTextPaint.textAlign = Paint.Align.CENTER
         mainTextPaint.textSize = size
         mainTextPaint.typeface = when {
             isResolver -> AppFonts.sansBold
             cur.style == KeyStyle.VAR_X || isCmplxI -> AppFonts.monoItalic
             cur.style == KeyStyle.CMPLX -> AppFonts.sansSemiBold
-            cur.style == KeyStyle.EQ_SIGN -> AppFonts.sansBold
             cur.style == KeyStyle.NUM || cur.style == KeyStyle.OP || cur.style == KeyStyle.EQUALS -> AppFonts.sansSemiBold
             else -> AppFonts.sansMedium
         }
@@ -1539,7 +1552,8 @@ class CalcKeyView(
         if (tw > maxW && maxW > 0f) {
             mainTextPaint.textSize = size * (maxW / tw)
         }
-        val fm = mainTextPaint.fontMetrics
+        val fm = paintPool.fm
+        mainTextPaint.getFontMetrics(fm)
         val baseline = cy - (fm.ascent + fm.descent) * 0.5f
         canvas.drawText(label, cx, baseline, mainTextPaint)
     }
@@ -1623,7 +1637,9 @@ class CalcKeyView(
                 val boxSize = unit * 0.48f
                 val totalW = bw + unit * 0.10f + boxSize
                 val baseX = cx - totalW * 0.5f + bw * 0.5f
-                val fm = mainTextPaint.fontMetrics
+                mainTextPaint.textAlign = Paint.Align.CENTER
+                val fm = paintPool.fm
+                mainTextPaint.getFontMetrics(fm)
                 canvas.drawText(baseChar, baseX, cy + unit * 0.14f - (fm.ascent + fm.descent) * 0.5f, mainTextPaint)
 
                 val bx = cx - totalW * 0.5f + bw + unit * 0.10f
@@ -1643,7 +1659,9 @@ class CalcKeyView(
                 val argBox = unit * 0.48f
                 val totalW = lw + unit * 0.06f + subBox + unit * 0.12f + argBox
                 val startX = cx - totalW * 0.5f
-                val fm = mainTextPaint.fontMetrics
+                mainTextPaint.textAlign = Paint.Align.CENTER
+                val fm = paintPool.fm
+                mainTextPaint.getFontMetrics(fm)
                 val baseY = cy - (fm.ascent + fm.descent) * 0.5f
                 canvas.drawText("log", startX + lw * 0.5f, baseY, mainTextPaint)
 
@@ -1678,7 +1696,9 @@ class CalcKeyView(
 
                 mainTextPaint.textSize = baseSize
                 mainTextPaint.typeface = AppFonts.sansSemiBold
-                val fm = mainTextPaint.fontMetrics
+                mainTextPaint.textAlign = Paint.Align.CENTER
+                val fm = paintPool.fm
+                mainTextPaint.getFontMetrics(fm)
                 val baseline = cy + baseSize * 0.08f - (fm.ascent + fm.descent) * 0.5f
                 canvas.drawText(mainStr, startX + mw * 0.5f, baseline, mainTextPaint)
 

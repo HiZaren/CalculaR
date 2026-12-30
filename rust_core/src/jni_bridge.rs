@@ -50,8 +50,13 @@ const _: () = {
     assert!(std::mem::offset_of!(JNINativeInterface, ExceptionCheck) == 228 * p);
 };
 
+struct NativeState {
+    engine: CalculatorEngine,
+    mutf8_scratch: Vec<u8>,
+}
+
 struct NativeHandle {
-    engine: Mutex<CalculatorEngine>,
+    state: Mutex<NativeState>,
     cancel_epoch: Arc<AtomicU64>,
 }
 
@@ -117,32 +122,60 @@ fn lookup_handle(id: jlong) -> Option<Arc<NativeHandle>> {
         .get(id)
 }
 
+/// Encodes a Rust UTF-8 string into Android ART Modified UTF-8 bytes with a trailing NUL.
+/// Fast-path bulk-copies bytes when there are no NUL bytes or 4-byte UTF-8 sequences.
+pub(crate) fn encode_mutf8_into(s: &str, out: &mut Vec<u8>) {
+    out.clear();
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b == 0 || b >= 0xF0) {
+        out.reserve(bytes.len() + 1);
+        out.extend_from_slice(bytes);
+        out.push(0);
+        return;
+    }
+    out.reserve(bytes.len() + 8);
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b != 0 && b < 0xF0 {
+            i += 1;
+            continue;
+        }
+        if i > start {
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        if b == 0 {
+            out.push(0xC0);
+            out.push(0x80);
+            i += 1;
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            let mut units = [0u16; 2];
+            for &u in ch.encode_utf16(&mut units).iter() {
+                out.push(0xE0 | ((u >> 12) as u8 & 0x0F));
+                out.push(0x80 | ((u >> 6) as u8 & 0x3F));
+                out.push(0x80 | (u as u8 & 0x3F));
+            }
+            i += ch.len_utf8();
+        }
+        start = i;
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+    out.push(0);
+}
+
 /// Converts a Rust UTF-8 string into an Android ART Modified UTF-8 `CString`:
 /// - `U+0000` becomes `0xC0 0x80`
 /// - BMP chars (`U+0001..=U+FFFF`) pass through as standard UTF-8
 /// - Supplementary chars (`>= U+10000`) encode as a 6-byte UTF-16 surrogate pair
 pub fn rust_str_to_mutf8_cstring(s: &str) -> CString {
-    let mut out = Vec::with_capacity(s.len() + 1);
-    for ch in s.chars() {
-        let cp = ch as u32;
-        if cp == 0 {
-            out.push(0xC0);
-            out.push(0x80);
-        } else if cp <= 0xFFFF {
-            let mut buf = [0u8; 4];
-            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-        } else {
-            let mut units = [0u16; 2];
-            let encoded = ch.encode_utf16(&mut units);
-            for &u in encoded.iter() {
-                out.push(0xE0 | ((u >> 12) as u8 & 0x0F));
-                out.push(0x80 | ((u >> 6) as u8 & 0x3F));
-                out.push(0x80 | (u as u8 & 0x3F));
-            }
-        }
-    }
-    // Safety: out contains no interior NUL bytes because U+0000 was encoded as 0xC0 0x80.
-    CString::new(out).unwrap_or_default()
+    let mut out = Vec::new();
+    encode_mutf8_into(s, &mut out);
+    // Safety: encode_mutf8_into encodes interior NULs as 0xC0 0x80 and appends a single trailing 0.
+    CString::from_vec_with_nul(out).unwrap_or_default()
 }
 
 #[inline]
@@ -251,6 +284,19 @@ unsafe fn jstring_to_string(env: *mut JNIEnv, js: jstring) -> Option<String> {
     Some(result)
 }
 
+unsafe fn string_to_jstring_with_scratch(
+    env: *mut JNIEnv,
+    s: &str,
+    scratch: &mut Vec<u8>,
+) -> jstring {
+    if env.is_null() || (*env).is_null() {
+        return ptr::null_mut();
+    }
+    let vtable = &**env;
+    encode_mutf8_into(s, scratch);
+    (vtable.NewStringUTF)(env, scratch.as_ptr() as *const c_char)
+}
+
 unsafe fn string_to_jstring(env: *mut JNIEnv, s: &str) -> jstring {
     if env.is_null() || (*env).is_null() {
         return ptr::null_mut();
@@ -265,12 +311,15 @@ unsafe fn string_to_jstring(env: *mut JNIEnv, s: &str) -> jstring {
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeCreate(
     _env: *mut JNIEnv,
-    _class: jobject,
+    _obj: jobject,
 ) -> jlong {
     let cancel_epoch = Arc::new(AtomicU64::new(0));
     let engine = CalculatorEngine::with_cancel_epoch(Arc::clone(&cancel_epoch));
     let handle = Arc::new(NativeHandle {
-        engine: Mutex::new(engine),
+        state: Mutex::new(NativeState {
+            engine,
+            mutf8_scratch: Vec::with_capacity(1024),
+        }),
         cancel_epoch,
     });
     handle_table()
@@ -287,7 +336,7 @@ pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeCreate(
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeDestroy(
     _env: *mut JNIEnv,
-    _class: jobject,
+    _obj: jobject,
     handle: jlong,
 ) {
     let removed = handle_table()
@@ -307,7 +356,7 @@ pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeDestroy(
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeCancel(
     _env: *mut JNIEnv,
-    _class: jobject,
+    _obj: jobject,
     handle: jlong,
 ) -> jlong {
     let Some(h) = lookup_handle(handle) else {
@@ -321,7 +370,7 @@ pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeCancel(
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeHandleKey(
     env: *mut JNIEnv,
-    _class: jobject,
+    _obj: jobject,
     handle: jlong,
     key_code: jstring,
     expected_epoch: jlong,
@@ -332,15 +381,15 @@ pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeHandleKey(
     let Some(key) = jstring_to_string(env, key_code) else {
         return ptr::null_mut();
     };
-    let mut engine = h.engine.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = h.state.lock().unwrap_or_else(|e| e.into_inner());
     let epoch = if expected_epoch < 0 {
         h.cancel_epoch.load(Ordering::Acquire)
     } else {
         expected_epoch as u64
     };
-    engine.set_active_cancel_epoch(epoch);
-    let json = engine.handle_key(&key);
-    string_to_jstring(env, &json)
+    guard.engine.set_active_cancel_epoch(epoch);
+    let json = guard.engine.handle_key(&key);
+    string_to_jstring_with_scratch(env, &json, &mut guard.mutf8_scratch)
 }
 
 /// # Safety
@@ -348,7 +397,7 @@ pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeHandleKey(
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeSetCursor(
     env: *mut JNIEnv,
-    _class: jobject,
+    _obj: jobject,
     handle: jlong,
     slot_id: jint,
     offset: jint,
@@ -357,15 +406,15 @@ pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeSetCursor(
     let Some(h) = lookup_handle(handle) else {
         return string_to_jstring(env, "");
     };
-    let mut engine = h.engine.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = h.state.lock().unwrap_or_else(|e| e.into_inner());
     let epoch = if expected_epoch < 0 {
         h.cancel_epoch.load(Ordering::Acquire)
     } else {
         expected_epoch as u64
     };
-    engine.set_active_cancel_epoch(epoch);
-    let json = engine.set_cursor(slot_id, offset);
-    string_to_jstring(env, &json)
+    guard.engine.set_active_cancel_epoch(epoch);
+    let json = guard.engine.set_cursor(slot_id, offset);
+    string_to_jstring_with_scratch(env, &json, &mut guard.mutf8_scratch)
 }
 
 /// # Safety
@@ -373,7 +422,7 @@ pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeSetCursor(
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeDispatchCommand(
     env: *mut JNIEnv,
-    _class: jobject,
+    _obj: jobject,
     handle: jlong,
     cmd_json: jstring,
     expected_epoch: jlong,
@@ -384,13 +433,13 @@ pub unsafe extern "C" fn Java_com_calcular_app_RustEngine_nativeDispatchCommand(
     let Some(cmd) = jstring_to_string(env, cmd_json) else {
         return ptr::null_mut();
     };
-    let mut engine = h.engine.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = h.state.lock().unwrap_or_else(|e| e.into_inner());
     let epoch = if expected_epoch < 0 {
         h.cancel_epoch.load(Ordering::Acquire)
     } else {
         expected_epoch as u64
     };
-    engine.set_active_cancel_epoch(epoch);
-    let json = engine.dispatch_command(&cmd);
-    string_to_jstring(env, &json)
+    guard.engine.set_active_cancel_epoch(epoch);
+    let json = guard.engine.dispatch_command(&cmd);
+    string_to_jstring_with_scratch(env, &json, &mut guard.mutf8_scratch)
 }

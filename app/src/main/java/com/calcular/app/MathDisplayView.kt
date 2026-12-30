@@ -37,6 +37,10 @@ import kotlin.math.min
  */
 class MathDisplayView(context: Context) : View(context) {
 
+    companion object {
+        private val WS_REGEX = Regex("\\s+")
+    }
+
     var onSetCursor: ((slotId: Int, offset: Int) -> Unit)? = null
     var onLongPressPaste: ((rawX: Float, rawY: Float) -> Unit)? = null
 
@@ -46,6 +50,12 @@ class MathDisplayView(context: Context) : View(context) {
 
     private var baseTextSizePx = Theme.sp(context, 25f)
     private var minAutoTextSizePx = Theme.sp(context, 16f)
+    private var placeholderSizePx = Theme.sp(context, 17f)
+    private val errorTitlePrefPx = Theme.sp(context, 18f)
+    private val errorTitleMinPx = Theme.sp(context, 13f)
+    private val errorSubPrefPx = Theme.sp(context, 12.5f)
+    private val errorSubMinPx = Theme.sp(context, 9.5f)
+    private val scratchFm = Paint.FontMetrics()
     private var contentPadX = Theme.dp(context, 14f)
     private var contentPadTop = Theme.dp(context, 8f)
     private var contentPadBottom = Theme.dp(context, 22f) // Room for floating teardrop handle
@@ -57,12 +67,14 @@ class MathDisplayView(context: Context) : View(context) {
                 if (value) {
                     baseTextSizePx = Theme.sp(context, 20f)
                     minAutoTextSizePx = Theme.sp(context, 14.5f)
+                    placeholderSizePx = Theme.sp(context, 14f)
                     contentPadX = Theme.dp(context, 10f)
                     contentPadTop = Theme.dp(context, 4f)
                     contentPadBottom = Theme.dp(context, 18f)
                 } else {
                     baseTextSizePx = Theme.sp(context, 25f)
                     minAutoTextSizePx = Theme.sp(context, 16f)
+                    placeholderSizePx = Theme.sp(context, 17f)
                     contentPadX = Theme.dp(context, 14f)
                     contentPadTop = Theme.dp(context, 8f)
                     contentPadBottom = Theme.dp(context, 22f)
@@ -281,6 +293,13 @@ class MathDisplayView(context: Context) : View(context) {
     }
 
     fun updateState(state: EngineState) {
+        if (state.inputSlot == currentSlot &&
+            state.cursor == cursor &&
+            state.isError == isError &&
+            state.errorMessage == errorMessage
+        ) {
+            return
+        }
         val cursorChanged = state.cursor != cursor
         val errorChanged = state.isError != isError || state.errorMessage != errorMessage
         currentSlot = state.inputSlot
@@ -302,6 +321,9 @@ class MathDisplayView(context: Context) : View(context) {
     }
 
     fun updateSlot(slot: SlotNode, cursorState: CursorState) {
+        if (slot == currentSlot && cursorState == cursor && !isError && errorMessage.isEmpty()) {
+            return
+        }
         val cursorChanged = cursorState != cursor
         currentSlot = slot
         cursor = cursorState
@@ -462,9 +484,9 @@ class MathDisplayView(context: Context) : View(context) {
 
         if (currentSlot.nodes.isEmpty() && !cursor.visible && placeholderText.isNotEmpty()) {
             placeholderPaint.color = Theme.TEXT_MUTED
-            placeholderPaint.textSize = Theme.sp(context, if (compactMode) 14f else 17f)
-            val fm = placeholderPaint.fontMetrics
-            val py = h * 0.5f - (fm.ascent + fm.descent) * 0.5f
+            placeholderPaint.textSize = placeholderSizePx
+            placeholderPaint.getFontMetrics(scratchFm)
+            val py = h * 0.5f - (scratchFm.ascent + scratchFm.descent) * 0.5f
             canvas.drawText(placeholderText, contentPadX, py, placeholderPaint)
             return
         }
@@ -541,8 +563,8 @@ class MathDisplayView(context: Context) : View(context) {
                 text = msg,
                 paint = statusTitlePaint,
                 maxWidth = maxW,
-                preferredSizePx = Theme.sp(context, 18f),
-                minSizePx = Theme.sp(context, 13f),
+                preferredSizePx = errorTitlePrefPx,
+                minSizePx = errorTitleMinPx,
                 maxLines = 2
             )
             cachedErrorTitleSize = tSize
@@ -552,8 +574,8 @@ class MathDisplayView(context: Context) : View(context) {
                 text = subtitle,
                 paint = statusSubPaint,
                 maxWidth = maxW,
-                preferredSizePx = Theme.sp(context, 12.5f),
-                minSizePx = Theme.sp(context, 9.5f),
+                preferredSizePx = errorSubPrefPx,
+                minSizePx = errorSubMinPx,
                 maxLines = 2
             )
             cachedErrorSubSize = sSize
@@ -562,26 +584,28 @@ class MathDisplayView(context: Context) : View(context) {
 
         statusTitlePaint.color = Theme.ERROR_TEXT
         statusTitlePaint.textSize = cachedErrorTitleSize
-        val titleFm = statusTitlePaint.fontMetrics
-        val titleLineH = (titleFm.descent - titleFm.ascent) * 1.12f
+        statusTitlePaint.getFontMetrics(scratchFm)
+        val titleAscent = scratchFm.ascent
+        val titleLineH = (scratchFm.descent - titleAscent) * 1.12f
 
         statusSubPaint.color = Theme.ERROR_SUB
         statusSubPaint.alpha = 225
         statusSubPaint.textSize = cachedErrorSubSize
-        val subFm = statusSubPaint.fontMetrics
-        val subLineH = (subFm.descent - subFm.ascent) * 1.15f
+        statusSubPaint.getFontMetrics(scratchFm)
+        val subAscent = scratchFm.ascent
+        val subLineH = (scratchFm.descent - subAscent) * 1.15f
 
         val blockGap = dp(6f)
         val totalH = cachedErrorTitleLines.size * titleLineH + blockGap + cachedErrorSubLines.size * subLineH
         var curTop = (h - totalH) * 0.5f
 
         for (line in cachedErrorTitleLines) {
-            canvas.drawText(line, w * 0.5f, curTop - titleFm.ascent, statusTitlePaint)
+            canvas.drawText(line, w * 0.5f, curTop - titleAscent, statusTitlePaint)
             curTop += titleLineH
         }
         curTop += blockGap
         for (line in cachedErrorSubLines) {
-            canvas.drawText(line, w * 0.5f, curTop - subFm.ascent, statusSubPaint)
+            canvas.drawText(line, w * 0.5f, curTop - subAscent, statusSubPaint)
             curTop += subLineH
         }
     }
@@ -624,7 +648,7 @@ class MathDisplayView(context: Context) : View(context) {
     }
 
     private fun wrapWords(text: String, paint: Paint, maxWidth: Float, maxLines: Int): List<String> {
-        val words = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val words = text.trim().split(WS_REGEX).filter { it.isNotEmpty() }
         if (words.isEmpty()) return listOf(text)
         val lines = ArrayList<String>(maxLines)
         var current = StringBuilder(words[0])
@@ -925,6 +949,7 @@ class MathResultView(context: Context) : View(context) {
         textAlign = Paint.Align.CENTER
         textSize = Theme.sp(context, 10.5f)
     }
+    private val scratchFm = Paint.FontMetrics()
     private val chipHintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = AppFonts.sansBold
         textAlign = Paint.Align.CENTER
@@ -1100,8 +1125,8 @@ class MathResultView(context: Context) : View(context) {
                 canvas.drawRoundRect(sdChipRect, corner, corner, chipStrokePaint)
 
                 chipHintPaint.color = if (shiftPreview || isFractionOutput) Theme.SHIFT_GOLD else Theme.withAlpha(Theme.SHIFT_GOLD, 200)
-                val hfm = chipHintPaint.fontMetrics
-                val hintY = sdChipRect.top + dp(9.5f) - (hfm.ascent + hfm.descent) * 0.5f
+                chipHintPaint.getFontMetrics(scratchFm)
+                val hintY = sdChipRect.top + dp(9.5f) - (scratchFm.ascent + scratchFm.descent) * 0.5f
                 canvas.drawText("S⇔D", sdChipRect.centerX(), hintY, chipHintPaint)
 
                 chipTextPaint.color = when {
@@ -1109,8 +1134,8 @@ class MathResultView(context: Context) : View(context) {
                     isPolarOutput -> Theme.CMPLX_CYAN
                     else -> Theme.TEXT_SECONDARY
                 }
-                val fm = chipTextPaint.fontMetrics
-                val textY = sdChipRect.bottom - dp(8.5f) - (fm.ascent + fm.descent) * 0.5f
+                chipTextPaint.getFontMetrics(scratchFm)
+                val textY = sdChipRect.bottom - dp(8.5f) - (scratchFm.ascent + scratchFm.descent) * 0.5f
                 canvas.drawText("r∠θ", sdChipRect.centerX(), textY, chipTextPaint)
             } else {
                 val highlighted = isFractionOutput || isFactOutput
@@ -1124,8 +1149,8 @@ class MathResultView(context: Context) : View(context) {
                 canvas.drawRoundRect(sdChipRect, chipH * 0.5f, chipH * 0.5f, chipStrokePaint)
 
                 chipTextPaint.color = if (highlighted) Theme.ACCENT_PURPLE else Theme.TEXT_SECONDARY
-                val fm = chipTextPaint.fontMetrics
-                val textY = sdChipRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+                chipTextPaint.getFontMetrics(scratchFm)
+                val textY = sdChipRect.centerY() - (scratchFm.ascent + scratchFm.descent) * 0.5f
                 canvas.drawText("S⇔D", sdChipRect.centerX(), textY, chipTextPaint)
             }
 

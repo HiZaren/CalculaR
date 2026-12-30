@@ -130,6 +130,8 @@ class MathLayoutEngine(context: Context) {
         typeface = AppFonts.monoMedium
         color = Theme.TEXT_PRIMARY
     }
+    private val scratchFm = Paint.FontMetrics()
+    private val scratchFm2 = Paint.FontMetrics()
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -528,8 +530,8 @@ class MathLayoutEngine(context: Context) {
 
     private fun lineMetrics(size: Float): Pair<Float, Float> {
         configureFont(size)
-        val fm = textPaint.fontMetrics
-        return Pair(-fm.ascent, fm.descent)
+        textPaint.getFontMetrics(scratchFm)
+        return Pair(-scratchFm.ascent, scratchFm.descent)
     }
 
     private fun measureSlot(
@@ -843,7 +845,8 @@ class MathLayoutEngine(context: Context) {
         padRight: Float
     ): TextBox {
         configureFont(textSize, italic = italic, bold = bold)
-        val fm = textPaint.fontMetrics
+        textPaint.getFontMetrics(scratchFm)
+        val fm = scratchFm
         val breaks = if (Theme.thousandsGroupingEnabled && !italic && !bold) {
             computeNumericGroupBreaks(text)
         } else {
@@ -907,7 +910,8 @@ class MathLayoutEngine(context: Context) {
         val suffix = "("
         val padL = textSize * 0.03f
         configureFont(textSize)
-        val fm = textPaint.fontMetrics
+        textPaint.getFontMetrics(scratchFm)
+        val fm = scratchFm
         val prefixTextW = textPaint.measureText(prefix)
         val suffixW = textPaint.measureText(suffix)
 
@@ -936,7 +940,8 @@ class MathLayoutEngine(context: Context) {
 
         val supSize = max(minTextSizePx, textSize * 0.60f)
         configureFont(supSize)
-        val supFm = textPaint.fontMetrics
+        textPaint.getFontMetrics(scratchFm2)
+        val supFm = scratchFm2
         val supW = textPaint.measureText(node.sup)
         val supLift = textSize * 0.42f
 
@@ -970,12 +975,14 @@ class MathLayoutEngine(context: Context) {
             return measureText(node.text, textSize, color, italic = node.italic, bold = false, padLeft = textSize * 0.02f, padRight = textSize * 0.03f)
         }
         configureFont(textSize, italic = node.italic)
-        val fm = textPaint.fontMetrics
+        textPaint.getFontMetrics(scratchFm)
+        val fm = scratchFm
         val mainW = textPaint.measureText(node.text)
 
         val subSize = max(minTextSizePx * 0.9f, textSize * 0.62f)
         configureFont(subSize)
-        val subFm = textPaint.fontMetrics
+        textPaint.getFontMetrics(scratchFm2)
+        val subFm = scratchFm2
         val subW = textPaint.measureText(node.sub)
         val subDrop = textSize * 0.22f
         val padR = textSize * 0.04f
@@ -1169,9 +1176,9 @@ class MathLayoutEngine(context: Context) {
         val expGap = textSize * 0.05f
 
         configureFont(textSize)
-        val fm = textPaint.fontMetrics
-        val baseAsc = -fm.ascent
-        val baseDesc = fm.descent
+        textPaint.getFontMetrics(scratchFm)
+        val baseAsc = -scratchFm.ascent
+        val baseDesc = scratchFm.descent
         val timesW = textPaint.measureText("×")
         val tenW = textPaint.measureText("10")
 
@@ -1215,9 +1222,9 @@ class MathLayoutEngine(context: Context) {
         includeGhostRoom: Boolean
     ): LogNBox {
         configureFont(textSize)
-        val fm = textPaint.fontMetrics
-        val baseAsc = -fm.ascent
-        val baseDesc = fm.descent
+        textPaint.getFontMetrics(scratchFm)
+        val baseAsc = -scratchFm.ascent
+        val baseDesc = scratchFm.descent
         val logW = textPaint.measureText("log")
 
         val subSize = max(minTextSizePx * 0.95f, textSize * 0.62f)
@@ -1259,9 +1266,9 @@ class MathLayoutEngine(context: Context) {
     ): DerivBox {
         val dSize = max(minTextSizePx, textSize * 0.70f)
         configureFont(dSize)
-        val dFm = textPaint.fontMetrics
-        val dAsc = -dFm.ascent
-        val dDesc = dFm.descent
+        textPaint.getFontMetrics(scratchFm)
+        val dAsc = -scratchFm.ascent
+        val dDesc = scratchFm.descent
         val dNumW = textPaint.measureText("d")
         val dPrefixW = textPaint.measureText("d")
         configureFont(dSize, italic = true)
@@ -1412,13 +1419,13 @@ class MathLayoutEngine(context: Context) {
 
         configureFont(boundSize, italic = true)
         val xW = textPaint.measureText("x")
-        val xFm = textPaint.fontMetrics
+        textPaint.getFontMetrics(scratchFm)
+        val xEqAsc = -scratchFm.ascent
+        val xEqDesc = scratchFm.descent
         configureFont(boundSize)
         val eqW = textPaint.measureText("=")
         val xEqW = xW + eqW
         val xEqGap = textSize * 0.03f
-        val xEqAsc = -xFm.ascent
-        val xEqDesc = xFm.descent
 
         val lowerTotalW = xEqW + xEqGap + lowerBox.width
         val lowerAsc = max(xEqAsc, lowerBox.ascent)

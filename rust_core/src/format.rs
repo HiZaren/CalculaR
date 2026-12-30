@@ -122,15 +122,17 @@ impl FormattedOutput {
 /// Converts decimal commas between ASCII digits into decimal dots (e.g. `1,5` -> `1.5`),
 /// while preserving list separators like `", "`.
 pub fn normalize_decimal_commas(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
+    let bytes = s.as_bytes();
+    if !bytes.contains(&b',') {
+        return s.to_string();
+    }
     let mut out = String::with_capacity(s.len());
-    for i in 0..chars.len() {
-        let ch = chars[i];
+    for (i, ch) in s.char_indices() {
         if ch == ','
             && i > 0
-            && i + 1 < chars.len()
-            && chars[i - 1].is_ascii_digit()
-            && chars[i + 1].is_ascii_digit()
+            && i + 1 < bytes.len()
+            && bytes[i - 1].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
         {
             out.push('.');
         } else {
@@ -1252,45 +1254,33 @@ pub fn nodes_to_plain_label(nodes: &[Node]) -> String {
     out.trim().to_string()
 }
 
-pub fn format_root_label_latex(label: &str) -> String {
+fn parse_root_subscript(label: &str) -> Option<&str> {
     match label {
-        "x₁" => "x_{1}".to_string(),
-        "x₂" => "x_{2}".to_string(),
-        "x₃" => "x_{3}".to_string(),
-        "x₄" => "x_{4}".to_string(),
-        "x₅" => "x_{5}".to_string(),
-        "x₆" => "x_{6}".to_string(),
+        "x₁" => Some("1"),
+        "x₂" => Some("2"),
+        "x₃" => Some("3"),
+        "x₄" => Some("4"),
+        "x₅" => Some("5"),
+        "x₆" => Some("6"),
         other => {
-            if let Some(rest) = other.strip_prefix('x') {
-                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-                    return format!("x_{{{}}}", rest);
-                }
-            }
-            other.to_string()
+            let rest = other.strip_prefix('x')?;
+            (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())).then_some(rest)
         }
     }
 }
 
+pub fn format_root_label_latex(label: &str) -> String {
+    match parse_root_subscript(label) {
+        Some(sub) => format!("x_{{{sub}}}"),
+        None => label.to_string(),
+    }
+}
+
 pub fn format_root_label_typst(label: &str) -> String {
-    match label {
-        "x₁" => "x_1".to_string(),
-        "x₂" => "x_2".to_string(),
-        "x₃" => "x_3".to_string(),
-        "x₄" => "x_4".to_string(),
-        "x₅" => "x_5".to_string(),
-        "x₆" => "x_6".to_string(),
-        other => {
-            if let Some(rest) = other.strip_prefix('x') {
-                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-                    return if rest.len() == 1 {
-                        format!("x_{}", rest)
-                    } else {
-                        format!("x_({})", rest)
-                    };
-                }
-            }
-            other.to_string()
-        }
+    match parse_root_subscript(label) {
+        Some(sub) if sub.len() == 1 => format!("x_{sub}"),
+        Some(sub) => format!("x_({sub})"),
+        None => label.to_string(),
     }
 }
 
@@ -1749,7 +1739,7 @@ pub fn format_numeric_result(
         FormatMode::Fraction => {
             if let Some(ex) = exact {
                 if let Some(out) =
-                    crate::exact::format_exact_val(ex, allow_newline, allow_denom_radicals)
+                    crate::exact::format_exact_val(ex, allow_denom_radicals)
                 {
                     if out.is_fraction
                         || matches!(rounding, RoundingMode::Norm1 | RoundingMode::Norm2)
@@ -1794,16 +1784,6 @@ pub fn format_complex(
     decimal_sep: &str,
 ) -> FormattedOutput {
     format_complex_opts(val, mode, AngleMode::Deg, rounding, decimal_sep, true)
-}
-
-pub fn format_complex_with_angle(
-    val: Complex,
-    mode: FormatMode,
-    angle_mode: AngleMode,
-    rounding: RoundingMode,
-    decimal_sep: &str,
-) -> FormattedOutput {
-    format_complex_opts(val, mode, angle_mode, rounding, decimal_sep, true)
 }
 
 pub fn format_complex_inline(

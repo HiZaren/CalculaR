@@ -91,11 +91,6 @@ impl Complex {
         self.re.is_finite() && self.im.is_finite()
     }
 
-    #[inline]
-    pub fn is_real(self) -> bool {
-        self.im == 0.0
-    }
-
     /// Cleans numerical noise in imaginary/real parts caused by floating point trig.
     #[inline]
     pub fn clean_tiny(self) -> Self {
@@ -201,7 +196,7 @@ impl Complex {
             let num = (n - k + i) as u128;
             let den = i as u128;
             if let Some(acc) = exact {
-                let g = gcd_u128(acc, den);
+                let g = crate::solver::gcd_u128(acc, den);
                 let den_r = den / g;
                 let num_r = num / den_r;
                 exact = (acc / g).checked_mul(num_r);
@@ -226,9 +221,6 @@ impl Complex {
                 return Err(MathError::Calc);
             }
         }
-        if res < 9_007_199_254_740_992.0 {
-            res = res.round();
-        }
         check_finite(Self::real(res))
     }
 
@@ -250,7 +242,7 @@ impl Complex {
         if r == 0 {
             return Ok(Self::ONE);
         }
-        if r > 170 && n >= 2 {
+        if r > 170 {
             // For r > 170, product of >170 distinct positive integers >= 171! > f64::MAX
             return Err(MathError::Calc);
         }
@@ -272,9 +264,6 @@ impl Complex {
             if !res.is_finite() {
                 return Err(MathError::Calc);
             }
-        }
-        if res < 9_007_199_254_740_992.0 {
-            res = res.round();
         }
         check_finite(Self::real(res))
     }
@@ -461,62 +450,45 @@ impl Complex {
         input.pow(inv_n)
     }
 
-    pub fn sin(self, angle: AngleMode) -> Result<Self, MathError> {
+    pub fn sin_cos_in_mode(self, angle: AngleMode) -> Result<(Self, Self), MathError> {
         if !self.is_finite() {
             return Err(MathError::Calc);
         }
-        let out = if self.im == 0.0 {
-            let v = match angle {
-                AngleMode::Deg => sin_cos_deg_or_gra(self.re, 90.0).0,
-                AngleMode::Gra => sin_cos_deg_or_gra(self.re, 100.0).0,
-                AngleMode::Rad => clean_trig_rad(self.re.sin()),
-            };
-            Self::real(v)
-        } else {
-            let (sa, ca) = match angle {
+        if self.im == 0.0 {
+            let (s, c) = match angle {
                 AngleMode::Deg => sin_cos_deg_or_gra(self.re, 90.0),
                 AngleMode::Gra => sin_cos_deg_or_gra(self.re, 100.0),
-                AngleMode::Rad => self.re.sin_cos(),
+                AngleMode::Rad => {
+                    let (sv, cv) = self.re.sin_cos();
+                    (clean_trig_rad(sv), clean_trig_rad(cv))
+                }
             };
-            let im_rad = match angle {
-                AngleMode::Deg => self.im * (PI / 180.0),
-                AngleMode::Gra => self.im * (PI / 200.0),
-                AngleMode::Rad => self.im,
-            };
-            let sb = im_rad.sinh();
-            let cb = im_rad.cosh();
-            Self::new(sa * cb, ca * sb)
+            return Ok((check_finite(Self::real(s))?, check_finite(Self::real(c))?));
+        }
+        let (sa, ca) = match angle {
+            AngleMode::Deg => sin_cos_deg_or_gra(self.re, 90.0),
+            AngleMode::Gra => sin_cos_deg_or_gra(self.re, 100.0),
+            AngleMode::Rad => self.re.sin_cos(),
         };
-        check_finite(out)
+        let im_rad = match angle {
+            AngleMode::Deg => self.im * (PI / 180.0),
+            AngleMode::Gra => self.im * (PI / 200.0),
+            AngleMode::Rad => self.im,
+        };
+        let sb = im_rad.sinh();
+        let cb = im_rad.cosh();
+        Ok((
+            check_finite(Self::new(sa * cb, ca * sb))?,
+            check_finite(Self::new(ca * cb, -sa * sb))?,
+        ))
+    }
+
+    pub fn sin(self, angle: AngleMode) -> Result<Self, MathError> {
+        self.sin_cos_in_mode(angle).map(|(s, _)| s)
     }
 
     pub fn cos(self, angle: AngleMode) -> Result<Self, MathError> {
-        if !self.is_finite() {
-            return Err(MathError::Calc);
-        }
-        let out = if self.im == 0.0 {
-            let v = match angle {
-                AngleMode::Deg => sin_cos_deg_or_gra(self.re, 90.0).1,
-                AngleMode::Gra => sin_cos_deg_or_gra(self.re, 100.0).1,
-                AngleMode::Rad => clean_trig_rad(self.re.cos()),
-            };
-            Self::real(v)
-        } else {
-            let (sa, ca) = match angle {
-                AngleMode::Deg => sin_cos_deg_or_gra(self.re, 90.0),
-                AngleMode::Gra => sin_cos_deg_or_gra(self.re, 100.0),
-                AngleMode::Rad => self.re.sin_cos(),
-            };
-            let im_rad = match angle {
-                AngleMode::Deg => self.im * (PI / 180.0),
-                AngleMode::Gra => self.im * (PI / 200.0),
-                AngleMode::Rad => self.im,
-            };
-            let sb = im_rad.sinh();
-            let cb = im_rad.cosh();
-            Self::new(ca * cb, -sa * sb)
-        };
-        check_finite(out)
+        self.sin_cos_in_mode(angle).map(|(_, c)| c)
     }
 
     pub fn tan(self, angle: AngleMode) -> Result<Self, MathError> {
@@ -755,16 +727,6 @@ fn clean_trig_rad(x: f64) -> f64 {
 }
 
 #[inline]
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
-    }
-    a
-}
-
-#[inline]
 fn reduce_angle_quadrant(x: f64, q_unit: f64) -> (i32, f64) {
     if x.abs() < q_unit * 0.5 {
         return (0, x);
@@ -815,24 +777,15 @@ fn tan_deg_or_gra(x: f64, q_unit: f64) -> Result<Complex, MathError> {
 
 #[inline]
 fn from_radians(z: Complex, angle: AngleMode) -> Complex {
-    match angle {
-        AngleMode::Rad => z,
-        AngleMode::Deg => {
-            let factor = 180.0 / PI;
-            if z.im == 0.0 {
-                Complex::real(round_decimals(z.re * factor, 13))
-            } else {
-                Complex::new(z.re * factor, z.im * factor)
-            }
-        }
-        AngleMode::Gra => {
-            let factor = 200.0 / PI;
-            if z.im == 0.0 {
-                Complex::real(round_decimals(z.re * factor, 13))
-            } else {
-                Complex::new(z.re * factor, z.im * factor)
-            }
-        }
+    let factor = match angle {
+        AngleMode::Rad => return z,
+        AngleMode::Deg => 180.0 / PI,
+        AngleMode::Gra => 200.0 / PI,
+    };
+    if z.im == 0.0 {
+        Complex::real(round_decimals(z.re * factor, 13))
+    } else {
+        Complex::new(z.re * factor, z.im * factor)
     }
 }
 

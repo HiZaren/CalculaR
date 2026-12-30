@@ -89,7 +89,7 @@ impl Rat {
         let g2 = gcd_u128(rhs.num.unsigned_abs(), self.den as u128) as i128;
         let num = (self.num / g1).checked_mul(rhs.num / g2)?;
         let den = (self.den / g2).checked_mul(rhs.den / g1)?;
-        Self::new(num, den)
+        Some(Self { num, den })
     }
 
     pub fn checked_div(self, rhs: Self) -> Option<Self> {
@@ -201,28 +201,9 @@ pub(crate) fn lcm_i128(a: i128, b: i128) -> Option<i128> {
     (aa / g).checked_mul(bb)
 }
 
+#[inline]
 pub(crate) fn isqrt_u128(n: u128) -> u128 {
-    if n < 2 {
-        return n;
-    }
-    let mut x = (n as f64).sqrt() as u128;
-    if x == 0 {
-        x = 1;
-    }
-    loop {
-        let next = (x + n / x) / 2;
-        if next >= x {
-            break;
-        }
-        x = next;
-    }
-    while (x + 1).checked_mul(x + 1).is_some_and(|sq| sq <= n) {
-        x += 1;
-    }
-    while x.checked_mul(x).is_none_or(|sq| sq > n) {
-        x -= 1;
-    }
-    x
+    n.isqrt()
 }
 
 /// Factors positive `n = k^2 * r` with largest integer square factor `k` and square-free `r`.

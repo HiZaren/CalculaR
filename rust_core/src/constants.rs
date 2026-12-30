@@ -500,11 +500,7 @@ pub const PHYSICAL_CONSTANTS: [PhysicalConst; 40] = [
 ];
 
 pub fn get_physical_const(number: u8) -> Option<&'static PhysicalConst> {
-    if (1..=40).contains(&number) {
-        Some(&PHYSICAL_CONSTANTS[(number - 1) as usize])
-    } else {
-        None
-    }
+    PHYSICAL_CONSTANTS.get(usize::from(number.checked_sub(1)?))
 }
 
 /// Folds common Latin accents/diacritics and lowercases ASCII/Unicode letters for search matching.

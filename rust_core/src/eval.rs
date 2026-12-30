@@ -19,15 +19,7 @@ const MAX_INTEG_SUBDIVISIONS: usize = 400;
 #[derive(Clone, Debug)]
 pub struct UserVars {
     pub ans: Complex,
-    pub a: Complex,
-    pub b: Complex,
-    pub c: Complex,
-    pub d: Complex,
-    pub e: Complex,
-    pub f: Complex,
-    pub x: Complex,
-    pub y: Complex,
-    pub m: Complex,
+    pub vals: [Complex; 9],
     pub defined: [bool; 9],
     pub ans_exact: Option<ExactVal>,
     pub var_exact: [Option<ExactVal>; 9],
@@ -37,15 +29,7 @@ impl Default for UserVars {
     fn default() -> Self {
         Self {
             ans: Complex::ZERO,
-            a: Complex::ZERO,
-            b: Complex::ZERO,
-            c: Complex::ZERO,
-            d: Complex::ZERO,
-            e: Complex::ZERO,
-            f: Complex::ZERO,
-            x: Complex::ZERO,
-            y: Complex::ZERO,
-            m: Complex::ZERO,
+            vals: [Complex::ZERO; 9],
             defined: [false; 9],
             ans_exact: None,
             var_exact: [None, None, None, None, None, None, None, None, None],
@@ -57,17 +41,8 @@ impl UserVars {
     pub fn get(&self, var: VarKind) -> Complex {
         match var {
             VarKind::Ans => self.ans,
-            VarKind::A => self.a,
-            VarKind::B => self.b,
-            VarKind::C => self.c,
-            VarKind::D => self.d,
-            VarKind::E => self.e,
-            VarKind::F => self.f,
-            VarKind::X => self.x,
-            VarKind::Y => self.y,
-            VarKind::Z | VarKind::W => Complex::ZERO,
-            VarKind::M => self.m,
             VarKind::ImagI => Complex::I,
+            other => other.user_index().map_or(Complex::ZERO, |i| self.vals[i]),
         }
     }
 
@@ -95,45 +70,25 @@ impl UserVars {
         self.ans_exact = exact;
     }
 
-    pub fn set(&mut self, var: VarKind, val: Complex) {
-        self.set_exact(var, val, None);
+    pub fn set_raw(&mut self, var: VarKind, val: Complex) {
+        if let Some(idx) = var.user_index() {
+            self.vals[idx] = val;
+        }
     }
 
     pub fn set_exact(&mut self, var: VarKind, val: Complex, exact: Option<ExactVal>) {
         if let Some(idx) = var.user_index() {
+            self.vals[idx] = val;
             self.defined[idx] = true;
             self.var_exact[idx] = exact;
-        }
-        match var {
-            VarKind::A => self.a = val,
-            VarKind::B => self.b = val,
-            VarKind::C => self.c = val,
-            VarKind::D => self.d = val,
-            VarKind::E => self.e = val,
-            VarKind::F => self.f = val,
-            VarKind::X => self.x = val,
-            VarKind::Y => self.y = val,
-            VarKind::M => self.m = val,
-            _ => {}
         }
     }
 
     pub fn clear(&mut self, var: VarKind) {
         if let Some(idx) = var.user_index() {
+            self.vals[idx] = Complex::ZERO;
             self.defined[idx] = false;
             self.var_exact[idx] = None;
-        }
-        match var {
-            VarKind::A => self.a = Complex::ZERO,
-            VarKind::B => self.b = Complex::ZERO,
-            VarKind::C => self.c = Complex::ZERO,
-            VarKind::D => self.d = Complex::ZERO,
-            VarKind::E => self.e = Complex::ZERO,
-            VarKind::F => self.f = Complex::ZERO,
-            VarKind::X => self.x = Complex::ZERO,
-            VarKind::Y => self.y = Complex::ZERO,
-            VarKind::M => self.m = Complex::ZERO,
-            _ => {}
         }
     }
 
@@ -151,7 +106,8 @@ impl UserVars {
     }
 
     pub fn has_nonzero_mem(&self) -> bool {
-        self.m.re != 0.0 || self.m.im != 0.0
+        let m = self.get(VarKind::M);
+        m.re != 0.0 || m.im != 0.0
     }
 }
 
@@ -535,15 +491,31 @@ impl Parser {
         self.tokens.get(self.pos)
     }
 
+    fn peek_op(&self) -> Option<OpKind> {
+        match self.tokens.get(self.pos) {
+            Some(Token::Op(op)) => Some(*op),
+            _ => None,
+        }
+    }
+
+    fn take_token(&mut self) -> Result<Token, MathError> {
+        if self.pos >= self.tokens.len() {
+            return Err(MathError::Syntax);
+        }
+        let tok = std::mem::replace(&mut self.tokens[self.pos], Token::RParen);
+        self.pos += 1;
+        Ok(tok)
+    }
+
     fn parse_add(&mut self) -> Result<Expr, MathError> {
         let mut lhs = self.parse_mul()?;
-        while let Some(Token::Op(op @ (OpKind::Plus | OpKind::Minus))) = self.peek().copied_op() {
+        while let Some(op @ (OpKind::Plus | OpKind::Minus)) = self.peek_op() {
             self.pos += 1;
             let rhs = self.parse_mul()?;
-            lhs = match op {
-                OpKind::Plus => Expr::Add(Box::new(lhs), Box::new(rhs)),
-                OpKind::Minus => Expr::Sub(Box::new(lhs), Box::new(rhs)),
-                _ => unreachable!(),
+            lhs = if op == OpKind::Plus {
+                Expr::Add(Box::new(lhs), Box::new(rhs))
+            } else {
+                Expr::Sub(Box::new(lhs), Box::new(rhs))
             };
         }
         Ok(lhs)
@@ -551,27 +523,24 @@ impl Parser {
 
     fn parse_mul(&mut self) -> Result<Expr, MathError> {
         let mut lhs = self.parse_unary()?;
-        while let Some(Token::Op(op @ (OpKind::Mul | OpKind::Div | OpKind::Mod))) =
-            self.peek().copied_op()
-        {
+        while let Some(op @ (OpKind::Mul | OpKind::Div | OpKind::Mod)) = self.peek_op() {
             self.pos += 1;
             let rhs = self.parse_unary()?;
             lhs = match op {
                 OpKind::Mul => Expr::Mul(Box::new(lhs), Box::new(rhs)),
                 OpKind::Div => Expr::Div(Box::new(lhs), Box::new(rhs)),
-                OpKind::Mod => Expr::Mod(Box::new(lhs), Box::new(rhs)),
-                _ => unreachable!(),
+                _ => Expr::Mod(Box::new(lhs), Box::new(rhs)),
             };
         }
         Ok(lhs)
     }
 
     fn parse_unary(&mut self) -> Result<Expr, MathError> {
-        if let Some(Token::Op(OpKind::Plus)) = self.peek().copied_op() {
+        if matches!(self.peek_op(), Some(OpKind::Plus)) {
             self.pos += 1;
             return self.parse_unary();
         }
-        if let Some(Token::Op(OpKind::Minus)) = self.peek().copied_op() {
+        if matches!(self.peek_op(), Some(OpKind::Minus)) {
             self.pos += 1;
             let inner = self.parse_unary()?;
             return Ok(Expr::Neg(Box::new(inner)));
@@ -580,11 +549,11 @@ impl Parser {
     }
 
     fn parse_unary_polar(&mut self) -> Result<Expr, MathError> {
-        if let Some(Token::Op(OpKind::Plus)) = self.peek().copied_op() {
+        if matches!(self.peek_op(), Some(OpKind::Plus)) {
             self.pos += 1;
             return self.parse_unary_polar();
         }
-        if let Some(Token::Op(OpKind::Minus)) = self.peek().copied_op() {
+        if matches!(self.peek_op(), Some(OpKind::Minus)) {
             self.pos += 1;
             let inner = self.parse_unary_polar()?;
             return Ok(Expr::Neg(Box::new(inner)));
@@ -596,13 +565,13 @@ impl Parser {
     /// so `5 nCr 2 ÷ 10 nCr 2 = 2/9` and `5 nCr 3 nCr 2 = (5 nCr 3) nCr 2 = 45`.
     fn parse_comb(&mut self) -> Result<Expr, MathError> {
         let mut lhs = self.parse_polar()?;
-        while let Some(Token::Op(op @ (OpKind::Ncr | OpKind::Npr))) = self.peek().copied_op() {
+        while let Some(op @ (OpKind::Ncr | OpKind::Npr)) = self.peek_op() {
             self.pos += 1;
             let rhs = self.parse_unary_polar()?;
-            lhs = match op {
-                OpKind::Ncr => Expr::Ncr(Box::new(lhs), Box::new(rhs)),
-                OpKind::Npr => Expr::Npr(Box::new(lhs), Box::new(rhs)),
-                _ => unreachable!(),
+            lhs = if op == OpKind::Ncr {
+                Expr::Ncr(Box::new(lhs), Box::new(rhs))
+            } else {
+                Expr::Npr(Box::new(lhs), Box::new(rhs))
             };
         }
         Ok(lhs)
@@ -613,10 +582,10 @@ impl Parser {
     /// Non-associative: chained `5∠30∠45` is rejected as a syntax error.
     fn parse_polar(&mut self) -> Result<Expr, MathError> {
         let lhs = self.parse_implicit_mul()?;
-        if let Some(Token::Op(OpKind::PolarAngle)) = self.peek().copied_op() {
+        if matches!(self.peek_op(), Some(OpKind::PolarAngle)) {
             self.pos += 1;
             let rhs = self.parse_polar_angle_rhs()?;
-            if matches!(self.peek().copied_op(), Some(Token::Op(OpKind::PolarAngle))) {
+            if matches!(self.peek_op(), Some(OpKind::PolarAngle)) {
                 return Err(MathError::Syntax);
             }
             return Ok(Expr::Polar(Box::new(lhs), Box::new(rhs)));
@@ -625,11 +594,11 @@ impl Parser {
     }
 
     fn parse_polar_angle_rhs(&mut self) -> Result<Expr, MathError> {
-        if let Some(Token::Op(OpKind::Plus)) = self.peek().copied_op() {
+        if matches!(self.peek_op(), Some(OpKind::Plus)) {
             self.pos += 1;
             return self.parse_polar_angle_rhs();
         }
-        if let Some(Token::Op(OpKind::Minus)) = self.peek().copied_op() {
+        if matches!(self.peek_op(), Some(OpKind::Minus)) {
             self.pos += 1;
             let inner = self.parse_polar_angle_rhs()?;
             return Ok(Expr::Neg(Box::new(inner)));
@@ -659,11 +628,10 @@ impl Parser {
                     expr = Expr::Factorial(Box::new(expr));
                 }
                 Some(Token::Pow10(_)) => {
-                    let exp = match self.tokens[self.pos].clone() {
+                    let exp = match self.take_token()? {
                         Token::Pow10(e) => e,
-                        _ => unreachable!(),
+                        _ => return Err(MathError::Syntax),
                     };
-                    self.pos += 1;
                     let ten_pow = Expr::Pow(
                         Box::new(Expr::Lit {
                             val: 10.0,
@@ -680,27 +648,13 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, MathError> {
-        let tok = self.tokens.get(self.pos).cloned().ok_or(MathError::Syntax)?;
-        match tok {
-            Token::Number(n, exact) => {
-                self.pos += 1;
-                Ok(Expr::Lit { val: n, exact })
-            }
-            Token::Const(c) => {
-                self.pos += 1;
-                Ok(Expr::Const(c))
-            }
-            Token::Var(v) => {
-                self.pos += 1;
-                Ok(Expr::Var(v))
-            }
-            Token::Atom(expr) => {
-                self.pos += 1;
-                Ok(expr)
-            }
+        match self.take_token()? {
+            Token::Number(n, exact) => Ok(Expr::Lit { val: n, exact }),
+            Token::Const(c) => Ok(Expr::Const(c)),
+            Token::Var(v) => Ok(Expr::Var(v)),
+            Token::Atom(expr) => Ok(expr),
             Token::Pow10(exp) => {
                 // Standalone ×10^exp at start of expression or after operator => 10^exp
-                self.pos += 1;
                 Ok(Expr::Pow(
                     Box::new(Expr::Lit {
                         val: 10.0,
@@ -710,7 +664,6 @@ impl Parser {
                 ))
             }
             Token::LParen => {
-                self.pos += 1;
                 let inner = self.parse_add()?;
                 if matches!(self.peek(), Some(Token::RParen)) {
                     self.pos += 1;
@@ -720,7 +673,6 @@ impl Parser {
                 Ok(inner)
             }
             Token::Func(f) => {
-                self.pos += 1;
                 let arg = self.parse_add()?;
                 if matches!(self.peek(), Some(Token::RParen)) {
                     self.pos += 1;
@@ -730,19 +682,6 @@ impl Parser {
                 Ok(Expr::Func(f, Box::new(arg)))
             }
             Token::Op(_) | Token::RParen | Token::Factorial => Err(MathError::Syntax),
-        }
-    }
-}
-
-trait TokenExt {
-    fn copied_op(self) -> Option<Token>;
-}
-
-impl TokenExt for Option<&Token> {
-    fn copied_op(self) -> Option<Token> {
-        match self {
-            Some(Token::Op(op)) => Some(Token::Op(*op)),
-            _ => None,
         }
     }
 }
@@ -890,9 +829,8 @@ fn eval_expr_inner(
             if !r.re.is_finite() || !theta.re.is_finite() || r.im != 0.0 || theta.im != 0.0 {
                 return Err(MathError::Calc);
             }
-            let cos_t = Complex::real(theta.re).cos(env.angle_mode)?.re;
-            let sin_t = Complex::real(theta.re).sin(env.angle_mode)?.re;
-            let res = Complex::new(r.re * cos_t, r.re * sin_t).clean_tiny();
+            let (sin_t, cos_t) = Complex::real(theta.re).sin_cos_in_mode(env.angle_mode)?;
+            let res = Complex::new(r.re * cos_t.re, r.re * sin_t.re).clean_tiny();
             if !res.is_finite() {
                 return Err(MathError::Calc);
             }

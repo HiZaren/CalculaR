@@ -54,7 +54,9 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
         val indexBadge: TextView,
         val mathView: MathDisplayView,
         val removeBtn: VectorIconButton,
-        var lastActive: Boolean? = null
+        var lastActive: Boolean? = null,
+        var lastSlot: SlotNode? = null,
+        var lastCursor: CursorState? = null
     )
 
     private val rowHolders = ArrayList<EqRowHolder>(4)
@@ -255,7 +257,11 @@ class SystemsModeView(context: Context) : LinearLayout(context) {
             } else {
                 CursorState(slotId = item.slot.slotId, offset = 0, visible = false)
             }
-            holder.mathView.updateSlot(item.slot, eqCursor)
+            if (item.slot != holder.lastSlot || eqCursor != holder.lastCursor) {
+                holder.lastSlot = item.slot
+                holder.lastCursor = eqCursor
+                holder.mathView.updateSlot(item.slot, eqCursor)
+            }
 
             holder.removeBtn.visibility = if (canRemove) VISIBLE else GONE
         }

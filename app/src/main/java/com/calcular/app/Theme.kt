@@ -59,6 +59,8 @@ object Theme {
     var thousandsGroupingEnabled: Boolean = true
 
     private var cachedVibrator: Vibrator? = null
+    private var vibratorResolved: Boolean = false
+    private val cachedEffects = arrayOfNulls<Any>(9)
     private var primitivesChecked: Boolean = false
     private var supportsClickPrimitive: Boolean = false
     private var supportsTickPrimitive: Boolean = false
@@ -92,9 +94,6 @@ object Theme {
     var X_KEY_BG: Int = 0xFF2D2152.toInt()
     var X_KEY_RIM: Int = 0xFF8C66E6.toInt()
     var X_KEY_TEXT: Int = 0xFFE6D6FF.toInt()
-    var EQ_KEY_BG: Int = 0xFF241B40.toInt()
-    var EQ_KEY_RIM: Int = 0xFF5D469C.toInt()
-    var EQ_KEY_TEXT: Int = 0xFFC5A6FF.toInt()
 
     // Utility Strip Pills
     var UTIL_PILL_BG: Int = 0xFF1A152B.toInt()
@@ -200,7 +199,8 @@ object Theme {
     }
 
     private fun resolveVibrator(context: Context): Vibrator? {
-        cachedVibrator?.let { return it }
+        if (vibratorResolved) return cachedVibrator
+        vibratorResolved = true
         val appCtx = context.applicationContext ?: context
         var resolved: Vibrator? = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -251,20 +251,23 @@ object Theme {
         if (vib != null) {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    val effect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && supportsClickPrimitive) {
-                        val prim = if (tier == 0 && supportsTickPrimitive) {
-                            VibrationEffect.Composition.PRIMITIVE_TICK
+                    val effectIdx = hapticStrength.ordinal * 3 + tier
+                    val effect = (cachedEffects[effectIdx] as? VibrationEffect) ?: (
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && supportsClickPrimitive) {
+                            val prim = if (tier == 0 && supportsTickPrimitive) {
+                                VibrationEffect.Composition.PRIMITIVE_TICK
+                            } else {
+                                VibrationEffect.Composition.PRIMITIVE_CLICK
+                            }
+                            VibrationEffect.startComposition()
+                                .addPrimitive(prim, spec.primitiveScale)
+                                .compose()
+                        } else if (vib.hasAmplitudeControl()) {
+                            VibrationEffect.createOneShot(spec.durationMs, spec.amplitude)
                         } else {
-                            VibrationEffect.Composition.PRIMITIVE_CLICK
+                            VibrationEffect.createOneShot(spec.noAmpDurationMs, VibrationEffect.DEFAULT_AMPLITUDE)
                         }
-                        VibrationEffect.startComposition()
-                            .addPrimitive(prim, spec.primitiveScale)
-                            .compose()
-                    } else if (vib.hasAmplitudeControl()) {
-                        VibrationEffect.createOneShot(spec.durationMs, spec.amplitude)
-                    } else {
-                        VibrationEffect.createOneShot(spec.noAmpDurationMs, VibrationEffect.DEFAULT_AMPLITUDE)
-                    }
+                    ).also { cachedEffects[effectIdx] = it }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         val attrs = (cachedVibrationAttrs as? VibrationAttributes)
                             ?: VibrationAttributes.Builder()
@@ -396,9 +399,6 @@ object Theme {
         X_KEY_BG = 0xFF2D2152.toInt()
         X_KEY_RIM = 0xFF8C66E6.toInt()
         X_KEY_TEXT = 0xFFE6D6FF.toInt()
-        EQ_KEY_BG = 0xFF241B40.toInt()
-        EQ_KEY_RIM = 0xFF5D469C.toInt()
-        EQ_KEY_TEXT = 0xFFC5A6FF.toInt()
 
         UTIL_PILL_BG = 0xFF1A152B.toInt()
         UTIL_PILL_RIM = 0xFF2F264D.toInt()
@@ -479,9 +479,6 @@ object Theme {
         X_KEY_BG = 0xFF211740.toInt()
         X_KEY_RIM = 0xFF9A72FF.toInt()
         X_KEY_TEXT = 0xFFECE0FF.toInt()
-        EQ_KEY_BG = 0xFF1A1233.toInt()
-        EQ_KEY_RIM = 0xFF5D469C.toInt()
-        EQ_KEY_TEXT = 0xFFCDB4FF.toInt()
 
         UTIL_PILL_BG = 0xFF0F0C1A.toInt()
         UTIL_PILL_RIM = 0xFF251E3D.toInt()
@@ -562,9 +559,6 @@ object Theme {
         X_KEY_BG = 0xFFDFD1FB.toInt()
         X_KEY_RIM = 0xFF7C3AED.toInt()
         X_KEY_TEXT = 0xFF4C1D95.toInt()
-        EQ_KEY_BG = 0xFFE8DFFC.toInt()
-        EQ_KEY_RIM = 0xFF8B5CF6.toInt()
-        EQ_KEY_TEXT = 0xFF5B21B6.toInt()
 
         UTIL_PILL_BG = 0xFFFFFFFF.toInt()
         UTIL_PILL_RIM = 0xFFD6CCF0.toInt()
@@ -688,9 +682,6 @@ object Theme {
             X_KEY_BG = blend(a1_900, a1_800, 0.65f)
             X_KEY_RIM = a1_300
             X_KEY_TEXT = a1_100
-            EQ_KEY_BG = blend(n1_900, a2_800, 0.72f)
-            EQ_KEY_RIM = a2_400
-            EQ_KEY_TEXT = a1_200
 
             UTIL_PILL_BG = blend(n1_900, n2_800, 0.36f)
             UTIL_PILL_RIM = n2_700
@@ -769,9 +760,6 @@ object Theme {
             X_KEY_BG = a1_100
             X_KEY_RIM = a1_500
             X_KEY_TEXT = a1_800
-            EQ_KEY_BG = a2_100
-            EQ_KEY_RIM = a2_400
-            EQ_KEY_TEXT = a1_700
 
             UTIL_PILL_BG = n1_0
             UTIL_PILL_RIM = n2_200
@@ -917,7 +905,7 @@ object AppFonts {
         if (initialized) return
         initialized = true
         sansRegular = loadOrDefault(assets, "fonts/PlusJakartaSans-Regular.ttf", Typeface.SANS_SERIF)
-        sansMedium = loadOrDefault(assets, "fonts/PlusJakartaSans-Medium.ttf", sansRegular)
+        sansMedium = sansRegular
         sansSemiBold = loadOrDefault(
             assets,
             "fonts/PlusJakartaSans-SemiBold.ttf",
@@ -929,17 +917,17 @@ object AppFonts {
             Typeface.create(sansRegular, Typeface.BOLD)
         )
 
-        monoRegular = loadOrDefault(assets, "fonts/JetBrainsMono-Regular.ttf", Typeface.MONOSPACE)
-        monoMedium = loadOrDefault(assets, "fonts/JetBrainsMono-Medium.ttf", monoRegular)
+        monoMedium = loadOrDefault(assets, "fonts/JetBrainsMono-Medium.ttf", Typeface.MONOSPACE)
+        monoRegular = monoMedium
         monoBold = loadOrDefault(
             assets,
             "fonts/JetBrainsMono-Bold.ttf",
-            Typeface.create(monoRegular, Typeface.BOLD)
+            Typeface.create(monoMedium, Typeface.BOLD)
         )
         monoItalic = loadOrDefault(
             assets,
             "fonts/JetBrainsMono-Italic.ttf",
-            Typeface.create(monoRegular, Typeface.ITALIC)
+            Typeface.create(monoMedium, Typeface.ITALIC)
         )
     }
 
@@ -961,7 +949,17 @@ class VectorIconButton(
     var iconTint: Int = Theme.TEXT_SECONDARY
 ) : View(context) {
 
-    enum class IconKind { HISTORY, SETTINGS, COPY, PASTE, CLOSE }
+    companion object {
+        private val GEAR_COS = FloatArray(8) { i -> kotlin.math.cos(i * Math.PI / 4.0).toFloat() }
+        private val GEAR_SIN = FloatArray(8) { i -> kotlin.math.sin(i * Math.PI / 4.0).toFloat() }
+    }
+
+    enum class IconKind { HISTORY, SETTINGS, PASTE, CLOSE }
+
+    private val cornerPx = Theme.dp(context, 10f)
+    private val strokeWidthPx = Theme.dp(context, 1.7f)
+    private val pasteCornerPx = Theme.dp(context, 1.8f)
+    private val pasteClipCornerPx = Theme.dp(context, 1.2f)
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -991,7 +989,6 @@ class VectorIconButton(
         contentDescription = when (iconKind) {
             IconKind.HISTORY -> "Historial"
             IconKind.SETTINGS -> "Ajustes"
-            IconKind.COPY -> "Copiar"
             IconKind.PASTE -> "Pegar"
             IconKind.CLOSE -> "Cerrar"
         }
@@ -1014,16 +1011,15 @@ class VectorIconButton(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val corner = Theme.dp(context, 10f)
         if (drawPillBackground) {
             rectF.set(0f, 0f, w, h)
-            canvas.drawRoundRect(rectF, corner, corner, bgPaint)
+            canvas.drawRoundRect(rectF, cornerPx, cornerPx, bgPaint)
             if (isPressed) {
-                canvas.drawRoundRect(rectF, corner, corner, pressPaint)
+                canvas.drawRoundRect(rectF, cornerPx, cornerPx, pressPaint)
             }
         } else if (isPressed) {
             rectF.set(0f, 0f, w, h)
-            canvas.drawRoundRect(rectF, corner, corner, pressPaint)
+            canvas.drawRoundRect(rectF, cornerPx, cornerPx, pressPaint)
         }
 
         val cx = w * 0.5f
@@ -1031,7 +1027,7 @@ class VectorIconButton(
         val iconSize = minOf(w, h) * 0.48f
         val r = iconSize * 0.5f
         strokePaint.color = iconTint
-        strokePaint.strokeWidth = Theme.dp(context, 1.7f)
+        strokePaint.strokeWidth = strokeWidthPx
 
         when (iconKind) {
             IconKind.HISTORY -> {
@@ -1053,9 +1049,8 @@ class VectorIconButton(
                 val inner = r * 0.68f
                 val outer = r * 1.02f
                 for (i in 0 until 8) {
-                    val angle = i * Math.PI / 4.0
-                    val cosA = kotlin.math.cos(angle).toFloat()
-                    val sinA = kotlin.math.sin(angle).toFloat()
+                    val cosA = GEAR_COS[i]
+                    val sinA = GEAR_SIN[i]
                     canvas.drawLine(
                         cx + cosA * inner,
                         cy + sinA * inner,
@@ -1067,26 +1062,11 @@ class VectorIconButton(
                 canvas.drawCircle(cx, cy, r * 0.72f, strokePaint)
             }
 
-            IconKind.COPY -> {
-                val cr = Theme.dp(context, 2f)
-                rectF.set(cx - r * 0.25f, cy - r * 0.25f, cx + r * 0.9f, cy + r * 0.9f)
-                canvas.drawRoundRect(rectF, cr, cr, strokePaint)
-                path.reset()
-                path.moveTo(cx - r * 0.42f, cy + r * 0.45f)
-                path.lineTo(cx - r * 0.82f, cy + r * 0.45f)
-                path.lineTo(cx - r * 0.82f, cy - r * 0.82f)
-                path.lineTo(cx + r * 0.45f, cy - r * 0.82f)
-                path.lineTo(cx + r * 0.45f, cy - r * 0.42f)
-                canvas.drawPath(path, strokePaint)
-            }
-
             IconKind.PASTE -> {
-                val cr = Theme.dp(context, 1.8f)
                 rectF.set(cx - r * 0.72f, cy - r * 0.62f, cx + r * 0.72f, cy + r * 0.90f)
-                canvas.drawRoundRect(rectF, cr, cr, strokePaint)
-                val clipCr = Theme.dp(context, 1.2f)
+                canvas.drawRoundRect(rectF, pasteCornerPx, pasteCornerPx, strokePaint)
                 rectF.set(cx - r * 0.34f, cy - r * 0.90f, cx + r * 0.34f, cy - r * 0.44f)
-                canvas.drawRoundRect(rectF, clipCr, clipCr, strokePaint)
+                canvas.drawRoundRect(rectF, pasteClipCornerPx, pasteClipCornerPx, strokePaint)
                 canvas.drawLine(cx - r * 0.36f, cy + r * 0.06f, cx + r * 0.36f, cy + r * 0.06f, strokePaint)
                 canvas.drawLine(cx - r * 0.36f, cy + r * 0.42f, cx + r * 0.22f, cy + r * 0.42f, strokePaint)
             }

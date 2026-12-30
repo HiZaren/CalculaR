@@ -309,7 +309,6 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
         }
     }
 
-    fun currentStepIndex(): Int = currentStep
 
     fun isOnStep(index: Int): Boolean = isOpen && currentStep == index
 
@@ -620,6 +619,7 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
         fun setGestureCue(cue: GestureCue) {
             if (gestureCue != cue) {
                 gestureCue = cue
+                syncCueAnimator()
                 invalidate()
             }
         }
@@ -677,16 +677,26 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
                 }
                 start()
             }
-            cueAnimator?.cancel()
-            cueAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 1450L
-                repeatCount = ValueAnimator.INFINITE
-                interpolator = DecelerateInterpolator()
-                addUpdateListener {
-                    cueT = it.animatedValue as Float
-                    if (gestureCue != GestureCue.NONE) invalidate()
+            syncCueAnimator()
+        }
+
+        private fun syncCueAnimator() {
+            if (gestureCue != GestureCue.NONE && animationsRequested && windowVisibility == VISIBLE) {
+                if (cueAnimator?.isRunning == true) return
+                cueAnimator?.cancel()
+                cueAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 1450L
+                    repeatCount = ValueAnimator.INFINITE
+                    interpolator = DecelerateInterpolator()
+                    addUpdateListener {
+                        cueT = it.animatedValue as Float
+                        invalidate()
+                    }
+                    start()
                 }
-                start()
+            } else {
+                cueAnimator?.cancel()
+                cueAnimator = null
             }
         }
 
@@ -699,6 +709,7 @@ class TutorialOverlayView(context: Context) : FrameLayout(context) {
             rectAnimator?.cancel()
             pulseAnimator?.cancel()
             cueAnimator?.cancel()
+            cueAnimator = null
         }
 
         override fun onWindowVisibilityChanged(visibility: Int) {

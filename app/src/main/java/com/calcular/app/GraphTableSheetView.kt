@@ -100,7 +100,15 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
     private var decimalSeparator = "."
     private var lastGraphResult: TableEvalResult? = null
     private var lastTableResult: TableEvalResult? = null
-    private var isLoading = false
+    private class TableRowHolder(
+        val rowView: LinearLayout,
+        val xTv: TextView,
+        val yTv: TextView,
+        val y2Tv: TextView,
+        var lastIsEq: Boolean? = null
+    )
+    private val tableRowHolders = ArrayList<TableRowHolder>(32)
+    private var emptyTableView: TextView? = null
 
     private val panDebounceRunnable = Runnable {
         if (isOpen && activeTab == Tab.GRAPH) {
@@ -370,7 +378,7 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
         tableSection.addView(tableScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         panel.addView(tableSection, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        applyTheme()
+        applyThemeNow()
         updateRangeInfo()
     }
 
@@ -395,8 +403,7 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
         tableScroll.maxHeightPx = tableTarget
     }
 
-    override fun applyTheme() {
-        super.applyTheme()
+    override fun onApplyTheme() {
         titleTv.setTextColor(Theme.TEXT_PRIMARY)
         eqHintBadge.setTextColor(Theme.ACCENT_PURPLE)
         eqHintBadge.background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(7f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
@@ -473,7 +480,6 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
     }
 
     fun showLoading() {
-        isLoading = true
         statusBanner.text = "Evaluando f(x)…"
         statusBanner.setTextColor(Theme.TEXT_SECONDARY)
         statusBanner.background = Theme.roundedDrawable(Theme.CARD_ELEVATED, dp(10f), dpInt(1f), Theme.CARD_BORDER)
@@ -481,7 +487,6 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
     }
 
     fun showError(message: String) {
-        isLoading = false
         statusBanner.text = message.ifEmpty { "Error al evaluar la expresión" }
         statusBanner.setTextColor(Theme.ERROR_TEXT)
         statusBanner.background = Theme.roundedDrawable(Theme.ERROR_BG, dp(10f), dpInt(1f), Theme.ERROR_BORDER)
@@ -489,7 +494,6 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
     }
 
     fun updateGraphResult(result: TableEvalResult, autoFitY: Boolean = true) {
-        isLoading = false
         lastGraphResult = result
         if (activeTab == Tab.GRAPH) {
             renderGraphResult(result, autoFitY = autoFitY)
@@ -497,7 +501,6 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
     }
 
     fun updateTableResult(result: TableEvalResult) {
-        isLoading = false
         lastTableResult = result
         if (activeTab == Tab.TABLE) {
             renderTableResult(result)
@@ -617,105 +620,165 @@ class GraphTableSheetView(context: Context) : BaseBottomSheet(context) {
     }
 
     private fun renderTableRows(rows: List<TableRow>, isEquation: Boolean) {
-        tableContainer.removeAllViews()
         if (rows.isEmpty()) {
-            val empty = TextView(context).apply {
+            for (h in tableRowHolders) {
+                h.rowView.visibility = GONE
+            }
+            val empty = emptyTableView ?: TextView(context).apply {
                 text = "Sin puntos en el intervalo."
                 typeface = AppFonts.sansRegular
-                setTextColor(Theme.TEXT_MUTED)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 gravity = Gravity.CENTER
                 setPadding(0, dpInt(20f), 0, dpInt(20f))
-            }
-            tableContainer.addView(empty, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                tableContainer.addView(this, 0, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            }.also { emptyTableView = it }
+            empty.setTextColor(Theme.TEXT_MUTED)
+            empty.visibility = VISIBLE
             return
         }
 
+        emptyTableView?.visibility = GONE
         val altBg = Theme.blend(Theme.SHEET_BG, Theme.CARD_ELEVATED, 0.55f)
+        val rowRadius = dp(8f)
+        val eqStroke = dpInt(1f)
+        val gapPx = dpInt(3f)
+        val span = abs(tableEnd - tableStart)
+
         for (i in rows.indices) {
-            val r = rows[i]
-            val isEqMatch = isEquation && r.isEqMatch
-            val rowView = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dpInt(12f), dpInt(7.5f), dpInt(12f), dpInt(7.5f))
-                background = Theme.roundedDrawable(
-                    fillColor = if (isEqMatch) Theme.ACCENT_PURPLE_SOFT else if (i % 2 == 0) Theme.CARD_ELEVATED else altBg,
-                    radiusPx = dp(8f),
-                    strokeWidthPx = if (isEqMatch) dpInt(1f) else 0,
-                    strokeColor = if (isEqMatch) Theme.ACCENT_PURPLE_BORDER else Color.TRANSPARENT
-                )
-                if (!isEquation && r.valid && r.yStr.isNotEmpty()) {
-                    isClickable = true
-                    isFocusable = true
-                    setOnClickListener {
-                        Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
-                        onCopyText?.invoke(r.yStr)
-                    }
+            val holder = if (i < tableRowHolders.size) {
+                tableRowHolders[i]
+            } else {
+                val xTv = TextView(context).apply {
+                    typeface = AppFonts.monoMedium
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
                 }
-            }
-            val rawX = r.xStr.ifEmpty { formatCompactForSpan(r.x, abs(tableEnd - tableStart)).replace(".", decimalSeparator) }
-            val xTv = TextView(context).apply {
-                text = Theme.formatGroupedCharSequence(rawX)
-                typeface = AppFonts.monoMedium
-                setTextColor(Theme.TEXT_SECONDARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            val rawY = if (r.valid) r.yStr else (r.yStr.ifEmpty { "Indef." })
-            val yTv = TextView(context).apply {
-                text = if (r.valid) Theme.formatGroupedCharSequence(rawY) else rawY
-                typeface = if (r.valid) AppFonts.monoMedium else AppFonts.sansRegular
-                setTextColor(
-                    when {
-                        !r.valid -> Theme.TEXT_MUTED
-                        isEquation -> Theme.ACCENT_PURPLE
-                        else -> Theme.TEXT_RESULT
-                    }
-                )
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                gravity = Gravity.END
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                if (isEquation && r.valid && r.yStr.isNotEmpty()) {
-                    isClickable = true
-                    isFocusable = true
-                    setOnClickListener {
-                        Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
-                        onCopyText?.invoke(r.yStr)
-                    }
-                }
-            }
-            if (isEquation) {
-                val rawY2 = if (r.valid2) r.y2Str else (r.y2Str.ifEmpty { "Indef." })
-                val y2Tv = TextView(context).apply {
-                    text = if (r.valid2) Theme.formatGroupedCharSequence(rawY2) else rawY2
-                    typeface = if (r.valid2) AppFonts.monoMedium else AppFonts.sansRegular
-                    setTextColor(if (r.valid2) Theme.CMPLX_CYAN else Theme.TEXT_MUTED)
+                val yTv = TextView(context).apply {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                     gravity = Gravity.END
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
-                    if (r.valid2 && r.y2Str.isNotEmpty()) {
-                        isClickable = true
-                        isFocusable = true
-                        setOnClickListener {
-                            Theme.performHaptic(this, HapticFeedbackConstants.KEYBOARD_TAP)
-                            onCopyText?.invoke(r.y2Str)
-                        }
-                    }
                 }
-                rowView.addView(xTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.28f))
-                rowView.addView(yTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.36f))
-                rowView.addView(y2Tv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.36f))
-            } else {
-                rowView.addView(xTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.42f))
-                rowView.addView(yTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.58f))
+                val y2Tv = TextView(context).apply {
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    gravity = Gravity.END
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                val rowView = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dpInt(12f), dpInt(7.5f), dpInt(12f), dpInt(7.5f))
+                    addView(xTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.42f))
+                    addView(yTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.58f))
+                    addView(y2Tv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.36f))
+                }
+                tableContainer.addView(rowView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                TableRowHolder(rowView, xTv, yTv, y2Tv).also { tableRowHolders.add(it) }
             }
-            tableContainer.addView(rowView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                if (i < rows.lastIndex) bottomMargin = dpInt(3f)
-            })
+
+            val r = rows[i]
+            val isEqMatch = isEquation && r.isEqMatch
+            val rowView = holder.rowView
+            rowView.visibility = VISIBLE
+            val rowLp = rowView.layoutParams as LinearLayout.LayoutParams
+            val targetBottom = if (i < rows.lastIndex) gapPx else 0
+            if (rowLp.bottomMargin != targetBottom) {
+                rowLp.bottomMargin = targetBottom
+                rowView.layoutParams = rowLp
+            }
+            rowView.background = Theme.roundedDrawable(
+                fillColor = if (isEqMatch) Theme.ACCENT_PURPLE_SOFT else if (i % 2 == 0) Theme.CARD_ELEVATED else altBg,
+                radiusPx = rowRadius,
+                strokeWidthPx = if (isEqMatch) eqStroke else 0,
+                strokeColor = if (isEqMatch) Theme.ACCENT_PURPLE_BORDER else Color.TRANSPARENT
+            )
+            if (!isEquation && r.valid && r.yStr.isNotEmpty()) {
+                val copyVal = r.yStr
+                rowView.isClickable = true
+                rowView.isFocusable = true
+                rowView.setOnClickListener {
+                    Theme.performHaptic(rowView, HapticFeedbackConstants.KEYBOARD_TAP)
+                    onCopyText?.invoke(copyVal)
+                }
+            } else {
+                rowView.setOnClickListener(null)
+                rowView.isClickable = false
+                rowView.isFocusable = false
+            }
+
+            val rawX = r.xStr.ifEmpty { formatCompactForSpan(r.x, span).replace(".", decimalSeparator) }
+            holder.xTv.text = Theme.formatGroupedCharSequence(rawX)
+            holder.xTv.setTextColor(Theme.TEXT_SECONDARY)
+
+            val rawY = if (r.valid) r.yStr else (r.yStr.ifEmpty { "Indef." })
+            holder.yTv.text = if (r.valid) Theme.formatGroupedCharSequence(rawY) else rawY
+            holder.yTv.typeface = if (r.valid) AppFonts.monoMedium else AppFonts.sansRegular
+            holder.yTv.setTextColor(
+                when {
+                    !r.valid -> Theme.TEXT_MUTED
+                    isEquation -> Theme.ACCENT_PURPLE
+                    else -> Theme.TEXT_RESULT
+                }
+            )
+            if (isEquation && r.valid && r.yStr.isNotEmpty()) {
+                val copyVal = r.yStr
+                holder.yTv.isClickable = true
+                holder.yTv.isFocusable = true
+                holder.yTv.setOnClickListener {
+                    Theme.performHaptic(holder.yTv, HapticFeedbackConstants.KEYBOARD_TAP)
+                    onCopyText?.invoke(copyVal)
+                }
+            } else {
+                holder.yTv.setOnClickListener(null)
+                holder.yTv.isClickable = false
+                holder.yTv.isFocusable = false
+            }
+
+            if (holder.lastIsEq != isEquation) {
+                holder.lastIsEq = isEquation
+                val xLp = holder.xTv.layoutParams as LinearLayout.LayoutParams
+                val yLp = holder.yTv.layoutParams as LinearLayout.LayoutParams
+                if (isEquation) {
+                    xLp.weight = 0.28f
+                    yLp.weight = 0.36f
+                    holder.y2Tv.visibility = VISIBLE
+                } else {
+                    xLp.weight = 0.42f
+                    yLp.weight = 0.58f
+                    holder.y2Tv.visibility = GONE
+                }
+                holder.xTv.layoutParams = xLp
+                holder.yTv.layoutParams = yLp
+            }
+
+            if (isEquation) {
+                val rawY2 = if (r.valid2) r.y2Str else (r.y2Str.ifEmpty { "Indef." })
+                holder.y2Tv.text = if (r.valid2) Theme.formatGroupedCharSequence(rawY2) else rawY2
+                holder.y2Tv.typeface = if (r.valid2) AppFonts.monoMedium else AppFonts.sansRegular
+                holder.y2Tv.setTextColor(if (r.valid2) Theme.CMPLX_CYAN else Theme.TEXT_MUTED)
+                if (r.valid2 && r.y2Str.isNotEmpty()) {
+                    val copyVal = r.y2Str
+                    holder.y2Tv.isClickable = true
+                    holder.y2Tv.isFocusable = true
+                    holder.y2Tv.setOnClickListener {
+                        Theme.performHaptic(holder.y2Tv, HapticFeedbackConstants.KEYBOARD_TAP)
+                        onCopyText?.invoke(copyVal)
+                    }
+                } else {
+                    holder.y2Tv.setOnClickListener(null)
+                    holder.y2Tv.isClickable = false
+                    holder.y2Tv.isFocusable = false
+                }
+            } else {
+                holder.y2Tv.setOnClickListener(null)
+                holder.y2Tv.isClickable = false
+                holder.y2Tv.isFocusable = false
+            }
+        }
+        for (i in rows.size until tableRowHolders.size) {
+            tableRowHolders[i].rowView.visibility = GONE
         }
     }
 
@@ -918,6 +981,8 @@ private class FunctionPlotView(context: Context) : View(context) {
     private var traceYLabel: String? = null
     private var traceSolutionLabel: String? = null
     private var traceSnapLabel: String? = null
+    private val rowRight = FloatArray(2)
+    private val scratchFm = Paint.FontMetrics()
     private var lastSnapKey: String? = null
 
     private val density = context.resources.displayMetrics.density
@@ -1479,8 +1544,8 @@ private class FunctionPlotView(context: Context) : View(context) {
         pillRect.set(pillLeft, topY, pillLeft + pillW, topY + pillH)
         canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, bgPaint)
         canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, strokePaint)
-        val fm = paint.fontMetrics
-        val textY = pillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+        paint.getFontMetrics(scratchFm)
+        val textY = pillRect.centerY() - (scratchFm.ascent + scratchFm.descent) * 0.5f
         canvas.drawText(shown, pillRect.centerX(), textY, paint)
     }
 
@@ -1585,7 +1650,8 @@ private class FunctionPlotView(context: Context) : View(context) {
                 val dotR = dp(4.5f)
                 val pillH = dp(20f)
                 val baseTop = if (tx != null && tx.isFinite()) dp(34f) else dp(10f)
-                val rowRight = floatArrayOf(-1e6f, -1e6f)
+                rowRight[0] = -1e6f
+                rowRight[1] = -1e6f
 
                 for (sol in solutionLines) {
                     if (!sol.x.isFinite() || sol.x < xMin || sol.x > xMax) continue

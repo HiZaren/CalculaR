@@ -358,6 +358,7 @@ abstract class BaseBottomSheet(context: Context) : FrameLayout(context) {
 
     var isOpen: Boolean = false
         private set
+    private var themeDirty: Boolean = false
 
     init {
         visibility = GONE
@@ -395,11 +396,23 @@ abstract class BaseBottomSheet(context: Context) : FrameLayout(context) {
         )
     }
 
-    open fun applyTheme() {
+    fun applyTheme() {
+        if (!isOpen) {
+            themeDirty = true
+            return
+        }
+        applyThemeNow()
+    }
+
+    protected fun applyThemeNow() {
+        themeDirty = false
         backdrop.setBackgroundColor(Theme.BACKDROP)
         panel.background = Theme.topRoundedDrawable(Theme.SHEET_BG, dp(24f), dpInt(1f), Theme.DISPLAY_RIM)
         handleView.background = Theme.roundedDrawable(Theme.CARD_BORDER, dp(3f))
+        onApplyTheme()
     }
+
+    protected open fun onApplyTheme() {}
 
     fun applyInsets(leftPx: Int, rightPx: Int, bottomPx: Int) {
         val bottomChanged = bottomInsetPx != bottomPx
@@ -414,9 +427,6 @@ abstract class BaseBottomSheet(context: Context) : FrameLayout(context) {
             dpInt(16f) + rightInsetPx,
             dpInt(16f) + bottomInsetPx
         )
-        if (bottomChanged) {
-            onBottomInsetChanged(bottomInsetPx)
-        }
         onViewportChanged(width, height, bottomInsetPx)
     }
 
@@ -431,7 +441,6 @@ abstract class BaseBottomSheet(context: Context) : FrameLayout(context) {
         }
     }
 
-    protected open fun onBottomInsetChanged(insetPx: Int) {}
     protected open fun onViewportChanged(w: Int, h: Int, bottomInsetPx: Int) {}
 
     protected fun computeDynamicScrollMaxHeight(
@@ -456,6 +465,7 @@ abstract class BaseBottomSheet(context: Context) : FrameLayout(context) {
 
     fun open() {
         if (isOpen) return
+        if (themeDirty) applyThemeNow()
         isOpen = true
         visibility = VISIBLE
         backdrop.animate().cancel()
@@ -576,7 +586,7 @@ class VariablesSheetView(context: Context) : BaseBottomSheet(context) {
         }
         panel.addView(scrollView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        applyTheme()
+        applyThemeNow()
     }
 
     override fun onViewportChanged(w: Int, h: Int, bottomInsetPx: Int) {
@@ -584,8 +594,7 @@ class VariablesSheetView(context: Context) : BaseBottomSheet(context) {
         scrollView.maxHeightPx = computeDynamicScrollMaxHeight(h, bottomInsetPx, 150f, ratio)
     }
 
-    override fun applyTheme() {
-        super.applyTheme()
+    override fun onApplyTheme() {
         titleTv.setTextColor(Theme.TEXT_PRIMARY)
         subtitleTv.setTextColor(Theme.TEXT_MUTED)
         closeBtn.applyTheme(Theme.TEXT_SECONDARY)
@@ -874,7 +883,7 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
         }
         panel.addView(scrollView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        applyTheme()
+        applyThemeNow()
     }
 
     fun setConstants(items: List<PhysicalConstantItem>) {
@@ -888,8 +897,7 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
         scrollView.maxHeightPx = computeDynamicScrollMaxHeight(h, bottomInsetPx, 170f, ratio)
     }
 
-    override fun applyTheme() {
-        super.applyTheme()
+    override fun onApplyTheme() {
         titleTv.setTextColor(Theme.TEXT_PRIMARY)
         countPill.setTextColor(Theme.ACCENT_PURPLE)
         countPill.background = Theme.roundedDrawable(Theme.ACCENT_PURPLE_SOFT, dp(8f), dpInt(1f), Theme.ACCENT_PURPLE_BORDER)
@@ -996,7 +1004,7 @@ class ConstantsSheetView(context: Context) : BaseBottomSheet(context) {
         val symDisplay = entry.symbol.ifEmpty { entry.text + entry.sub }
         val symBadge = TextView(context).apply {
             text = symDisplay
-            typeface = if (!entry.italic || symDisplay == "atm") AppFonts.monoBold else AppFonts.monoItalic
+            typeface = if (!entry.italic) AppFonts.monoBold else AppFonts.monoItalic
             setTextColor(Theme.MATH_CONST)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, if (symDisplay.length >= 3) 12.5f else 15f)
             gravity = Gravity.CENTER
@@ -1120,7 +1128,7 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
         panel.addView(emptyLabel, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         panel.addView(scrollView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        applyTheme()
+        applyThemeNow()
     }
 
     override fun onViewportChanged(w: Int, h: Int, bottomInsetPx: Int) {
@@ -1128,8 +1136,7 @@ class HistorySheetView(context: Context) : BaseBottomSheet(context) {
         scrollView.maxHeightPx = computeDynamicScrollMaxHeight(h, bottomInsetPx, 130f, ratio)
     }
 
-    override fun applyTheme() {
-        super.applyTheme()
+    override fun onApplyTheme() {
         titleTv.setTextColor(Theme.TEXT_PRIMARY)
         clearBtn.setTextColor(Theme.ACTION_TEXT)
         clearBtn.background = Theme.roundedDrawable(Theme.ACTION_KEY, dp(10f))
@@ -1755,12 +1762,11 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             val s = allStrengths[i]
             val pill = makeSegmentPill(s.labelEs, compact = true, fireHaptic = false) {
                 currentHapticStrength = s
-                Theme.hapticStrength = s
                 for ((st, p) in hapticStrengthPills) {
                     stylePill(p, st == s)
                 }
-                Theme.performHaptic(hapticStrengthRow, HapticFeedbackConstants.KEYBOARD_TAP)
                 onHapticStrengthChanged?.invoke(s)
+                Theme.performHaptic(hapticStrengthRow, HapticFeedbackConstants.KEYBOARD_TAP)
             }
             hapticStrengthPills[s] = pill
             hapticStrengthRow.addView(pill, segmentParams(marginEnd = if (i < allStrengths.lastIndex) dpInt(6f) else 0))
@@ -1900,7 +1906,7 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
         }
         panel.addView(scrollView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        applyTheme()
+        applyThemeNow()
     }
 
     override fun onViewportChanged(w: Int, h: Int, bottomInsetPx: Int) {
@@ -1908,8 +1914,7 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
         scrollView.maxHeightPx = computeDynamicScrollMaxHeight(h, bottomInsetPx, 120f, ratio)
     }
 
-    override fun applyTheme() {
-        super.applyTheme()
+    override fun onApplyTheme() {
         titleTv.setTextColor(Theme.TEXT_PRIMARY)
         closeBtn.applyTheme(Theme.TEXT_SECONDARY)
 

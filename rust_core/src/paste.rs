@@ -285,172 +285,255 @@ fn has_unclosed_outer_pair(inner: &str, open: &str, close: &str) -> bool {
     depth == 0
 }
 
-fn replace_sup_roots(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find("<sup>") {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + 5..];
-        if let Some(end) = after.find("</sup>") {
-            let content = after[..end].trim();
-            let tail = after[end + 6..].trim_start();
-            if let Some(rem) = tail.strip_prefix('√') {
-                out.push_str(&format!(" \\sqrt[{}]", content));
-                rest = rem;
-                continue;
-            }
-        }
-        out.push_str("<sup>");
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
+const LATEX_STRIP_CMDS: &[&str] = &[
+    "\\displaystyle",
+    "\\textstyle",
+    "\\scriptstyle",
+    "\\biggl",
+    "\\biggr",
+    "\\Biggl",
+    "\\Biggr",
+    "\\bigl",
+    "\\bigr",
+    "\\Bigl",
+    "\\Bigr",
+    "\\left.",
+    "\\right.",
+    "\\left",
+    "\\right",
+    "\\qquad",
+    "\\quad",
+    "\\big",
+    "\\Big",
+    "\\,",
+    "\\;",
+    "\\!",
+    "\\:",
+];
 
 fn preprocess(raw: &str) -> String {
     let inner = strip_outer_math_delims(raw);
-    let inner = inner
-        .replace("op(\"nCr\")", " nCr ")
-        .replace("op(\"nPr\")", " nPr ")
-        .replace("op(\"conj\")", " conj ")
-        .replace("\"Ans\"", " Ans ")
-        .replace("\"rad\"", " ")
-        .replace("\"gra\"", " ");
-    let inner = replace_sup_roots(&inner);
+    let mut out = String::with_capacity(inner.len() + 16);
+    scan_preprocess_into(inner, &mut out, 0);
+    out
+}
 
-    // First expand Unicode superscript runs like ²³ or ⁻³ into ^(...)
-    let mut expanded = String::with_capacity(inner.len() + 16);
-    let chars: Vec<char> = inner.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
+fn scan_preprocess_into(input: &str, out: &mut String, depth: usize) {
+    if depth >= 16 {
+        out.push_str(input);
+        return;
+    }
+    let mut rest = input;
+    let mut prev_ascii_digit = false;
+
+    while let Some(ch) = rest.chars().next() {
+        let ch_byte = ch as u32;
+        if ch_byte < 128 {
+            match ch as u8 {
+                b'o' => {
+                    if let Some(after) = rest.strip_prefix("op(\"nCr\")") {
+                        out.push_str(" nCr ");
+                        rest = after;
+                        prev_ascii_digit = false;
+                        continue;
+                    }
+                    if let Some(after) = rest.strip_prefix("op(\"nPr\")") {
+                        out.push_str(" nPr ");
+                        rest = after;
+                        prev_ascii_digit = false;
+                        continue;
+                    }
+                    if let Some(after) = rest.strip_prefix("op(\"conj\")") {
+                        out.push_str(" conj ");
+                        rest = after;
+                        prev_ascii_digit = false;
+                        continue;
+                    }
+                }
+                b'"' => {
+                    if let Some(after) = rest.strip_prefix("\"Ans\"") {
+                        out.push_str(" Ans ");
+                        rest = after;
+                        prev_ascii_digit = false;
+                        continue;
+                    }
+                    if let Some(after) = rest.strip_prefix("\"rad\"") {
+                        out.push(' ');
+                        rest = after;
+                        prev_ascii_digit = false;
+                        continue;
+                    }
+                    if let Some(after) = rest.strip_prefix("\"gra\"") {
+                        out.push(' ');
+                        rest = after;
+                        prev_ascii_digit = false;
+                        continue;
+                    }
+                    if prev_ascii_digit {
+                        out.push('°');
+                        rest = &rest[1..];
+                        prev_ascii_digit = false;
+                        continue;
+                    }
+                }
+                b'<' => {
+                    if let Some(after) = rest.strip_prefix("<sup>") {
+                        if let Some(end) = after.find("</sup>") {
+                            let content = after[..end].trim();
+                            let tail = after[end + 6..].trim_start();
+                            if let Some(rem) = tail.strip_prefix('√') {
+                                out.push_str(" \\sqrt[");
+                                scan_preprocess_into(content, out, depth + 1);
+                                out.push(']');
+                                rest = rem;
+                                prev_ascii_digit = false;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                b'\\' => {
+                    if let Some(after) = rest
+                        .strip_prefix("\\lvert")
+                        .or_else(|| rest.strip_prefix("\\rvert"))
+                        .or_else(|| rest.strip_prefix("\\mid"))
+                    {
+                        out.push('|');
+                        rest = after;
+                        prev_ascii_digit = false;
+                        continue;
+                    }
+                    let mut matched_cmd = false;
+                    for &cmd in LATEX_STRIP_CMDS {
+                        if let Some(after) = rest.strip_prefix(cmd) {
+                            out.push(' ');
+                            rest = after;
+                            prev_ascii_digit = false;
+                            matched_cmd = true;
+                            break;
+                        }
+                    }
+                    if matched_cmd {
+                        continue;
+                    }
+                    for cmd in ["\\mathrm", "\\text", "\\operatorname"] {
+                        if let Some(after) = rest.strip_prefix(cmd) {
+                            let trimmed = after.trim_start();
+                            if let Some(body_start) = trimmed.strip_prefix('{') {
+                                if let Some(end_idx) = find_matching_delim(body_start, '{', '}') {
+                                    let ct = body_start[..end_idx].trim();
+                                    out.push(' ');
+                                    if !ct.is_empty() {
+                                        scan_preprocess_into(ct, out, depth + 1);
+                                        out.push(' ');
+                                    }
+                                    rest = &body_start[end_idx + 1..];
+                                    prev_ascii_digit = false;
+                                    matched_cmd = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if matched_cmd {
+                        continue;
+                    }
+                }
+                b'~' => {
+                    out.push(' ');
+                    rest = &rest[1..];
+                    prev_ascii_digit = false;
+                    continue;
+                }
+                b'\'' if prev_ascii_digit => {
+                    let after = &rest[1..];
+                    rest = after
+                        .strip_prefix('\'')
+                        .or_else(|| after.strip_prefix('’'))
+                        .unwrap_or(after);
+                    out.push('°');
+                    prev_ascii_digit = false;
+                    continue;
+                }
+                b => {
+                    out.push(b as char);
+                    rest = &rest[1..];
+                    prev_ascii_digit = b.is_ascii_digit();
+                    continue;
+                }
+            }
+            out.push(ch);
+            rest = &rest[1..];
+            prev_ascii_digit = false;
+            continue;
+        }
+
+        let after = &rest[ch.len_utf8()..];
         if let Some(sup_ch) = unicode_sup_char(ch) {
-            let mut sup = String::new();
-            sup.push(sup_ch);
-            i += 1;
-            while i < chars.len() {
-                if let Some(sc) = unicode_sup_char(chars[i]) {
-                    sup.push(sc);
-                    i += 1;
+            let mut next_rest = after;
+            let mut single = Some(sup_ch);
+            let mut sup_buf = String::new();
+            while let Some(nc) = next_rest.chars().next() {
+                if let Some(sc) = unicode_sup_char(nc) {
+                    if let Some(first) = single.take() {
+                        sup_buf.push(first);
+                    }
+                    sup_buf.push(sc);
+                    next_rest = &next_rest[nc.len_utf8()..];
                 } else {
                     break;
                 }
             }
-            if sup.len() == 1 && sup.chars().all(|c| c.is_ascii_digit()) {
-                expanded.push('^');
-                expanded.push_str(&sup);
+            if let Some(first) = single {
+                if first.is_ascii_digit() {
+                    out.push('^');
+                    out.push(first);
+                    prev_ascii_digit = false;
+                } else {
+                    out.push_str("^(");
+                    out.push(first);
+                    out.push(')');
+                    prev_ascii_digit = false;
+                }
             } else {
-                expanded.push_str("^(");
-                expanded.push_str(&sup);
-                expanded.push(')');
+                out.push_str("^(");
+                out.push_str(&sup_buf);
+                out.push(')');
+                prev_ascii_digit = false;
             }
+            rest = next_rest;
             continue;
         }
+
         match ch {
-            '−' | '–' | '—' | '﹣' => expanded.push('-'),
-            '×' | '·' | '⋅' | '∙' => expanded.push('*'),
-            '÷' => expanded.push('/'),
-            '√' => expanded.push_str(" sqrt "),
-            '∛' => expanded.push_str(" cbrt "),
-            '∜' => expanded.push_str(" qtrt "),
-            'π' => expanded.push_str(" pi "),
-            'Σ' | '∑' => expanded.push_str(" sum "),
-            'Π' | '∏' => expanded.push_str(" product "),
-            '∫' => expanded.push_str(" integral "),
-            '[' | '{' => expanded.push(ch),
-            ']' | '}' => expanded.push(ch),
-            '\u{00A0}' | '\u{2009}' | '\u{200A}' | '\u{202F}' => expanded.push(' '),
-            '′' | '″' => expanded.push('°'),
-            '\'' | '’' if i > 0 && chars[i - 1].is_ascii_digit() => {
-                if i + 1 < chars.len() && matches!(chars[i + 1], '\'' | '’') {
-                    i += 1;
-                }
-                expanded.push('°');
-            }
-            '"' | '”' if i > 0 && chars[i - 1].is_ascii_digit() => expanded.push('°'),
-            _ => expanded.push(ch),
-        }
-        i += 1;
-    }
-
-    // Remove LaTeX cosmetic sizing/spacing commands safely
-    let mut s = expanded;
-    s = s.replace("\\lvert", "|").replace("\\rvert", "|").replace("\\mid", "|");
-    for pat in [
-        "\\displaystyle",
-        "\\textstyle",
-        "\\scriptstyle",
-        "\\biggl",
-        "\\biggr",
-        "\\Biggl",
-        "\\Biggr",
-        "\\bigl",
-        "\\bigr",
-        "\\Bigl",
-        "\\Bigr",
-        "\\left.",
-        "\\right.",
-        "\\left",
-        "\\right",
-        "\\qquad",
-        "\\quad",
-        "\\big",
-        "\\Big",
-        "\\,",
-        "\\;",
-        "\\!",
-        "\\:",
-    ] {
-        s = s.replace(pat, " ");
-    }
-
-    // Handle \mathrm{d} -> d, \mathrm{...} / \text{...} / \operatorname{...}
-    s = replace_single_brace_cmd(&s, "\\mathrm", true);
-    s = replace_single_brace_cmd(&s, "\\text", false);
-    s = replace_single_brace_cmd(&s, "\\operatorname", true);
-    s = s.replace('~', " ");
-    s
-}
-
-fn replace_single_brace_cmd(input: &str, cmd: &str, keep_content: bool) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(cmd) {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + cmd.len()..];
-        let trimmed = after.trim_start();
-        if let Some(body_start) = trimmed.strip_prefix('{') {
-            if let Some(end_idx) = find_matching_delim(body_start, '{', '}') {
-                let content = &body_start[..end_idx];
-                if keep_content {
-                    out.push(' ');
-                    out.push_str(content.trim());
-                    out.push(' ');
-                } else if content.trim().is_empty() {
-                    out.push(' ');
-                } else {
-                    // Preserve short math words like "d" or "and" check
-                    let ct = content.trim();
-                    if matches!(ct, "d" | "sin" | "cos" | "tan" | "ln" | "log" | "exp" | "sinh" | "cosh" | "tanh") {
-                        out.push(' ');
-                        out.push_str(ct);
-                        out.push(' ');
-                    } else {
-                        // Keep it so garbage prose detection still triggers if needed
-                        out.push(' ');
-                        out.push_str(ct);
-                        out.push(' ');
-                    }
-                }
-                rest = &body_start[end_idx + 1..];
+            '−' | '–' | '—' | '﹣' => out.push('-'),
+            '×' | '·' | '⋅' | '∙' => out.push('*'),
+            '÷' => out.push('/'),
+            '√' => out.push_str(" sqrt "),
+            '∛' => out.push_str(" cbrt "),
+            '∜' => out.push_str(" qtrt "),
+            'π' => out.push_str(" pi "),
+            'Σ' | '∑' => out.push_str(" sum "),
+            'Π' | '∏' => out.push_str(" product "),
+            '∫' => out.push_str(" integral "),
+            '[' | '{' | ']' | '}' => out.push(ch),
+            '\u{00A0}' | '\u{2009}' | '\u{200A}' | '\u{202F}' => out.push(' '),
+            '′' | '″' => out.push('°'),
+            '’' if prev_ascii_digit => {
+                rest = after
+                    .strip_prefix('\'')
+                    .or_else(|| after.strip_prefix('’'))
+                    .unwrap_or(after);
+                out.push('°');
+                prev_ascii_digit = false;
                 continue;
             }
+            '”' if prev_ascii_digit => out.push('°'),
+            _ => out.push(ch),
         }
-        out.push_str(cmd);
         rest = after;
+        prev_ascii_digit = false;
     }
-    out.push_str(rest);
-    out
 }
 
 fn unicode_sup_char(ch: char) -> Option<char> {

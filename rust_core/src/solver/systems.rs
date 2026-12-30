@@ -2308,17 +2308,20 @@ pub fn solve_unordered_system(equations: &[Slot], env: &EvalEnv<'_>) -> SystemSo
     }
 
     // Path B: Float Linear System (handles irrational constants like π, √2)
+    let mut cached_f64: Vec<Option<Option<AffineF64>>> = vec![None; diffs.len()];
     let mut f64_rows: Option<Vec<Vec<f64>>> = Some(Vec::with_capacity(diffs.len()));
-    for d in &diffs {
+    for (idx, d) in diffs.iter().enumerate() {
         match extract_affine_f64(d, &unknowns, env) {
             Ok(Some(aff)) => {
-                let mut row = aff.coeffs;
+                let mut row = aff.coeffs.clone();
                 row.push(-aff.c0);
+                cached_f64[idx] = Some(Some(aff));
                 if let Some(ref mut rows) = f64_rows {
                     rows.push(row);
                 }
             }
             Ok(None) => {
+                cached_f64[idx] = Some(None);
                 f64_rows = None;
                 break;
             }
@@ -2430,16 +2433,26 @@ pub fn solve_unordered_system(equations: &[Slot], env: &EvalEnv<'_>) -> SystemSo
     let u = unknowns[0];
     let v = unknowns[1];
 
-    // C1: Linear substitution if either equation is affine
-    let eq0_lin = match extract_affine_f64(&diffs[0], &unknowns, env) {
-        Ok(opt) => opt.is_some(),
-        Err(MathError::Timeout) => return SystemSolveOutput::err(MathError::Timeout.message_es()),
-        Err(_) => false,
+    // C1: Linear substitution if either equation is affine (reusing cached Path B results)
+    let eq0_lin = match &cached_f64[0] {
+        Some(opt) => opt.is_some(),
+        None => match extract_affine_f64(&diffs[0], &unknowns, env) {
+            Ok(opt) => opt.is_some(),
+            Err(MathError::Timeout) => {
+                return SystemSolveOutput::err(MathError::Timeout.message_es());
+            }
+            Err(_) => false,
+        },
     };
-    let eq1_lin = match extract_affine_f64(&diffs[1], &unknowns, env) {
-        Ok(opt) => opt.is_some(),
-        Err(MathError::Timeout) => return SystemSolveOutput::err(MathError::Timeout.message_es()),
-        Err(_) => false,
+    let eq1_lin = match &cached_f64[1] {
+        Some(opt) => opt.is_some(),
+        None => match extract_affine_f64(&diffs[1], &unknowns, env) {
+            Ok(opt) => opt.is_some(),
+            Err(MathError::Timeout) => {
+                return SystemSolveOutput::err(MathError::Timeout.message_es());
+            }
+            Err(_) => false,
+        },
     };
     if eq0_lin {
         match solve_2d_linear_sub(&diffs[0], &diffs[1], u, v, env) {

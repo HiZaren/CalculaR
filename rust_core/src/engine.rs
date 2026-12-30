@@ -867,8 +867,8 @@ impl CalculatorEngine {
                 if let Some(op) = val.get("op").and_then(|v| v.as_str()) {
                     let (delta, delta_ex) = self.current_storable_value_with_exact();
                     let next = match op {
-                        "add" => self.vars.m.add(delta).ok(),
-                        "sub" => self.vars.m.sub(delta).ok(),
+                        "add" => self.vars.get(VarKind::M).add(delta).ok(),
+                        "sub" => self.vars.get(VarKind::M).sub(delta).ok(),
                         _ => None,
                     };
                     if let Some(val_m) = next {
@@ -884,7 +884,7 @@ impl CalculatorEngine {
                             }
                             _ => None,
                         };
-                        self.vars.m = cleaned;
+                        self.vars.set_raw(VarKind::M, cleaned);
                         if let Some(idx) = VarKind::M.user_index() {
                             self.vars.var_exact[idx] = next_ex;
                             self.vars.defined[idx] = self.vars.has_nonzero_mem();
@@ -1336,41 +1336,7 @@ impl CalculatorEngine {
     }
 
     fn nodes_contain_var(nodes: &[Node], target: VarKind) -> bool {
-        nodes.iter().any(|n| match n {
-            Node::Var(v) => *v == target,
-            Node::Frac { num, den } => {
-                Self::nodes_contain_var(&num.nodes, target)
-                    || Self::nodes_contain_var(&den.nodes, target)
-            }
-            Node::Sqrt { body } | Node::Abs { body } => {
-                Self::nodes_contain_var(&body.nodes, target)
-            }
-            Node::NthRoot { index, body } => {
-                Self::nodes_contain_var(&index.nodes, target)
-                    || Self::nodes_contain_var(&body.nodes, target)
-            }
-            Node::Pow { base, exp } => {
-                Self::nodes_contain_var(&base.nodes, target)
-                    || Self::nodes_contain_var(&exp.nodes, target)
-            }
-            Node::Pow10 { exp } => Self::nodes_contain_var(&exp.nodes, target),
-            Node::LogN { base, arg } => {
-                Self::nodes_contain_var(&base.nodes, target)
-                    || Self::nodes_contain_var(&arg.nodes, target)
-            }
-            Node::Deriv { expr, at } => {
-                Self::nodes_contain_var(&expr.nodes, target)
-                    || Self::nodes_contain_var(&at.nodes, target)
-            }
-            Node::Integ { expr, lower, upper }
-            | Node::Sum { expr, lower, upper }
-            | Node::Prod { expr, lower, upper } => {
-                Self::nodes_contain_var(&expr.nodes, target)
-                    || Self::nodes_contain_var(&lower.nodes, target)
-                    || Self::nodes_contain_var(&upper.nodes, target)
-            }
-            _ => false,
-        })
+        crate::ast::nodes_any(nodes, &mut |n| matches!(n, Node::Var(v) if *v == target))
     }
 
     #[allow(clippy::type_complexity)]
@@ -2655,18 +2621,7 @@ impl CalculatorEngine {
             self.vars.var_exact = [None, None, None, None, None, None, None, None, None];
             for &var in &VarKind::USER_VARS {
                 if let Some(c) = read_complex_field(vars_val, var.tag()) {
-                    match var {
-                        VarKind::A => self.vars.a = c,
-                        VarKind::B => self.vars.b = c,
-                        VarKind::C => self.vars.c = c,
-                        VarKind::D => self.vars.d = c,
-                        VarKind::E => self.vars.e = c,
-                        VarKind::F => self.vars.f = c,
-                        VarKind::X => self.vars.x = c,
-                        VarKind::Y => self.vars.y = c,
-                        VarKind::M => self.vars.m = c,
-                        _ => {}
-                    }
+                    self.vars.set_raw(var, c);
                 }
             }
             if let Some(def_arr) = vars_val.get("def").and_then(|v| v.as_array()) {
@@ -3510,7 +3465,7 @@ impl CalculatorEngine {
                             self.last_toast = Some(format!("Guardado en {}", v.display_str()));
                         }
                         StoKind::MemPlus => {
-                            if let Ok(sum) = self.vars.m.add(val) {
+                            if let Ok(sum) = self.vars.get(VarKind::M).add(val) {
                                 let next_ex = match (self.vars.get_exact(VarKind::M), exact.clone())
                                 {
                                     (Some(me), Some(de)) => {
@@ -3518,7 +3473,7 @@ impl CalculatorEngine {
                                     }
                                     _ => None,
                                 };
-                                self.vars.m = sum.clean_tiny();
+                                self.vars.set_raw(VarKind::M, sum.clean_tiny());
                                 if let Some(idx) = VarKind::M.user_index() {
                                     self.vars.var_exact[idx] = next_ex;
                                     self.vars.defined[idx] = self.vars.has_nonzero_mem();
@@ -3529,7 +3484,7 @@ impl CalculatorEngine {
                             }
                         }
                         StoKind::MemMinus => {
-                            if let Ok(diff) = self.vars.m.sub(val) {
+                            if let Ok(diff) = self.vars.get(VarKind::M).sub(val) {
                                 let next_ex = match (self.vars.get_exact(VarKind::M), exact.clone())
                                 {
                                     (Some(me), Some(de)) => {
@@ -3537,7 +3492,7 @@ impl CalculatorEngine {
                                     }
                                     _ => None,
                                 };
-                                self.vars.m = diff.clean_tiny();
+                                self.vars.set_raw(VarKind::M, diff.clean_tiny());
                                 if let Some(idx) = VarKind::M.user_index() {
                                     self.vars.var_exact[idx] = next_ex;
                                     self.vars.defined[idx] = self.vars.has_nonzero_mem();
