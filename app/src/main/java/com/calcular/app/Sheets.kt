@@ -2182,9 +2182,9 @@ class SettingsSheetView(context: Context) : BaseBottomSheet(context) {
             } else {
                 pm.getPackageInfo(context.packageName, 0)
             }
-            info.versionName?.takeIf { it.isNotBlank() } ?: "3.3.2"
+            info.versionName?.takeIf { it.isNotBlank() } ?: "3.3.3"
         } catch (_: Exception) {
-            "3.3.2"
+            "3.3.3"
         }
     }
 

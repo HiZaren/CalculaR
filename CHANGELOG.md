@@ -2,6 +2,17 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
+## [3.3.3]
+
+### Correcciones y robustez del motor Rust
+- **Aritmética compleja, dominio real y resolutores**: reforzadas las comprobaciones de dominio real en modo `COMP`, el seguimiento de cancelación por época en JNI, los resolutores polinómicos/numéricos/de sistemas con estado tipado (`EquationStatus`) y un límite de profundidad del AST (48) junto a parsers de pegado/formato más seguros.
+- **Lógica centralizada en Rust**: migrados al motor nativo el cálculo completo de gráficas/tablas (límites por expresión, extremos locales, corte con el eje Y y cortes de discontinuidad `breakBefore`), el arranque único (`bootstrap`), la elisión de deltas en variables/sistemas, la exportación perezosa de copiado (`export_copy`), el sandbox aislado del tutorial y los mensajes de acción.
+
+### Rendimiento, ligereza y limpieza
+- **APK más ligero y binario nativo optimizado**: activados `strip = true`, `--gc-sections` e `--icf=safe` en las librerías JNI, ajustadas las reglas de ProGuard/R8 y consolidadas las fuentes (eliminadas las variantes redundantes `JetBrainsMono-Regular` y `PlusJakartaSans-Medium`).
+- **Menor consumo de RAM y asignaciones por fotograma**: pool compartido de `Paint` en el teclado (`KeypadPaintPool`), reutilización de filas en tablas de valores, `FontMetrics` reutilizables en renderizado matemático, tema diferido en hojas cerradas (`BaseBottomSheet`), caché de `VibrationEffect` (manteniendo `USAGE_MEDIA`), animación de gestos del tutorial solo cuando aplica, escáner de pegado en una sola pasada, buffer MUTF-8 reutilizable en JNI y `UserVars` indexado por array.
+- **Limpieza general y CI**: retirado código muerto y recursos sin uso en Rust y Kotlin, y endurecido el flujo de release firmado y verificación SHA-256.
+
 ## [3.3.2]
 
 - **Potencias racionales con denominador impar**: ecuaciones como `x^(2/3) = 1` devuelven ahora ambas soluciones reales (`x = -1` y `x = 1`), conservando la rama compleja en modo `CMPLX` (p. ej. `(-1)^(3/2) = -i`).
